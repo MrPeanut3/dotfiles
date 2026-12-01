@@ -66,6 +66,34 @@ Item {
         return Math.max(lo, Math.min(hi, wanted));
     }
 
+    // HC_ASCII_DEBUG=1: log (1) STALL: the QML thread was blocked (a 16 ms timer ran late) and (2) GAP: a frame came late
+    // while the picture was moving the whole time (a pause in your panning doesn't count)
+    readonly property bool debug: Quickshell.env("HC_ASCII_DEBUG") === "1"
+    property double lastSwap: 0
+    property double lastBeat: 0
+    property bool wasMoving: false
+    function where() {
+        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY) / root.ch)
+            + " streaming=" + Pan.streaming;
+    }
+    Timer {
+        running: root.debug; interval: 16; repeat: true
+        onTriggered: {
+            const t = Date.now();
+            if (root.lastBeat && t - root.lastBeat > 60) console.log("ASCII-STALL thread blocked " + (t - root.lastBeat) + "ms " + root.where());
+            root.lastBeat = t;
+        }
+    }
+    Connections {
+        target: root.debug ? root.Window.window : null
+        function onFrameSwapped() {
+            const t = Date.now(), dt = t - root.lastSwap;
+            if (root.lastSwap && root.wasMoving && !root.still && dt > 40 && dt < 1000) console.log("ASCII-GAP frame " + dt + "ms late " + root.where());
+            root.lastSwap = t;
+            root.wasMoving = !root.still;
+        }
+    }
+
     ShaderEffect {
         anchors.fill: parent
         visible: root.ready
