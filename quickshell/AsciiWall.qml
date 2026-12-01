@@ -101,10 +101,10 @@ Item {
         }
     }
 
-    // A still pack is drawn once into one big texture (the whole canvas: 5760 x 3600 px, about 80 MB of GPU memory) and
-    // panning then only scrolls that texture, like any image wallpaper. An animated pack changes every frame, so it keeps
-    // drawing its glyphs live.
-    readonly property bool bake: meta !== null && meta.frames <= 1 && Quickshell.env("HC_ASCII_LIVE") !== "1"   // HC_ASCII_LIVE=1: draw the glyphs live (for comparing)
+    // The characters are drawn live: every pixel looks up its cell, the cell's character and its colour (a few texture reads,
+    // no image of the canvas). Optionally (HC_ASCII_BAKE=1) a still pack is drawn once into one big texture (5760 x 3600 px,
+    // about 80 MB of GPU memory) and panning then scrolls that picture, which was not faster: the lag was the smoothing.
+    readonly property bool bake: meta !== null && meta.frames <= 1 && Quickshell.env("HC_ASCII_BAKE") === "1"   // HC_ASCII_BAKE=1: draw a still pack into one texture first and scroll that (an image: the characters are no longer drawn live)
     Item {
         id: canvasItem
         width: root.canvasW; height: root.canvasH
