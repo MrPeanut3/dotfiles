@@ -6,10 +6,14 @@ black + red wallpaper into brown, pink and salmon).
   palette.py <image> --write <dir>    also write colours.json, colours.lua, kitty.conf and gtk.css into <dir>
 
 accent  the wallpaper's own strong colour: its most common saturated hue, at the lightness it mostly has
-bg      near-black with a hint of that hue
-fg      warm off-white (pure light grey for a grey wallpaper)
-muted   a neutral grey for secondary text and inactive borders
-A black-and-white wallpaper gives only greys: the accent never invents a colour that isn't there.
+bg      the base: the wallpaper's hue, as deep and as saturated as the wallpaper is (a dark teal picture gives a
+        deep teal base, not black); a bright wallpaper (median lightness > 0.62) gives a light base
+fg      text, tinted with the same hue (dark on a light base)
+muted   secondary text and inactive borders, tinted the same way
+A black-and-white wallpaper gives only greys: nothing invents a colour that isn't there.
+
+The base can also be chosen: ~/.config/hyprland-config/base holds `light`, `dark`, `auto` (the default) or a hex
+colour (#1b2a3a): the base becomes that colour and the rest follows from it (accent still from the wallpaper).
 """
 import colorsys
 import json
@@ -37,6 +41,42 @@ def luminance(rgb):
 def contrast(a, b):
     la, lb = sorted((luminance(a), luminance(b)), reverse=True)
     return (la + 0.05) / (lb + 0.05)
+
+
+def base_choice():
+    """The base picked by hand in ~/.config/hyprland-config/base: 'light', 'dark', a #hex colour, or None (auto)."""
+    f = Path.home() / ".config" / "hyprland-config" / "base"
+    try:
+        s = f.read_text().split()[0].strip().lower()
+    except (OSError, IndexError):
+        return None
+    if s in ("light", "dark"):
+        return s
+    s = s.lstrip("#")
+    if len(s) == 6:
+        try:
+            return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        except ValueError:
+            pass
+    return None
+
+
+def lighten_for(c, bg, need=3.5):
+    """Raise an accent's lightness until it stands out from a dark base."""
+    h, l, s = colorsys.rgb_to_hls(*c)
+    while contrast(c, bg) < need and l < 0.9:
+        l += 0.03
+        c = hls(h, l, s)
+    return c
+
+
+def darken_for(c, bg, need=3.5):
+    """Lower an accent's lightness until it stands out from a light base."""
+    h, l, s = colorsys.rgb_to_hls(*c)
+    while contrast(c, bg) < need and l > 0.1:
+        l -= 0.03
+        c = hls(h, l, s)
+    return c
 
 
 def palette(path):
@@ -76,11 +116,35 @@ def palette(path):
         light = sorted(l for _, l, _ in mids)[int(len(mids) * 0.8)]
         accent = hls(hue, max(light, 0.62), tint)
 
-    bg = hls(hue, 0.035, tint * 0.8)
-    fg = hls(hue, 0.88, tint * 0.15)
-    muted = hls(hue, 0.55, tint * 0.06)
+    wl = sorted(l for _, l, _ in hl)[len(hl) // 2]  # how bright the wallpaper is, overall
+    light = wl > 0.62
+    forced = base_choice()
+    bg_hue, bg_tint = hue, tint
+    if isinstance(forced, tuple):  # a colour picked as the base: take its hue, saturation and lightness
+        bh, bl, bs = colorsys.rgb_to_hls(*forced)
+        light = bl > 0.5
+        bg_hue, bg_tint = bh, bs
+        bg = forced
+    elif forced in ("light", "dark"):
+        light = forced == "light"
+    if not isinstance(forced, tuple):
+        # a deeper, more saturated base for a coloured wallpaper; a grey one stays grey
+        if light:
+            bg = hls(hue, 0.88 + 0.07 * min(1.0, (wl - 0.4)), min(0.75, tint * 0.9))
+        else:
+            bg = hls(hue, 0.045 + 0.20 * min(wl, 0.5), min(0.5, 0.12 + tint * 0.5) if tint > 0.05 else 0.0)
+    t = min(bg_tint, 0.9) if tint > 0.05 or isinstance(forced, tuple) else 0.0
+    if light:
+        fg = hls(bg_hue, 0.11, t * 0.55)
+        muted = hls(bg_hue, 0.40, t * 0.30)
+        accent = darken_for(accent, bg)
+    else:
+        fg = hls(bg_hue, 0.90, t * 0.45)
+        muted = hls(bg_hue, 0.62, t * 0.28)
+        accent = lighten_for(accent, bg)
     on_accent = fg if contrast(accent, fg) >= contrast(accent, bg) else bg
-    return {"hue": hue, "tint": tint, "accent": accent, "bg": bg, "fg": fg, "muted": muted, "onAccent": on_accent}
+    return {"hue": hue, "tint": tint, "accent": accent, "bg": bg, "fg": fg, "muted": muted, "onAccent": on_accent,
+            "light": light}
 
 
 # ANSI slots 1-6 keep their meaning (red, green, yellow, blue, magenta, cyan): ls, git, errors and
@@ -99,8 +163,9 @@ def terminal(p):
     h, t = p["hue"], p["tint"]
     pull = PULL if t > 0.05 else 0.0
     hues = [lean(b, h, pull) for b in ANSI_HUES]
-    normal = [hls(x, 0.62, 0.58) for x in hues]
-    bright = [hls(x, 0.72, 0.65) for x in hues]
+    ln, lb = (0.34, 0.26) if p["light"] else (0.62, 0.72)  # darker hues on a light base
+    normal = [hls(x, ln, 0.58) for x in hues]
+    bright = [hls(x, lb, 0.65) for x in hues]
     cols = {0: p["bg"], 7: p["fg"], 8: p["muted"], 15: p["fg"]}
     for i in range(6):
         cols[1 + i] = normal[i]
@@ -112,8 +177,10 @@ def write(p, d):
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
     five = {k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent")}
-    (d / "colours.json").write_text(json.dumps({**five, "mode": "dark"}, indent=2) + "\n")
+    (d / "colours.json").write_text(json.dumps({**five, "mode": "light" if p["light"] else "dark"}, indent=2) + "\n")
+    shadow = hex_(mix(p["bg"], (0, 0, 0), 0.75))  # a dark shadow with the base's tint
     lua = "".join(f'    {k:<7} = "{five[k][1:]}",\n' for k in ("bg", "fg", "muted", "accent"))
+    lua += f'    shadow  = "{shadow[1:]}",\n'
     (d / "colours.lua").write_text("-- Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.\nreturn {\n" + lua + "}\n")
     k = ["# Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.",
          f"foreground {five['fg']}", f"background {five['bg']}", f"cursor {five['accent']}",
