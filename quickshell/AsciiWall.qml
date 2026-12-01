@@ -10,29 +10,36 @@ Item {
     property string screenName: ""
     property var meta: null             // manifest.json
     readonly property string base: "file://" + pack
-    readonly property bool ready: meta !== null && glyphs.status === Image.Ready && colours.status === Image.Ready && atlas.status === Image.Ready
+    readonly property bool ready: meta !== null && glyphImg.status === Image.Ready && colourImg.status === Image.Ready && atlasImg.status === Image.Ready
 
-    onPackChanged: meta = null
+    onPackChanged: { meta = null; shown = false; }
     FileView {
         path: root.pack ? root.pack + "/manifest.json" : ""
         printErrors: false
         onLoaded: { try { root.meta = JSON.parse(text()); } catch (e) { root.meta = null; } }
     }
-    Image { id: glyphs; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/glyphs.png" : "" }
-    Image { id: colours; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/colours.png" : "" }
-    Image { id: atlas; visible: false; asynchronous: true; smooth: true; cache: false; source: root.meta ? root.base + "/atlas.png" : "" }
+    Image { id: glyphImg; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/glyphs.png" : "" }
+    Image { id: colourImg; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/colours.png" : "" }
+    Image { id: atlasImg; visible: false; asynchronous: true; smooth: true; cache: false; source: root.meta ? root.base + "/atlas.png" : "" }
 
     // the view, smoothed: the daemon's offset jumps at once, the windows glide, so the wallpaper glides too
     readonly property var view: Pan.of(root.screenName)
     property real panX: view.x
     property real panY: view.y
     property real zoom: view.zoom
-    // the same ease as the windows' glide (hc-glide, 0.22 1 0.36 1, 360 ms; 120 ms while dragging the desktop),
-    // so the wallpaper and the windows arrive together
-    readonly property int glide: Pan.streaming ? 120 : 360
-    readonly property var glideCurve: [0.22, 1, 0.36, 1, 1, 1]
-    Behavior on panX { NumberAnimation { duration: root.glide; easing.type: Easing.BezierSpline; easing.bezierCurve: root.glideCurve } }
-    Behavior on panY { NumberAnimation { duration: root.glide; easing.type: Easing.BezierSpline; easing.bezierCurve: root.glideCurve } }
+    // Smoothing: every frame the wallpaper moves a share of the way to where the daemon says it should be (an
+    // exponential ease-out, about the windows' glide). A Behavior/NumberAnimation was used before and restarted with every
+    // update of a drag (60 a second): the first frame after each restart doesn't move, so about 1 frame in 12 repeated.
+    // This one never restarts. Dragging the desktop follows tighter (the windows ease only ~120 ms then).
+    readonly property real tau: Pan.streaming ? 0.035 : 0.075   // seconds
+    FrameAnimation {
+        running: !root.still
+        onTriggered: {
+            const k = 1 - Math.exp(-frameTime / root.tau);
+            root.panX = Math.abs(root.view.x - root.panX) < 0.05 ? root.view.x : root.panX + (root.view.x - root.panX) * k;
+            root.panY = Math.abs(root.view.y - root.panY) < 0.05 ? root.view.y : root.panY + (root.view.y - root.panY) * k;
+        }
+    }
     // still: whole pixels, so the glyphs stay sharp. Moving: exact, so the slow quarter-speed motion has no 1 px steps
     readonly property bool still: panX === view.x && panY === view.y
     Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -94,24 +101,82 @@ Item {
         }
     }
 
+    // A still pack is drawn once into one big texture (the whole canvas: 5760 x 3600 px, about 80 MB of GPU memory) and
+    // panning then only scrolls that texture, like any image wallpaper. An animated pack changes every frame, so it keeps
+    // drawing its glyphs live.
+    readonly property bool bake: meta !== null && meta.frames <= 1 && Quickshell.env("HC_ASCII_LIVE") !== "1"   // HC_ASCII_LIVE=1: draw the glyphs live (for comparing)
+    Item {
+        id: canvasItem
+        width: root.canvasW; height: root.canvasH
+        Glyphs {
+            anchors.fill: parent
+            visible: root.ready && root.bake
+            screen: Qt.vector2d(root.canvasW, root.canvasH)
+            offset: Qt.vector2d(root.canvasW / 2, root.canvasH / 2)
+            zoom: 1
+            mirrorOn: 0
+        }
+    }
+    ShaderEffectSource {
+        id: baked
+        sourceItem: canvasItem
+        textureSize: Qt.size(root.canvasW, root.canvasH)
+        live: false
+        hideSource: true
+        smooth: true
+        visible: false
+        onSourceItemChanged: scheduleUpdate()
+    }
+    onReadyChanged: if (ready && bake) refresh.restart()
+    // one frame after the glyph shader has everything it needs
+    Timer { id: refresh; interval: 50; onTriggered: baked.scheduleUpdate() }
+    property bool shown: false
+    Timer { id: reveal; interval: 120; running: root.ready && root.bake; onTriggered: root.shown = true }
+
     ShaderEffect {
         anchors.fill: parent
-        visible: root.ready
-        property variant glyphs: glyphs
-        property variant colours: colours
-        property variant atlas: atlas
+        visible: root.bake && root.shown
+        property variant canvas: baked
         property vector2d screenPx: Qt.vector2d(width, height)
+        property vector2d canvasPx: Qt.vector2d(root.canvasW, root.canvasH)
+        property vector2d offsetPx: root.offsetNow
+        property real scale: root.scale
+        property real mirror: root.clampEdge ? 0 : 1
+        fragmentShader: Qt.resolvedUrl("shaders/blit.frag.qsb")
+    }
+    Glyphs {
+        anchors.fill: parent
+        visible: root.ready && !root.bake
+        screen: Qt.vector2d(width, height)
+        offset: root.offsetNow
+        zoom: root.scale
+        mirrorOn: root.clampEdge ? 0 : 1
+    }
+
+    // whole pixels when still (sharp glyphs), exact while moving (no 1 px steps in the slow tail)
+    readonly property vector2d offsetNow: Qt.vector2d(
+        root.still ? Math.round(middle(canvasW, width, panX)) : middle(canvasW, width, panX),
+        root.still ? Math.round(middle(canvasH, height, panY)) : middle(canvasH, height, panY))
+
+    // the glyph shader: what is on `screen` pixels, around canvas pixel `offset`, at `zoom` screen pixels per canvas pixel
+    component Glyphs: ShaderEffect {
+        property vector2d screen
+        property vector2d offset
+        property real zoom: 1
+        property real mirrorOn: 1
+        property variant glyphs: glyphImg
+        property variant colours: colourImg
+        property variant atlas: atlasImg
+        property vector2d screenPx: screen
         property vector2d grid: Qt.vector2d(root.meta ? root.meta.cols : 1, root.meta ? root.meta.rows : 1)
         property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
         property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
-        property vector2d offsetPx: root.still
-            ? Qt.vector2d(Math.round(root.middle(root.canvasW, width, root.panX)), Math.round(root.middle(root.canvasH, height, root.panY)))
-            : Qt.vector2d(root.middle(root.canvasW, width, root.panX), root.middle(root.canvasH, height, root.panY))
-        property real scale: root.scale
+        property vector2d offsetPx: offset
+        property real scale: zoom
         property real tiles: root.meta ? root.meta.glyphs : 1
         property real frame: root.frame
         property real frames: root.meta ? root.meta.frames : 1
-        property real mirror: root.clampEdge ? 0 : 1
+        property real mirror: mirrorOn
         property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
         property color bg: root.meta ? root.meta.background : "#000000"
         fragmentShader: Qt.resolvedUrl("shaders/ascii.frag.qsb")
