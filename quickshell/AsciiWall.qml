@@ -55,12 +55,14 @@ Item {
     readonly property real zoomK: 0.3
     readonly property real scale: cover * (1 + (zoom - 1) * zoomK)
     readonly property real par: meta && meta.parallax !== undefined ? meta.parallax : 0.25
+    // "clamp" in the manifest stops the picture at its edge; anything else mirrors it, so the wallpaper never stops moving
+    readonly property bool clampEdge: meta !== null && meta.edge === "clamp"
     // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax, kept inside the canvas
     function middle(canvasSize, screenSize, pan) {
         const half = screenSize / root.scale / 2;
         const lo = Math.min(half, canvasSize / 2), hi = Math.max(canvasSize - half, canvasSize / 2);
         const wanted = canvasSize / 2 + pan * root.par;
-        if (meta && meta.edge === "wrap") return wanted;
+        if (!clampEdge) return wanted;     // mirrored by the shader: pan as far as you like
         return Math.max(lo, Math.min(hi, wanted));
     }
 
@@ -81,6 +83,7 @@ Item {
         property real tiles: root.meta ? root.meta.glyphs : 1
         property real frame: root.frame
         property real frames: root.meta ? root.meta.frames : 1
+        property real mirror: root.clampEdge ? 0 : 1
         property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
         property color bg: root.meta ? root.meta.background : "#000000"
         fragmentShader: Qt.resolvedUrl("shaders/ascii.frag.qsb")

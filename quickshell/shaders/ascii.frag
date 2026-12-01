@@ -15,6 +15,7 @@ layout(std140, binding = 0) uniform buf {
     float frame;
     float frames;
     float gain;
+    float mirror;    // 1: past the canvas edge the picture is mirrored (endless), 0: the edge cells repeat
     vec4 bg;
 };
 layout(binding = 1) uniform sampler2D glyphs;
@@ -25,7 +26,11 @@ void main() {
     vec2 px = qt_TexCoord0 * screenPx;
     vec2 canvas = (px - screenPx * 0.5) / scale + offsetPx;
     vec2 c = canvas / cellPx;
-    vec2 cell = clamp(floor(c), vec2(0.0), grid - 1.0);
+    vec2 ci = floor(c);
+    // mirrored: cell numbers run 0..N-1, N-1..0, 0..N-1 ... (only which cell is read, so glyphs are never drawn flipped)
+    vec2 m = mod(ci, 2.0 * grid);
+    vec2 mi = mix(m, 2.0 * grid - 1.0 - m, step(grid, m));
+    vec2 cell = mix(clamp(ci, vec2(0.0), grid - 1.0), mi, mirror);
     vec2 f = fract(c);
     vec2 guv = vec2((cell.x + 0.5) / grid.x, (cell.y + frame * grid.y + 0.5) / (grid.y * frames));
     float idx = floor(texture(glyphs, guv).r * 255.0 + 0.5);
