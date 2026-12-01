@@ -1,0 +1,261 @@
+From 6a073a3b566d8f37e0d925ca928e2eff8a8ff91f Mon Sep 17 00:00:00 2001
+From: hyprland-config <hyprland-config@localhost>
+Date: Tue, 1 Dec 2026 22:05:21 +0100
+Subject: [PATCH] watch: stream every monitor's camera offset and zoom, one
+ line per change
+
+hypr-canvas watch keeps the control socket open and prints
+"<monitor> <workspace> <x> <y> <zoom>;..." whenever a monitor's view
+changes (the first line right away). For the ASCII wallpaper, which
+follows the pan. Tests: cargo test (tests/watch_ipc.rs).
+---
+ src/control.rs     | 16 ++++++++++++++++
+ src/daemon.rs      | 14 +++++++++++++-
+ src/main.rs        |  9 ++++++++-
+ src/server.rs      | 44 +++++++++++++++++++++++++++++++++++++++++--
+ tests/watch_ipc.rs | 47 ++++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 126 insertions(+), 4 deletions(-)
+ create mode 100644 tests/watch_ipc.rs
+
+diff --git a/src/control.rs b/src/control.rs
+index c5e1269..e674e0b 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -41,6 +41,8 @@ pub enum Cmd {
+     DragStart(DragMode),
+     DragEnd,
+     Status,
++    /// Keep the connection open and get one line whenever a monitor's view changes (the wallpaper follows the pan).
++    Watch,
+     Windows,
+     Fullscreen(FullMode),
+     Quit,
+@@ -96,6 +98,7 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+         },
+         "drag-end" => Ok(Cmd::DragEnd),
+         "status" => Ok(Cmd::Status),
++        "watch" => Ok(Cmd::Watch),
+         "windows" => Ok(Cmd::Windows),
+         "quit" => Ok(Cmd::Quit),
+         other => Err(format!("unknown command '{other}'")),
+@@ -127,6 +130,18 @@ pub fn send(line: &str) -> io::Result<String> {
+     Ok(reply)
+ }
+ 
++/// `watch`: calls `line` with every line the daemon sends, until it goes away.
++pub fn watch(mut line: impl FnMut(&str)) -> io::Result<()> {
++    use std::io::BufRead;
++    let mut s = UnixStream::connect(socket_path())?;
++    s.write_all(b"watch")?;
++    s.shutdown(std::net::Shutdown::Write)?;
++    for l in io::BufReader::new(s).lines() {
++        line(&l?);
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -144,6 +159,7 @@ mod tests {
+         assert!(parse("").is_err());
+         assert!(parse("explode").is_err());
+         assert_eq!(parse("release"), Ok(Cmd::Release));
++        assert_eq!(parse("watch\n"), Ok(Cmd::Watch));
+         assert_eq!(parse("place 0x5f 100 -2000"), Ok(Cmd::Place("0x5f".into(), (100, -2000), None)));
+         assert_eq!(parse("place 0x5f 1 2 3"), Ok(Cmd::Place("0x5f".into(), (1, 2), Some(3))));
+         for invalid in ["place", "place 0x5f 1", "place 0x5f a 2", "place 0x5f 1 2 x", "place 0x5f 1 2 3 4"] {
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 5880471..a212252 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -204,7 +204,7 @@ impl Daemon {
+         // off centre.
+         match cmd {
+             Cmd::Fullscreen(mode) => return self.fullscreen(mode),
+-            Cmd::DragEnd | Cmd::Quit | Cmd::Status | Cmd::Windows => {}
++            Cmd::DragEnd | Cmd::Quit | Cmd::Status | Cmd::Watch | Cmd::Windows => {}
+             Cmd::Scale(grow) => return self.scale(grow),
+             Cmd::Move(_) | Cmd::Center => self.interrupt_active()?,
+             Cmd::Place(..) => self.interrupt_all()?,
+@@ -381,6 +381,18 @@ impl Daemon {
+         }
+     }
+ 
++    /// What `watch` sends: every monitor's name, workspace, camera offset and zoom, e.g.
++    /// `DP-1 2 31 117 1;DP-2 3 0 0 1`. The wallpaper moves by the offset (times its own parallax).
++    pub fn watch_line(&self) -> io::Result<String> {
++        let monitors = self.hypr.json("monitors")?;
++        let parts: Vec<String> = monitors.arr().iter().filter_map(|m| {
++            let (name, ws) = (m.get("name")?.str()?, m.get("activeWorkspace")?.get("id")?.int()?);
++            let o = self.canvas.offset(ws);
++            Some(format!("{name} {ws} {} {} {}", o.0, o.1, self.canvas.zoom(ws).0))
++        }).collect();
++        Ok(parts.join(";"))
++    }
++
+     /// Hyprland event socket line, e.g. `activewindowv2>>55d0c0f0`.
+     pub fn on_event(&mut self, line: &str) -> io::Result<()> {
+         if let Some(addr) = line.strip_prefix("closewindow>>") {
+diff --git a/src/main.rs b/src/main.rs
+index e0be36b..2098327 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px] | cycle next|prev\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas place <address> <x> <y> [workspace]\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px] | cycle next|prev\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|watch|quit\n       hypr-canvas place <address> <x> <y> [workspace]\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+@@ -12,6 +12,13 @@ fn main() {
+                 std::process::exit(1);
+             }
+         }
++        Some("watch") => {
++            // one line per change: "<monitor> <workspace> <offset x> <offset y> <zoom>;..." (the first line right away)
++            if control::watch(|l| println!("{l}")).is_err() {
++                eprintln!("hypr-canvas: daemon is not running (start it with `hypr-canvas daemon`)");
++                std::process::exit(1);
++            }
++        }
+         Some(_) => match control::send(&args.join(" ")) {
+             Ok(reply) => {
+                 if !reply.is_empty() {
+diff --git a/src/server.rs b/src/server.rs
+index d92d599..e8f93b9 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -16,12 +16,50 @@ impl Drop for SocketGuard {
+     }
+ }
+ 
+-fn serve_one(daemon: &mut Daemon, listener: &std::os::unix::net::UnixListener) -> bool {
++/// Programs that sent `watch`: they get a line whenever the view changes.
++struct Watchers {
++    streams: Vec<std::os::unix::net::UnixStream>,
++    last: String,
++}
++
++impl Watchers {
++    fn send_all(&mut self, line: &str) {
++        let msg = format!("{line}\n");
++        // a stream that can't take the line (closed, or a reader that stopped reading) is dropped
++        self.streams.retain_mut(|s| s.write_all(msg.as_bytes()).is_ok());
++    }
++
++    /// Sends the current view if it changed since the last time.
++    fn update(&mut self, daemon: &Daemon) {
++        if self.streams.is_empty() {
++            return;
++        }
++        if let Ok(line) = daemon.watch_line() {
++            if line != self.last {
++                self.send_all(&line);
++                self.last = line;
++            }
++        }
++    }
++}
++
++fn serve_one(daemon: &mut Daemon, listener: &std::os::unix::net::UnixListener, watchers: &mut Watchers) -> bool {
+     let Ok((mut stream, _)) = listener.accept() else { return true };
+     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+     let mut line = String::new();
+     let _ = stream.read_to_string(&mut line);
+     let (reply, keep_running) = match control::parse(&line) {
++        Ok(Cmd::Watch) => {
++            // keep the stream; it never blocks the daemon (a full buffer drops the watcher)
++            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
++            if let Ok(now) = daemon.watch_line() {
++                if stream.write_all(format!("{now}\n").as_bytes()).is_ok() {
++                    watchers.last = now;
++                    watchers.streams.push(stream);
++                }
++            }
++            return true;
++        }
+         Ok(Cmd::Quit) => ("bye".to_string(), false),
+         Ok(cmd) => (daemon.handle(cmd).unwrap_or_else(|e| {
+             if e.kind() == io::ErrorKind::Unsupported { e.to_string() } else { format!("error: {e}") }
+@@ -55,6 +93,7 @@ pub fn run() -> io::Result<()> {
+     let mut daemon = Daemon::new(hypr, Config::load());
+     let (mut pending, mut chunk) = (String::new(), [0u8; 4096]);
+     let mut last_tick = Instant::now();
++    let mut watchers = Watchers { streams: Vec::new(), last: String::new() };
+     let mut last_error = String::new();
+     let mut report = |e: io::Error| {
+         let msg = e.to_string();
+@@ -91,7 +130,7 @@ pub fn run() -> io::Result<()> {
+                 pending.clear();
+             }
+         }
+-        if fds[1].revents & libc::POLLIN != 0 && !serve_one(&mut daemon, &listener) {
++        if fds[1].revents & libc::POLLIN != 0 && !serve_one(&mut daemon, &listener, &mut watchers) {
+             return Ok(());
+         }
+         if let Err(e) = daemon.expire() {
+@@ -103,5 +142,6 @@ pub fn run() -> io::Result<()> {
+                 report(e);
+             }
+         }
++        watchers.update(&daemon);
+     }
+ }
+diff --git a/tests/watch_ipc.rs b/tests/watch_ipc.rs
+new file mode 100644
+index 0000000..25d5c23
+--- /dev/null
++++ b/tests/watch_ipc.rs
+@@ -0,0 +1,47 @@
++use hypr_canvas::{config::Config, control::parse, daemon::Daemon, ipc::Hypr};
++use std::io::{Read, Write};
++use std::os::unix::net::UnixListener;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++
++/// `watch` reports every monitor by name with its workspace, camera offset and zoom.
++#[test]
++fn watch_line_lists_each_monitor_with_its_offset() {
++    let dir = std::env::temp_dir().join(format!("hypr-canvas-watch-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let socket = UnixListener::bind(dir.join(".socket.sock")).unwrap();
++    socket.set_nonblocking(true).unwrap();
++    let monitors = r#"[{"name":"DP-1","x":0,"y":0,"width":1920,"height":1080,"reserved":[0,40,0,0],"activeWorkspace":{"id":1}},
++        {"name":"DP-2","x":1920,"y":0,"width":1080,"height":1920,"reserved":[0,0,0,0],"activeWorkspace":{"id":2}}]"#;
++    let client = r#"[{"address":"0xa","mapped":true,"floating":true,"workspace":{"id":1},"at":[500,100],"size":[50,50]}]"#;
++    let done = Arc::new(AtomicBool::new(false));
++    let stop = done.clone();
++    // a stand-in Hyprland: answers the two queries and says ok to everything else
++    let server = std::thread::spawn(move || {
++        while !stop.load(Ordering::Relaxed) {
++            let Ok((mut stream, _)) = socket.accept() else {
++                std::thread::sleep(Duration::from_millis(2));
++                continue;
++            };
++            stream.set_nonblocking(false).unwrap();
++            stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
++            let mut request = vec![0; 8192];
++            let n = stream.read(&mut request).unwrap_or(0);
++            let request = String::from_utf8_lossy(&request[..n]).to_string();
++            let reply = match request.as_str() {
++                "j/monitors" => monitors.to_string(),
++                "j/clients" => client.to_string(),
++                // a batch gets one "ok" per command
++                _ => vec!["ok"; request.matches("/dispatch").count().max(1)].join("\n\n\n"),
++            };
++            let _ = stream.write_all(reply.as_bytes());
++        }
++    });
++    let mut daemon = Daemon::new(Hypr::at(dir.clone()), Config::default());
++    assert_eq!(daemon.watch_line().unwrap(), "DP-1 1 0 0 1;DP-2 2 0 0 1");
++    daemon.handle(parse("pan right 100").unwrap()).unwrap();
++    assert_eq!(daemon.watch_line().unwrap(), "DP-1 1 100 0 1;DP-2 2 0 0 1");
++    done.store(true, Ordering::Relaxed);
++    server.join().unwrap();
++}
+-- 
+2.56.1
+
