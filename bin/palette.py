@@ -142,15 +142,18 @@ def palette(path):
         fg = hls(bg_hue, 0.90, t * 0.45)
         muted = hls(bg_hue, 0.62, t * 0.28)
         accent = lighten_for(accent, bg)
+    # the outline round panels, the bar and focused windows: the wallpaper's hue, bright and clearly coloured
+    # (light on a dark base, dark on a light one); grey for a grey wallpaper
+    outline = hls(bg_hue, 0.20 if light else (0.72 if t > 0.05 else 0.88), min(0.85, t))
     on_accent = fg if contrast(accent, fg) >= contrast(accent, bg) else bg
-    return {"hue": hue, "tint": tint, "accent": accent, "bg": bg, "fg": fg, "muted": muted, "onAccent": on_accent,
+    return {"hue": hue, "tint": tint, "accent": accent, "bg": bg, "fg": fg, "muted": muted, "onAccent": on_accent, "outline": outline,
             "light": light}
 
 
 # ANSI slots 1-6 keep their meaning (red, green, yellow, blue, magenta, cyan): ls, git, errors and
 # btop rely on telling them apart. Lukas (2026-11-30): the hue-only version left the terminal black and white.
 ANSI_HUES = [0.01, 0.31, 0.11, 0.59, 0.84, 0.50]
-PULL = 0.12  # how far each colour leans toward the wallpaper's hue (0 = plain ANSI)
+PULL = 0.20  # how far each colour leans toward the wallpaper's hue (0 = plain ANSI)
 
 
 def lean(base, toward, amount):
@@ -158,15 +161,24 @@ def lean(base, toward, amount):
     return base + d * amount
 
 
+def term_base(p):
+    """The terminal's own background, text and muted text: always dark. Same as the shell's on a dark base."""
+    if not p["light"]:
+        return p["bg"], p["fg"], p["muted"]
+    h, t = p["hue"], min(p["tint"], 0.9) if p["tint"] > 0.05 else 0.0
+    return hls(h, 0.045, t * 0.4), hls(h, 0.90, t * 0.45), hls(h, 0.62, t * 0.28)
+
+
 def terminal(p):
     """16 terminal colours: real ANSI hues, soft enough for a near-black bg, leaning a little toward the wallpaper."""
     h, t = p["hue"], p["tint"]
     pull = PULL if t > 0.05 else 0.0
     hues = [lean(b, h, pull) for b in ANSI_HUES]
-    ln, lb = (0.34, 0.26) if p["light"] else (0.62, 0.72)  # darker hues on a light base
+    ln, lb = 0.62, 0.72  # the terminal is always dark, even on a light base
     normal = [hls(x, ln, 0.58) for x in hues]
     bright = [hls(x, lb, 0.65) for x in hues]
-    cols = {0: p["bg"], 7: p["fg"], 8: p["muted"], 15: p["fg"]}
+    tb, tf, tm = term_base(p)
+    cols = {0: tb, 7: tf, 8: tm, 15: tf}
     for i in range(6):
         cols[1 + i] = normal[i]
         cols[9 + i] = bright[i]
@@ -176,17 +188,19 @@ def terminal(p):
 def write(p, d):
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
-    five = {k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent")}
+    five = {k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent", "outline")}
     (d / "colours.json").write_text(json.dumps({**five, "mode": "light" if p["light"] else "dark"}, indent=2) + "\n")
     shadow = hex_(mix(p["bg"], (0, 0, 0), 0.75))  # a dark shadow with the base's tint
-    lua = "".join(f'    {k:<7} = "{five[k][1:]}",\n' for k in ("bg", "fg", "muted", "accent"))
+    lua = "".join(f'    {k:<7} = "{five[k][1:]}",\n' for k in ("bg", "fg", "muted", "accent", "outline"))
     lua += f'    shadow  = "{shadow[1:]}",\n'
     (d / "colours.lua").write_text("-- Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.\nreturn {\n" + lua + "}\n")
+    tb, tf, tm = term_base(p)
+    tacc = lighten_for(p["accent"], tb) if p["light"] else p["accent"]
     k = ["# Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.",
-         f"foreground {five['fg']}", f"background {five['bg']}", f"cursor {five['accent']}",
-         f"cursor_text_color {five['onAccent']}", f"selection_background {five['accent']}",
-         f"selection_foreground {five['onAccent']}", f"url_color {five['accent']}",
-         f"active_border_color {five['accent']}"]
+         f"foreground {hex_(tf)}", f"background {hex_(tb)}", f"cursor {hex_(tacc)}",
+         f"cursor_text_color {hex_(tb)}", f"selection_background {hex_(tacc)}",
+         f"selection_foreground {hex_(tb)}", f"url_color {hex_(tacc)}",
+         f"active_border_color {hex_(tacc)}"]
     k += [f"color{i} {hex_(c)}" for i, c in sorted(terminal(p).items())]
     (d / "kitty.conf").write_text("\n".join(k) + "\n")
     (d / "gtk.css").write_text(gtk(p, five))
@@ -200,23 +214,25 @@ def gtk(p, five):
     """libadwaita's colour variables from the wallpaper, then the repo's gtk/gtk.css (the blocky style)."""
     fg = p["fg"]
     rgba = lambda c, a: "rgba(%d, %d, %d, %.2f)" % (*(round(x * 255) for x in c), a)
-    raised, popover = hex_(mix(p["bg"], fg, 0.04)), hex_(mix(p["bg"], fg, 0.07))
+    acc = p["accent"]
+    raised, popover = hex_(mix(mix(p["bg"], fg, 0.04), acc, 0.07)), hex_(mix(mix(p["bg"], fg, 0.07), acc, 0.10))
+    line = rgba(mix(p["outline"], p["bg"], 0.5), 0.35)
     v = {
         "window-bg-color": five["bg"], "window-fg-color": five["fg"],
         "view-bg-color": five["bg"], "view-fg-color": five["fg"],
         "headerbar-bg-color": five["bg"], "headerbar-fg-color": five["fg"],
-        "headerbar-backdrop-color": five["bg"], "headerbar-border-color": five["fg"],
-        "headerbar-shade-color": rgba(fg, 0.12),
+        "headerbar-backdrop-color": five["bg"], "headerbar-border-color": five["outline"],
+        "headerbar-shade-color": line,
         "sidebar-bg-color": raised, "sidebar-fg-color": five["fg"], "sidebar-backdrop-color": raised,
-        "sidebar-border-color": rgba(fg, 0.12), "sidebar-shade-color": "rgba(0, 0, 0, 0.25)",
+        "sidebar-border-color": line, "sidebar-shade-color": "rgba(0, 0, 0, 0.25)",
         "secondary-sidebar-bg-color": raised, "secondary-sidebar-fg-color": five["fg"],
-        "secondary-sidebar-backdrop-color": raised, "secondary-sidebar-border-color": rgba(fg, 0.12),
-        "card-bg-color": rgba(fg, 0.05), "card-fg-color": five["fg"],
+        "secondary-sidebar-backdrop-color": raised, "secondary-sidebar-border-color": line,
+        "card-bg-color": rgba(acc, 0.08), "card-fg-color": five["fg"],
         "popover-bg-color": popover, "popover-fg-color": five["fg"],
         "dialog-bg-color": popover, "dialog-fg-color": five["fg"],
         "thumbnail-bg-color": popover, "thumbnail-fg-color": five["fg"],
         "accent-bg-color": five["accent"], "accent-fg-color": five["onAccent"], "accent-color": five["accent"],
-        "border-color": rgba(fg, 0.12),
+        "border-color": line, "hc-outline": five["outline"], "hc-hover": rgba(acc, 0.16),
     }
     style = (Path(__file__).resolve().parent.parent / "gtk" / "gtk.css").read_text()
     return ("/* Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit: change gtk/gtk.css. */\n"
@@ -229,4 +245,4 @@ if __name__ == "__main__":
     p = palette(sys.argv[1])
     if len(sys.argv) == 4:
         write(p, sys.argv[3])
-    print(json.dumps({k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent")}))
+    print(json.dumps({k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent", "outline")}))

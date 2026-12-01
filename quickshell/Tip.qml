@@ -24,7 +24,7 @@ PopupWindow {
         id: box
         anchors.fill: parent
         radius: Theme.radiusSm
-        color: Qt.rgba(Theme.bg.r, Theme.bg.g, Theme.bg.b, 0.94)
+        color: Qt.rgba(Theme.surface.r, Theme.surface.g, Theme.surface.b, 0.94)
         border.width: Theme.outlineW; border.color: Theme.outline
         opacity: 0
         y: opacity * 0 + (1 - opacity) * -4

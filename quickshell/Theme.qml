@@ -17,6 +17,8 @@ Singleton {
     property color muted: "#8e9192"
     property color accent: "#c7c6c6"
     property color accentFg: "#2f3131"
+    property color outline: "#e5e2e1"
+    Behavior on outline { ColorAnimation { duration: 600 } }
     Behavior on bg { ColorAnimation { duration: 600 } }
     Behavior on fg { ColorAnimation { duration: 600 } }
     Behavior on muted { ColorAnimation { duration: 600 } }
@@ -24,11 +26,10 @@ Singleton {
     Behavior on accentFg { ColorAnimation { duration: 600 } }
 
     // derived colours
-    readonly property color surface: Qt.rgba(bg.r, bg.g, bg.b, 0.80)        // panel fill (blur shows through)
-    readonly property color raised: Qt.rgba(fg.r, fg.g, fg.b, 0.06)         // cards and tracks inside a panel
-    readonly property color hover: Qt.rgba(fg.r, fg.g, fg.b, 0.10)          // a row under the mouse
-    readonly property color line: Qt.rgba(fg.r, fg.g, fg.b, 0.12)           // borders and dividers
-    readonly property color outline: fg                                   // the outline round panels and the bar
+    readonly property color surface: Qt.rgba(bg.r + (accent.r - bg.r) * 0.06, bg.g + (accent.g - bg.g) * 0.06, bg.b + (accent.b - bg.b) * 0.06, 0.80)   // panel fill, leaning to the accent (blur shows through)
+    readonly property color raised: Qt.rgba(accent.r, accent.g, accent.b, 0.09)         // cards and tracks inside a panel
+    readonly property color hover: Qt.rgba(accent.r, accent.g, accent.b, 0.16)          // a row under the mouse
+    readonly property color line: Qt.rgba(outline.r, outline.g, outline.b, 0.22)           // borders and dividers
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, 0.22)
 
     readonly property string font: "Rubik"
@@ -58,7 +59,7 @@ Singleton {
             try {
                 const c = JSON.parse(text());
                 root.bg = c.bg; root.fg = c.fg; root.muted = c.muted;
-                root.accent = c.accent; root.accentFg = c.onAccent;
+                root.accent = c.accent; root.accentFg = c.onAccent; root.outline = c.outline || c.fg;
             } catch (e) {}
         }
     }

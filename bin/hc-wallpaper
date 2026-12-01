@@ -33,6 +33,6 @@ python "$here/palette.py" "$img" --write "$state" >/dev/null
 # new border colours without a reload (a reload turns floating windows back into tiled ones)
 lua="$(sed -n 's/^ *\([a-z]*\) *= *"\([0-9a-f]*\)",*/\1=\2/p' "$state/colours.lua")"
 get() { echo "$lua" | sed -n "s/^$1=//p"; }
-hyprctl eval "hl.config({ general = { col = { active_border = 'rgb($(get fg))', inactive_border = 'rgba($(get muted)44)' } }, misc = { background_color = 'rgb($(get bg))' } })" >/dev/null 2>&1 || true
+hyprctl eval "hl.config({ general = { col = { active_border = 'rgb($(get outline))', inactive_border = 'rgba($(get muted)44)' } }, misc = { background_color = 'rgb($(get bg))' } })" >/dev/null 2>&1 || true
 # open terminals reload their config (and with it the new colours)
 pkill -USR1 -x kitty 2>/dev/null || true

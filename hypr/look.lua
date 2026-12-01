@@ -2,7 +2,7 @@
 -- unfocused windows see-through (focused ones solid, the change fades), and the shell's see-through panels,
 -- everything blurred behind. Colours come from the wallpaper (bin/palette.py).
 -- Loaded by hyprland.lua (use("look")) and by test/headless.lua.
-local c = { bg = "141313", fg = "e5e2e1", muted = "8e9192", accent = "c8c6c6", shadow = "000000" }
+local c = { bg = "141313", fg = "e5e2e1", muted = "8e9192", accent = "c8c6c6", outline = "e5e2e1", shadow = "000000" }
 local ok, gen = pcall(dofile, os.getenv("HOME") .. "/.local/state/hyprland-config/colours.lua")
 if ok and type(gen) == "table" then c = gen end
 
@@ -10,7 +10,7 @@ hl.config({
     general = {
         border_size = 2,
         col = {
-            active_border = "rgb(" .. c.fg .. ")",       -- blocky since 2026-11-30: off-white outline, was the accent
+            active_border = "rgb(" .. (c.outline or c.fg) .. ")",   -- blocky outline, tinted by the wallpaper (was plain off-white)
             inactive_border = "rgba(" .. c.muted .. "44)",   -- bin/hc-wallpaper sets the same two live
         },
     },
