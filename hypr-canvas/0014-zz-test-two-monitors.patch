@@ -1,0 +1,172 @@
+From f1684cd7f387b20416506cfa45d841f6f8676556 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 16:46:50 +0100
+Subject: [PATCH] test: two monitors (rotated one on the left, like the Arch
+ PC): pan/drag leaks, ghosts, border while zooming and corner-resizing
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/plugin/monitors.sh | 151 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 151 insertions(+)
+ create mode 100755 tests/plugin/monitors.sh
+
+diff --git a/tests/plugin/monitors.sh b/tests/plugin/monitors.sh
+new file mode 100755
+index 0000000..34c4120
+--- /dev/null
++++ b/tests/plugin/monitors.sh
+@@ -0,0 +1,151 @@
++#!/usr/bin/env bash
++# Two monitors in a nested Hyprland: windows of one monitor's desktop must never show on the other, while
++# panning, dragging across or resizing, and must leave no ghost behind. Window = red, border = green, so any
++# red/green pixel on the wrong monitor is a leak. A ghost = a pixel that differs from a forced full redraw.
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "HEADLESS-2", mode = "800x600@60", position = "1000x0", scale = 1, transform = 1 })
++hl.monitor({ output = "", mode = "800x600@60", position = "1600x150", scale = 1 })
++hl.config({
++    general = { gaps_in = 0, gaps_out = 0, border_size = 3, col = { active_border = "rgb(00ff00)", inactive_border = "rgb(00ff00)" } },
++    decoration = { rounding = 0, shadow = { enabled = false }, blur = { enabled = false } },
++    animations = { enabled = false },
++    misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = 0xff202020 },
++})
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++hl.bind("mouse:272", hl.dsp.window.drag(), { mouse = true })
++LUA
++[ -n "${ANIM:-}" ] && grep -v '^ *--' "$ANIM" >>"$TMP/h.lua" && echo 'hl.config({ animations = { enabled = true } })' >>"$TMP/h.lua"
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++cleanup() { [ -n "${DPID:-}" ] && kill $DPID 2>/dev/null; [ -n "${PPID_:-}" ] && kill $PPID_ 2>/dev/null; [ -n "${KPID:-}" ] && kill $KPID 2>/dev/null; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc output create headless HEADLESS-2 >/dev/null; sleep 0.8
++M1=$(hc monitors -j | jq -r '.[] | select(.name!="HEADLESS-2") | .name'); M2=HEADLESS-2
++[ -z "${NOPLUGIN:-}" ] && hc plugin load "$SO" >/dev/null
++hc monitors -j | jq -r '.[] | "\(.name) \(.x),\(.y) \(.width)x\(.height) ws=\(.activeWorkspace.id)"'
++hc dispatch 'hl.dsp.cursor.move({ x = 2000, y = 450 })' >/dev/null
++WAYLAND_DISPLAY=$ND kitty --class tM -o background=#ff0000 -o cursor_blink_interval=0 -o confirm_os_window_close=0 >/dev/null 2>&1 & KPID=$!
++for _ in $(seq 40); do A=$(hc clients -j | jq -r '.[] | select(.class=="tM") | .address'); [ -n "$A" ] && break; sleep 0.25; done
++hc dispatch "hl.dsp.window.resize({ window = \"address:$A\", x = 300, y = 200, relative = false })" >/dev/null
++hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 1900, y = 350, relative = false })" >/dev/null
++sleep 0.5
++cv daemon >"$TMP/daemon.log" 2>&1 & DPID=$!
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++# red or green pixels in a screenshot of one output
++leak() { WAYLAND_DISPLAY=$ND grim -o "$1" -t ppm - | python3 -c '
++import sys
++d=sys.stdin.buffer.read(); h=d.split(b"\n",3); px=h[3]
++r=g=0
++for i in range(0,len(px),3):
++    R,G,B=px[i],px[i+1],px[i+2]
++    if R>200 and G<60 and B<60: r+=1
++    elif G>200 and R<60 and B<60: g+=1
++print(f"{r} {g}")'; }
++info() { hc clients -j | jq -r --arg a "$A" '.[] | select(.address==$a) | "at=\(.at[0]),\(.at[1]) ws=\(.workspace.id) mon=\(.monitor)"'; }
++${EXTRA:-true}
++echo "start: $(info)  mon2 leak(red green)=$(leak $M2)"
++# 1. pan monitor 1's view so its window slides right, past the edge onto monitor 2's area
++worst=0
++for i in $(seq 1 12); do
++    cv pan right 60 >/dev/null
++    for f in 1 2 3; do l=$(leak $M2); set -- $l; n=$(($1 + $2)); [ $n -gt $worst ] && worst=$n && wl="step $i frame $f: red=$1 green=$2 $(info)"; done
++done
++echo "end of pan: $(info)"
++assert "pan: nothing of monitor 1's window shows on monitor 2" "$([ $worst -eq 0 ] && echo ok || echo "$wl")"
++# pixels that differ between what is on screen and a forced full redraw (zoom set 1 repaints everything)
++ghost() { local n=$1
++    WAYLAND_DISPLAY=$ND grim -o "$n" -t ppm "$TMP/a.ppm"; cv zoom set 1 >/dev/null; sleep 0.5; WAYLAND_DISPLAY=$ND grim -o "$n" -t ppm "$TMP/b.ppm"
++    [ -n "${SHOTS:-}" ] && cp "$TMP/a.ppm" "$SHOTS/$2-before.ppm" && cp "$TMP/b.ppm" "$SHOTS/$2-full.ppm"
++    python3 -c '
++import sys
++a=open(sys.argv[1],"rb").read(); b=open(sys.argv[2],"rb").read()
++w=int(a.split(b"\n",3)[1].split()[0]); o=len(a)-len(a.split(b"\n",3)[3])
++print(sum(1 for i in range(o,min(len(a),len(b)),3) if a[i:i+3]!=b[i:i+3] and (i-o)//3//w>60))' "$TMP/a.ppm" "$TMP/b.ppm"; }
++if (cd "$ROOT/tests/plugin" && wayland-scanner client-header vptr.xml "$TMP/vptr-client.h" && wayland-scanner private-code vptr.xml "$TMP/vptr-code.c" &&
++    gcc -I"$TMP" -o "$TMP/vptr" vptr.c "$TMP/vptr-code.c" $(pkg-config --cflags --libs wayland-client)) 2>/dev/null; then
++    mkfifo "$TMP/ptr"; WAYLAND_DISPLAY=$ND "$TMP/vptr" <"$TMP/ptr" & PPID_=$!; exec 9>"$TMP/ptr"
++else echo "SKIP drag: no virtual pointer"; exit $fail; fi
++ptr() { echo "$@" >&9; sleep 0.05; }
++at() { ptr abs "$1" "$2" 1600 600; }
++[ -n "${NODAEMON:-}" ] && { cv quit >/dev/null 2>&1; kill $DPID 2>/dev/null; DPID=; sleep 0.3; }
++# 2. drag a window of monitor 1 across onto monitor 2: nothing may stay behind on monitor 1
++cv home >/dev/null; sleep 0.3
++hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 1700, y = 350, relative = false })" >/dev/null; sleep 0.4
++echo "before drag: $(info)"
++hc dispatch "hl.dsp.cursor.move({ x = 1850, y = 450 })" >/dev/null; ptr rel 1 0; ptr rel -1 0; sleep 0.2; echo "cursor $(hc cursorpos)"; ptr down; sleep 0.1
++for i in $(seq 1 25); do ptr rel -28 0; sleep 0.03; echo "  step $i cursor $(hc cursorpos) $(info)"; done
++ptr up; sleep 0.6
++echo "after drag: $(info)"
++g=$(ghost $M1 drag)
++assert "drag across: no ghost left on monitor 1" "$([ "$g" -lt 20 ] && echo ok || echo "$g px differ from a full redraw")"
++l=$(leak $M1); set -- $l
++assert "drag across: the window no longer shows on monitor 1" "$([ $(($1 + $2)) -eq 0 ] && echo ok || echo "red=$1 green=$2")"
++# 3. the border stays around the window while zooming and while resizing from the corner
++# border(): bounding boxes of red (window) and green (border) on an output; ok when green surrounds red on all 4 sides
++border() { WAYLAND_DISPLAY=$ND grim -o "$1" -t ppm - | python3 -c '
++import sys
++d=sys.stdin.buffer.read(); h=d.split(b"\n",3); w=int(h[1].split()[0]); px=h[3]
++R=[];G=[]
++for i in range(0,len(px),3):
++    r,g,b=px[i],px[i+1],px[i+2]; x=i//3%w; y=i//3//w
++    if y<60: continue
++    if r>200 and g<60 and b<60: R.append((x,y))
++    elif g>200 and r<60 and b<60: G.append((x,y))
++if not R: print("no window"); sys.exit()
++rx0=min(p[0] for p in R); rx1=max(p[0] for p in R); ry0=min(p[1] for p in R); ry1=max(p[1] for p in R)
++side=lambda c: sum(1 for p in G if c(p))
++l=side(lambda p:p[0]<rx0 and ry0<=p[1]<=ry1); r=side(lambda p:p[0]>rx1 and ry0<=p[1]<=ry1)
++t=side(lambda p:p[1]<ry0 and rx0<=p[0]<=rx1); b=side(lambda p:p[1]>ry1 and rx0<=p[0]<=rx1)
++hh=ry1-ry0+1; ww=rx1-rx0+1
++bad=[n for n,v,need in (("left",l,hh),("right",r,hh),("top",t,ww),("bottom",b,ww)) if v < need*0.9]
++print("ok" if not bad else f"border missing {bad}: window {ww}x{hh} at {rx0},{ry0}, green l={l} r={r} t={t} b={b}")'; }
++# put the window back on monitor 1, focused
++hc dispatch "hl.dsp.cursor.move({ x = 2000, y = 450 })" >/dev/null
++for _ in $(seq 1 25); do ptr rel 0 0; done
++hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 1800, y = 300, relative = false })" >/dev/null
++hc dispatch "hl.dsp.focus({ window = \"address:$A\" })" >/dev/null; sleep 0.5
++echo "zoom test window: $(info)"
++assert "border at 1x" "$(border $M1)"
++worst=ok
++cv zoom set 0.8 >/dev/null
++for f in $(seq 1 8); do r=$(border $M1); [ "$r" != ok ] && worst="frame $f of zoom 1 -> 0.8: $r"; done
++assert "border stays while zooming out" "$worst"
++worst=ok
++cv zoom set 1 >/dev/null
++for f in $(seq 1 8); do r=$(border $M1); [ "$r" != ok ] && worst="frame $f of zoom 0.8 -> 1: $r"; done
++assert "border stays while zooming back" "$worst"
++sleep 0.4
++# corner resize: grab just outside the bottom-right corner and drag
++read -r X Y W H <<<"$(hc clients -j | jq -r --arg a "$A" '.[] | select(.address==$a) | "\(.at[0]) \(.at[1]) \(.size[0]) \(.size[1])"')"
++hc dispatch "hl.dsp.cursor.move({ x = $((X + W + 6)), y = $((Y + H + 6)) })" >/dev/null; ptr rel 1 0; ptr rel -1 0; sleep 0.2
++ptr down; sleep 0.1
++worst=ok
++for i in $(seq 1 10); do ptr rel 12 8; r=$(border $M1); [ "$r" != ok ] && worst="resize step $i: $r"; done
++ptr up; sleep 0.4
++echo "after resize: $(hc clients -j | jq -r --arg a "$A" '.[] | select(.address==$a) | "\(.size[0])x\(.size[1])"') (was ${W}x${H})"
++assert "border stays while resizing from the corner" "$worst"
++assert "border after resizing" "$(border $M1)"
++exit $fail
+-- 
+2.56.1
+

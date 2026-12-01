@@ -1,0 +1,6 @@
+#!/bin/bash
+# Print, as JSON, the 5 shell colours an image would make (nothing is applied). Used by the wallpaper picker.
+#   hc-palette <image>
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+python "$here/palette.py" "$1"

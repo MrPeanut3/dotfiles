@@ -1,0 +1,10 @@
+# hypr-canvas settings (linked as ~/.config/hypr-canvas/config by install.sh). Read when the daemon starts.
+# New windows larger than this open at this size: 60 x 15 cells of kitty (JetBrains Mono 13, 4x6 px padding).
+open_size = 617x356
+# px kept between windows: new ones open this far apart, a window dropped closer (or on top) is pushed this far
+# away, resizes stop this far from another window
+gap = 16
+# on-screen px within which a dragged window (or a resized edge) snaps next to its neighbour, gap kept
+snap = 24
+# Window sizes are remembered per monitor and app when a window closes: ~/.local/state/hypr-canvas/sizes
+# (delete a line to forget one). A remembered size wins over open_size.

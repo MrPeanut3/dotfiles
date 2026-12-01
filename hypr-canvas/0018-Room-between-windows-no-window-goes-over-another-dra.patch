@@ -1,0 +1,1033 @@
+From bcf46f78348c601a4815d12d2b1f017abff23e3c Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 18:49:19 +0100
+Subject: [PATCH] Room between windows: no window goes over another; dragged
+ windows stop at the gap (never jump over), slide along, and snap next to each
+ other with the gap or lined up; corner resizes stop and snap the same; grow
+ and keyboard moves stop at neighbours; a closing window's size is remembered
+ per monitor and app (~/.local/state/hypr-canvas/sizes) and the next one opens
+ at it. Tests: make test-room, tests/plugin/room.sh
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile             |   7 +-
+ plugin/main.cpp      | 169 +++++++++++++++++++++++++++++++++++-
+ plugin/room.hpp      | 199 +++++++++++++++++++++++++++++++++++++++++++
+ src/daemon.rs        |  43 ++++++++--
+ src/fullscreen.rs    |   4 +
+ src/lib.rs           |   2 +
+ src/room.rs          | 122 ++++++++++++++++++++++++++
+ src/sizes.rs         |  40 +++++++++
+ tests/plugin/room.sh | 130 ++++++++++++++++++++++++++++
+ tests/room_test.cpp  | 118 +++++++++++++++++++++++++
+ 10 files changed, 823 insertions(+), 11 deletions(-)
+ create mode 100644 plugin/room.hpp
+ create mode 100644 src/room.rs
+ create mode 100644 src/sizes.rs
+ create mode 100755 tests/plugin/room.sh
+ create mode 100644 tests/room_test.cpp
+
+diff --git a/Makefile b/Makefile
+index 4ceed4b..ebada70 100644
+--- a/Makefile
++++ b/Makefile
+@@ -7,16 +7,19 @@ PREFIX ?= $(HOME)/.local
+ PLUGIN_DIR ?= $(PREFIX)/lib/hypr-canvas
+ 
+ .DEFAULT_GOAL := help
+-.PHONY: help check test-plugin build plugin install install-plugin clean
++.PHONY: help check test-room test-plugin build plugin install install-plugin clean
+ 
+ help: ## List the targets and their arguments
+ 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
+ 	@echo; echo 'Arguments (make <target> NAME=value):'
+ 	@grep -E '^## [A-Z_]+: ' $(MAKEFILE_LIST) | sed -E 's/^## ([A-Z_]+): /\1|/' | awk -F'|' '{printf "  %-26s %s\n", $$1, $$2}'
+ 
+-check: ## Run the unit and IPC tests
++check: test-room ## Run the unit and IPC tests
+ 	cargo test
+ 
++test-room: ## Check the plugin's window room rules (plugin/room.hpp: gap, snap, no overlap)
++	$(CXX) -std=c++23 -Wall -Wextra tests/room_test.cpp -o target/room_test && target/room_test
++
+ test-plugin: plugin ## Render zoomed windows in a nested Hyprland and check pixels (opens a window for a few seconds)
+ 	tests/plugin/run.sh
+ 
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 7b2030f..a8cd0b8 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -24,12 +24,18 @@
+ #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+ #include <hyprland/src/layout/LayoutManager.hpp>
+ #include <hyprland/src/desktop/state/ViewState.hpp>
++#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
++#include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
+ #include <linux/input-event-codes.h>
+ 
++#include "room.hpp"
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <filesystem>
+ #include <format>
++#include <fstream>
+ #include <optional>
+ #include <vector>
+ 
+@@ -180,6 +186,7 @@ static void setZoom(const PHLWORKSPACE& ws, float factor, const Vector2D& center
+ 
+ static CHyprSignalListener g_renderStageListener;
+ static CHyprSignalListener g_keyListener;
++static CHyprSignalListener g_closeListener;
+ static CFunctionHook* g_hookWindowAt = nullptr;
+ static CFunctionHook* g_hookWindowSurfaceAt = nullptr;
+ static CFunctionHook* g_hookSurfaceBox = nullptr;
+@@ -389,6 +396,152 @@ static void hkRenderMonitor(void* thisptr, PHLMONITOR monitor, bool commit) {
+     ((FRenderMonitor)g_hookRenderMonitor->m_original)(thisptr, monitor, commit);
+ }
+ 
++// ---- Room between windows: no window goes over another, dragged windows snap next to each other with `gap`
++// between, and every window's size is remembered per monitor and app when it closes (the daemon opens the
++// next one of that app on that monitor at that size).
++
++static double g_gap  = 16; // `gap` in ~/.config/hypr-canvas/config, the same gap new windows get
++static double g_snap = 24; // `snap`: on-screen px within which a dragged window or edge is pulled onto its neighbour
++
++static std::string envDir(const char* var, const char* fallback) {
++    if (const char* v = getenv(var); v && *v)
++        return v;
++    const char* home = getenv("HOME");
++    return std::format("{}/{}", home ? home : "", fallback);
++}
++
++static void loadSettings() {
++    std::ifstream f(envDir("XDG_CONFIG_HOME", ".config") + "/hypr-canvas/config");
++    std::string   line;
++    while (std::getline(f, line)) {
++        line          = line.substr(0, line.find('#'));
++        const auto eq = line.find('=');
++        if (eq == std::string::npos)
++            continue;
++        auto trim = [](std::string s) {
++            s.erase(0, s.find_first_not_of(" \t"));
++            s.erase(s.find_last_not_of(" \t") + 1);
++            return s;
++        };
++        const auto key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
++        try {
++            if (key == "gap")
++                g_gap = std::max(0.0, std::stod(value));
++            else if (key == "snap")
++                g_snap = std::max(0.0, std::stod(value));
++        } catch (...) {}
++    }
++}
++
++// Real fullscreen, or the daemon's `fullscreen near` (drawn at 1x: the unzoom list): meant to cover the others.
++static bool isBig(const PHLWINDOW& w) {
++    if (Fullscreen::controller() && Fullscreen::controller()->isFullscreen(w))
++        return true;
++    return std::ranges::any_of(g_exempt, [&](const SExempt& e) { return e.to == 1.0f && e.window.lock() == w; });
++}
++
++static room::Box boxOf(const CBox& b) {
++    return {b.x, b.y, b.w, b.h};
++}
++
++// The windows `me` must keep clear of: the others on its desktop that can be seen (the monitor's area at its
++// zoom). Windows the daemon parked off screen sit at stale spots, so they are left out.
++static std::vector<room::Box> obstacles(const PHLWINDOW& me) {
++    std::vector<room::Box> out;
++    const auto             mon = monitorOf(me);
++    if (!mon || !me->m_workspace || isBig(me))
++        return out;
++    CBox view = {mon->m_position, mon->m_size};
++    if (auto z = zoomOf(mon->m_activeWorkspace))
++        view = {z->center + (view.pos() - z->center) / z->factor, view.size() / z->factor};
++    for (auto const& w : Desktop::windowState()->windows()) {
++        if (!w || w == me || !w->mapped() || !w->isFloating() || w->m_workspace != me->m_workspace || isBig(w))
++            continue;
++        const auto t = w->layoutTarget();
++        if (!t)
++            continue;
++        const CBox b = t->position();
++        if (b.w > 0 && b.h > 0 && !b.intersection(view).empty())
++            out.push_back(boxOf(b));
++    }
++    return out;
++}
++
++// Snap distance on the canvas: the same on screen at any zoom.
++static double snapFor(const PHLWINDOW& w) {
++    auto z = zoomOf(w);
++    return z ? g_snap / z->factor : g_snap;
++}
++
++// Where a dragged window's corner goes when the cursor asks for `corner`: snapped onto a neighbour if one is
++// close, and never through or over one (it stops at the gap, and slides along it on the free axis).
++static Vector2D roomyCorner(const PHLWINDOW& w, const SP<Layout::ITarget>& t, const Vector2D& corner) {
++    const auto obs = obstacles(w);
++    if (obs.empty())
++        return corner;
++    const room::Box now  = boxOf(t->position());
++    const room::Box want = room::snapped({corner.x, corner.y, now.w, now.h}, obs, g_gap, snapFor(w));
++    const room::Box got  = room::moved(now, want.x - now.x, want.y - now.y, obs, g_gap);
++    return Vector2D{got.x, got.y}.round();
++}
++
++// After Hyprland resized a window from `before`: moving edges snap onto neighbours, and none goes over one.
++static void roomyResize(const PHLWINDOW& w, const SP<Layout::ITarget>& t, const CBox& before) {
++    const CBox after = t->position();
++    if (after == before)
++        return;
++    const auto obs = obstacles(w);
++    if (obs.empty())
++        return;
++    const room::Box b = boxOf(before), a = boxOf(after);
++    // the edges this drag moves
++    const room::Edges e   = {.left = std::abs(a.x - b.x) > 0.5, .right = std::abs(a.r() - b.r()) > 0.5, .top = std::abs(a.y - b.y) > 0.5, .bottom = std::abs(a.b() - b.b()) > 0.5};
++    const Vector2D    min = w->minSize().value_or(Vector2D{20, 20});
++    room::Box         fix = room::snappedEdges(a, e, obs, g_gap, snapFor(w), min.x, min.y);
++    fix                   = room::fitted(b, fix, obs, g_gap);
++    CBox out              = {fix.x, fix.y, fix.w, fix.h};
++    out.round();
++    if (out == after)
++        return;
++    t->setPositionGlobal(out);
++    t->warpPositionSize();
++}
++
++static std::string sizesFile() {
++    return envDir("XDG_STATE_HOME", ".local/state") + "/hypr-canvas/sizes";
++}
++
++// A window closing: remember its size for its app on its monitor, one `monitor<TAB>app<TAB>w<TAB>h` line each.
++// Not while it is big (Super+F or fullscreen): the size to come back to is the normal one.
++static void rememberSize(const PHLWINDOW& w) {
++    if (!w || !w->isFloating() || isBig(w))
++        return;
++    const auto mon = monitorOf(w);
++    const auto t   = w->layoutTarget();
++    const auto app = w->metadata().appID();
++    if (!mon || !t || app.empty() || app.find_first_of("\t\n") != std::string::npos)
++        return;
++    const CBox b = t->position();
++    const int  W = (int)std::lround(b.w), H = (int)std::lround(b.h);
++    if (W < 50 || H < 50)
++        return;
++    const auto    path = sizesFile();
++    const auto    key  = std::format("{}\t{}\t", mon->m_name, app);
++    std::string   kept, line;
++    std::ifstream in(path);
++    while (std::getline(in, line))
++        if (!line.empty() && !line.starts_with(key))
++            kept += line + "\n";
++    kept += std::format("{}{}\t{}\n", key, W, H);
++    std::error_code ec;
++    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
++    const auto tmp = path + ".tmp";
++    if (std::ofstream out(tmp); out << kept) {
++        out.close();
++        std::filesystem::rename(tmp, path, ec);
++    }
++}
++
+ using FDragMove = void (*)(void* thisptr, const Vector2D& mousePos);
+ 
+ // Hyprland moves and resizes by the raw cursor delta; on a zoomed window that is `factor` times too small on screen.
+@@ -421,12 +574,16 @@ static void hkDragMove(void* thisptr, const Vector2D& mousePos) {
+                 g_pHyprRenderer->damageWindow(w, true); // the monitor it leaves repaints where it was drawn
+             Desktop::globalWindowController()->moveWindowToWorkspace(w, to->m_activeWorkspace); // placed below
+         }
+-        const Vector2D corner = unzoomed(mousePos, to) - *g_grab;
++        const Vector2D corner = roomyCorner(w, t, unzoomed(mousePos, to) - *g_grab);
+         return orig(thisptr, drag.m_beginDragXY + (corner - drag.m_beginDragPositionXY));
+     }
++    const CBox before = t->position();
+     if (auto z = zoomOf(w))
+-        return orig(thisptr, drag.m_beginDragXY + (mousePos - drag.m_beginDragXY) / z->factor);
+-    orig(thisptr, mousePos);
++        orig(thisptr, drag.m_beginDragXY + (mousePos - drag.m_beginDragXY) / z->factor);
++    else
++        orig(thisptr, mousePos);
++    if (const auto m = drag.mode(); (m == MBIND_RESIZE || m == MBIND_RESIZE_BLOCK_RATIO || m == MBIND_RESIZE_FORCE_RATIO) && t == drag.target())
++        roomyResize(w, t, before);
+ }
+ 
+ using FMouseDown = void (*)(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer);
+@@ -597,6 +754,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     // The zoom only lasts while Super is held: letting go of it while any monitor is zoomed tells the daemon,
+     // which puts every monitor back to 1x and keeps what is under the cursor under it. (A release bind on a
+     // modifier did not fire on the real keyboard for Alt, so this watches the keys and the modifier state.)
++    loadSettings();
++    // A closing window's size is remembered for its app on its monitor (rememberSize); the daemon opens the next
++    // one at that size. The event comes while the window is still mapped, so its workspace and box are intact.
++    g_closeListener = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) { rememberSize(w); });
++
+     g_keyListener = Event::bus()->m_events.input.keyboard.key.listen([](IKeyboard::SKeyEvent e, Event::SCallbackInfo&) {
+         // Any key going up, then (once Hyprland has updated the modifiers) is Super still held? Checking the
+         // modifier instead of the keycode also covers a key remapped to Super.
+@@ -722,6 +884,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+     }
+     g_renderStageListener.reset();
+     g_keyListener.reset();
++    g_closeListener.reset();
+     g_zooms.clear();
+     g_exempt.clear();
+ }
+diff --git a/plugin/room.hpp b/plugin/room.hpp
+new file mode 100644
+index 0000000..7ecbbd1
+--- /dev/null
++++ b/plugin/room.hpp
+@@ -0,0 +1,199 @@
++// Room between windows: a dragged or resized window keeps `gap` px clear of the others, can't pass through them,
++// and snaps to them. Plain geometry, no Hyprland types, so tests/room_test.cpp can check it on its own.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace room {
++
++    struct Box {
++        double x = 0, y = 0, w = 0, h = 0;
++        double r() const {
++            return x + w;
++        }
++        double b() const {
++            return y + h;
++        }
++        bool operator==(const Box&) const = default;
++    };
++
++    // Rounding slack: Hyprland rounds positions, so a window exactly on the gap line must count as clear.
++    inline constexpr double EPS = 0.01;
++
++    // `a` comes closer than `gap` to `o` (touching the gap line is fine).
++    inline bool hits(const Box& a, const Box& o, double gap) {
++        return a.x < o.r() + gap - EPS && o.x - gap + EPS < a.r() && a.y < o.b() + gap - EPS && o.y - gap + EPS < a.b();
++    }
++
++    // How far `a` can go along one axis (`d`, signed) before it comes within `gap` of a window it is clear of now.
++    // A window `a` already overlaps never blocks, so a window that got stuck on another can always be dragged out.
++    inline double reach(const Box& a, double d, bool horizontal, const std::vector<Box>& obs, double gap) {
++        for (auto const& o : obs) {
++            if (horizontal) {
++                if (!(a.y < o.b() + gap - EPS && o.y - gap + EPS < a.b()))
++                    continue; // passes above or below it
++                if (d > 0 && a.r() <= o.x - gap + EPS)
++                    d = std::max(0.0, std::min(d, o.x - gap - a.r()));
++                else if (d < 0 && a.x >= o.r() + gap - EPS)
++                    d = std::min(0.0, std::max(d, o.r() + gap - a.x));
++            } else {
++                if (!(a.x < o.r() + gap - EPS && o.x - gap + EPS < a.r()))
++                    continue;
++                if (d > 0 && a.b() <= o.y - gap + EPS)
++                    d = std::max(0.0, std::min(d, o.y - gap - a.b()));
++                else if (d < 0 && a.y >= o.b() + gap - EPS)
++                    d = std::min(0.0, std::max(d, o.b() + gap - a.y));
++            }
++        }
++        return d;
++    }
++
++    // `a` moved toward `a + (dx, dy)` as far as the others let it, sliding along a window it runs into.
++    // Each axis is swept on its own, in both orders; the one that ends closer to the target wins.
++    inline Box moved(const Box& a, double dx, double dy, const std::vector<Box>& obs, double gap) {
++        auto go = [&](bool xFirst) {
++            Box b = a;
++            for (int i = 0; i < 2; i++) {
++                const bool horizontal = (i == 0) == xFirst;
++                const double d        = reach(b, horizontal ? dx : dy, horizontal, obs, gap);
++                (horizontal ? b.x : b.y) += d;
++            }
++            return b;
++        };
++        const Box p = go(true), q = go(false);
++        auto      off = [&](const Box& b) { return std::hypot(a.x + dx - b.x, a.y + dy - b.y); };
++        return off(p) <= off(q) ? p : q;
++    }
++
++    // Distance between two ranges, 0 or less when they overlap.
++    inline double apart(double lo1, double hi1, double lo2, double hi2) {
++        return std::max(lo2 - hi1, lo1 - hi2);
++    }
++
++    // `a` pulled onto a nearby window within `snap` px: next to it with exactly `gap` between, or lined up with
++    // the window above or below (same left/right edge) or beside it (same top/bottom edge).
++    inline Box snapped(Box a, const std::vector<Box>& obs, double gap, double snap) {
++        double bestX = snap + EPS, bestY = snap + EPS, toX = a.x, toY = a.y;
++        auto   tryX = [&](double to) {
++            if (const double d = std::abs(to - a.x); d < bestX) {
++                bestX = d;
++                toX   = to;
++            }
++        };
++        auto tryY = [&](double to) {
++            if (const double d = std::abs(to - a.y); d < bestY) {
++                bestY = d;
++                toY   = to;
++            }
++        };
++        for (auto const& o : obs) {
++            const double dx = apart(a.x, a.r(), o.x, o.r()), dy = apart(a.y, a.b(), o.y, o.b());
++            if (dy < 0) { // side by side
++                tryX(o.r() + gap);
++                tryX(o.x - gap - a.w);
++            }
++            if (dx < 0) { // above or below
++                tryY(o.b() + gap);
++                tryY(o.y - gap - a.h);
++            }
++            if (dy >= -EPS && dy <= gap + snap && dx < snap) { // stacked: line up the left or right edges
++                tryX(o.x);
++                tryX(o.r() - a.w);
++            }
++            if (dx >= -EPS && dx <= gap + snap && dy < snap) { // beside: line up the tops or bottoms
++                tryY(o.y);
++                tryY(o.b() - a.h);
++            }
++        }
++        a.x = toX;
++        a.y = toY;
++        return a;
++    }
++
++    struct Edges {
++        bool left = false, right = false, top = false, bottom = false;
++    };
++
++    // The moving edges of a resize pulled onto a nearby window within `snap` px: to the gap line next to it, or in
++    // line with its far edge. An edge is not snapped if that would make the window smaller than `min`.
++    inline Box snappedEdges(Box a, Edges e, const std::vector<Box>& obs, double gap, double snap, double minW, double minH) {
++        double l = a.x, r = a.r(), t = a.y, b = a.b();
++        auto   pick = [&](double& edge, double from, auto&& wanted) {
++            double best = snap + EPS;
++            for (auto const& o : obs)
++                for (double to : wanted(o))
++                    if (const double d = std::abs(to - from); d < best) {
++                        best = d;
++                        edge = to;
++                    }
++        };
++        using V = std::vector<double>;
++        if (e.right)
++            pick(r, a.r(), [&](const Box& o) {
++                const double dy = apart(a.y, a.b(), o.y, o.b());
++                return dy < 0 ? V{o.x - gap} : dy <= gap + snap ? V{o.r()} : V{};
++            });
++        if (e.left)
++            pick(l, a.x, [&](const Box& o) {
++                const double dy = apart(a.y, a.b(), o.y, o.b());
++                return dy < 0 ? V{o.r() + gap} : dy <= gap + snap ? V{o.x} : V{};
++            });
++        if (e.bottom)
++            pick(b, a.b(), [&](const Box& o) {
++                const double dx = apart(a.x, a.r(), o.x, o.r());
++                return dx < 0 ? V{o.y - gap} : dx <= gap + snap ? V{o.b()} : V{};
++            });
++        if (e.top)
++            pick(t, a.y, [&](const Box& o) {
++                const double dx = apart(a.x, a.r(), o.x, o.r());
++                return dx < 0 ? V{o.b() + gap} : dx <= gap + snap ? V{o.y} : V{};
++            });
++        if (r - l >= minW) {
++            a.x = l;
++            a.w = r - l;
++        }
++        if (b - t >= minH) {
++            a.y = t;
++            a.h = b - t;
++        }
++        return a;
++    }
++
++    // A resize from `before` to `now` pulled back so it stays `gap` clear of every window `before` was clear of.
++    // For each window it ran into, one edge that crossed goes back to the gap line; of those, the biggest box wins.
++    inline Box fitted(const Box& before, Box now, const std::vector<Box>& obs, double gap) {
++        for (auto const& o : obs) {
++            if (hits(before, o, gap) || !hits(now, o, gap))
++                continue;
++            std::vector<Box> c;
++            if (before.r() <= o.x - gap + EPS) {
++                Box n = now;
++                n.w   = o.x - gap - n.x;
++                c.push_back(n);
++            }
++            if (before.x >= o.r() + gap - EPS) {
++                Box n = now;
++                n.x   = o.r() + gap;
++                n.w   = now.r() - n.x;
++                c.push_back(n);
++            }
++            if (before.b() <= o.y - gap + EPS) {
++                Box n = now;
++                n.h   = o.y - gap - n.y;
++                c.push_back(n);
++            }
++            if (before.y >= o.b() + gap - EPS) {
++                Box n = now;
++                n.y   = o.b() + gap;
++                n.h   = now.b() - n.y;
++                c.push_back(n);
++            }
++            if (c.empty())
++                return before;
++            now = *std::ranges::max_element(c, {}, [](const Box& n) { return std::max(0.0, n.w) * std::max(0.0, n.h); });
++        }
++        return now;
++    }
++}
+diff --git a/src/daemon.rs b/src/daemon.rs
+index a80a67d..faf2809 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -10,6 +10,9 @@ use crate::ipc::{focus_direction_expr, focus_expr, glide_animation_expr, move_an
+ use crate::model::{parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::{cycle_target, find_target};
+ use crate::place::{spiral_free, Rng};
++use crate::json::Json;
++use crate::room::movable;
++use crate::sizes;
+ pub use crate::server::run;
+ use crate::fullscreen::Big;
+ use crate::zoom::Zoom;
+@@ -278,7 +281,12 @@ impl Daemon {
+                 let zoom = self.zoom(&s);
+                 let bounds = s.viewport(zoom);
+                 let step = zoom.distance(self.cfg.step);
+-                let (dx, dy) = (vx * step, vy * step);
++                // it stops `gap` short of a window in the way instead of jumping over or onto it
++                let others: Vec<Rect> = self.placed(&s).into_iter().filter(|(a, _)| *a != win.addr).map(|(_, r)| r).collect();
++                let (dx, dy) = movable(&win.rect, vx * step, vy * step, &others, self.cfg.gap);
++                if (dx, dy) == (0, 0) {
++                    return ok();
++                }
+                 let r = Rect::new(win.rect.x + dx, win.rect.y + dy, win.rect.w, win.rect.h);
+                 // Past the edge of its monitor the window stays put and the rest of the canvas moves instead.
+                 let over = |lo: i32, hi: i32, vlo: i32, vhi: i32, d: i32| match d.signum() {
+@@ -402,13 +410,23 @@ impl Daemon {
+         let s = self.refresh()?.on(ws);
+         let Some(mut me) = self.canvas.screen_rect(&addr) else { return Ok(()) };
+         let mut exprs = Vec::new();
+-        if let Some((mw, mh)) = self.cfg.open_size {
+-            if me.w > mw || me.h > mh {
+-                (me.w, me.h) = (me.w.min(mw), me.h.min(mh));
+-                exprs.push(resize_expr(&addr, me.w, me.h));
++        let zoom = self.zoom(&s);
++        // The size this app had when one of its windows last closed on this monitor (the plugin writes it), else
++        // `open_size` as the largest size. Never larger than the view less the gap on each side.
++        let remembered = self.app_and_monitor(&addr, ws)?.and_then(|(app, mon)| sizes::remembered(&mon, &app));
++        let want = match (remembered, self.cfg.open_size) {
++            (Some(size), _) => Some(size),
++            (None, Some((mw, mh))) if me.w > mw || me.h > mh => Some((me.w.min(mw), me.h.min(mh))),
++            _ => None,
++        };
++        if let Some((w, h)) = want {
++            let room = s.viewport(zoom).grow(-self.cfg.gap);
++            let (w, h) = (w.min(room.w).max(1), h.min(room.h).max(1));
++            if (w, h) != (me.w, me.h) {
++                (me.w, me.h) = (w, h);
++                exprs.push(resize_expr(&addr, w, h));
+             }
+         }
+-        let zoom = self.zoom(&s);
+         let a = s.focus().center;
+         let c = s.focus().rect.center();
+         let mid = zoom.to_world((c.0 as f64, c.1 as f64), a, a);
+@@ -432,6 +450,19 @@ impl Daemon {
+         self.glide(&s, to, vec![], None)
+     }
+ 
++    /// The app (Hyprland's class) of window `addr` and the name of the monitor showing workspace `ws`.
++    fn app_and_monitor(&self, addr: &str, ws: i64) -> io::Result<Option<(String, String)>> {
++        let clients = self.hypr.json("clients")?;
++        let app = clients.arr().iter().find(|c| c.get("address").and_then(Json::str) == Some(addr)).and_then(|c| c.get("class")?.str());
++        let monitors = self.hypr.json("monitors")?;
++        let mon = monitors
++            .arr()
++            .iter()
++            .find(|m| m.get("activeWorkspace").and_then(|w| w.get("id")).and_then(Json::int) == Some(ws))
++            .and_then(|m| m.get("name")?.str());
++        Ok(app.zip(mon).filter(|(a, _)| !a.is_empty()).map(|(a, m)| (a.to_string(), m.to_string())))
++    }
++
+     /// One drag frame. A failure ends the drag so a broken socket cannot spam errors at 60 Hz.
+     pub fn tick(&mut self) -> io::Result<()> {
+         let Some(mut d) = self.drag.take() else { return Ok(()) };
+diff --git a/src/fullscreen.rs b/src/fullscreen.rs
+index 3d402b4..f599b30 100644
+--- a/src/fullscreen.rs
++++ b/src/fullscreen.rs
+@@ -8,6 +8,7 @@ use crate::daemon::Daemon;
+ use crate::ipc::{fullscreen_expr, move_animation_expr, move_expr, pop_animation_expr, resize_expr, top_expr, unzoom_expr};
+ use crate::scale::{scaled, FACTOR};
+ use crate::model::Rect;
++use crate::room::fitted;
+ use std::io;
+ use std::time::{Duration, Instant};
+ 
+@@ -134,6 +135,9 @@ impl Daemon {
+         let zoom = self.canvas.zoom(win.ws);
+         let area = on.viewport(zoom).grow(-zoom.distance(self.cfg.fullscreen_gap + self.cfg.border));
+         let r = scaled(win.rect, area, if grow { FACTOR } else { 1.0 / FACTOR });
++        // growing stops `gap` short of the windows around it, each side on its own
++        let others: Vec<Rect> = self.canvas.placed_on(win.ws).into_iter().filter(|(a, _)| *a != win.addr).map(|(_, r)| r).collect();
++        let r = if grow { fitted(&win.rect, r, &others, self.cfg.gap) } else { r };
+         if r == win.rect {
+             return Ok("ok".into());
+         }
+diff --git a/src/lib.rs b/src/lib.rs
+index b849dc0..ae665b2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,6 +8,8 @@ pub mod json;
+ pub mod model;
+ pub mod nav;
+ pub mod place;
++pub mod room;
+ pub mod scale;
+ mod server;
++pub mod sizes;
+ pub mod zoom;
+diff --git a/src/room.rs b/src/room.rs
+new file mode 100644
+index 0000000..f46d66d
+--- /dev/null
++++ b/src/room.rs
+@@ -0,0 +1,122 @@
++//! Room between windows, for what the daemon moves or resizes itself (Super+Shift+arrows, grow, new windows): no
++//! window goes over another, and `gap` px stay between them. The plugin does the same for mouse drags
++//! (`plugin/room.hpp`). Windows that already overlap one another never block each other.
++
++use crate::model::Rect;
++
++/// `a` comes closer than `gap` to `o`.
++pub fn hits(a: &Rect, o: &Rect, gap: i32) -> bool {
++    a.intersects(&o.grow(gap))
++}
++
++/// How far `a` can go along one axis (`d`, signed) before it comes within `gap` of a window it is clear of now.
++fn reach(a: &Rect, mut d: i32, horizontal: bool, others: &[Rect], gap: i32) -> i32 {
++    for o in others.iter().map(|o| o.grow(gap)) {
++        if horizontal {
++            if !(a.y < o.bottom() && o.y < a.bottom()) {
++                continue;
++            }
++            if d > 0 && a.right() <= o.x {
++                d = d.min(o.x - a.right());
++            } else if d < 0 && a.x >= o.right() {
++                d = d.max(o.right() - a.x);
++            }
++        } else {
++            if !(a.x < o.right() && o.x < a.right()) {
++                continue;
++            }
++            if d > 0 && a.bottom() <= o.y {
++                d = d.min(o.y - a.bottom());
++            } else if d < 0 && a.y >= o.bottom() {
++                d = d.max(o.bottom() - a.y);
++            }
++        }
++    }
++    d
++}
++
++/// The part of the move `(dx, dy)` that `a` can make without passing through or over another window.
++pub fn movable(a: &Rect, dx: i32, dy: i32, others: &[Rect], gap: i32) -> (i32, i32) {
++    let go = |x_first: bool| {
++        let mut b = *a;
++        for i in 0..2 {
++            let horizontal = (i == 0) == x_first;
++            let d = reach(&b, if horizontal { dx } else { dy }, horizontal, others, gap);
++            if horizontal { b.x += d } else { b.y += d }
++        }
++        (b.x - a.x, b.y - a.y)
++    };
++    let (p, q) = (go(true), go(false));
++    let off = |m: (i32, i32)| ((dx - m.0) as i64).pow(2) + ((dy - m.1) as i64).pow(2);
++    if off(p) <= off(q) { p } else { q }
++}
++
++/// A resize from `before` to `now` pulled back so it stays `gap` clear of every window `before` was clear of: for
++/// each window it ran into, one edge that crossed goes back to the gap line (the biggest result wins).
++pub fn fitted(before: &Rect, mut now: Rect, others: &[Rect], gap: i32) -> Rect {
++    for o in others {
++        if hits(before, o, gap) || !hits(&now, o, gap) {
++            continue;
++        }
++        let g = o.grow(gap);
++        let mut c = Vec::new();
++        if before.right() <= g.x {
++            c.push(Rect::new(now.x, now.y, g.x - now.x, now.h));
++        }
++        if before.x >= g.right() {
++            c.push(Rect::new(g.right(), now.y, now.right() - g.right(), now.h));
++        }
++        if before.bottom() <= g.y {
++            c.push(Rect::new(now.x, now.y, now.w, g.y - now.y));
++        }
++        if before.y >= g.bottom() {
++            c.push(Rect::new(now.x, g.bottom(), now.w, now.bottom() - g.bottom()));
++        }
++        match c.into_iter().max_by_key(|r| r.area()) {
++            Some(r) => now = r,
++            None => return *before,
++        }
++    }
++    now
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const GAP: i32 = 16;
++    const OTHER: Rect = Rect { x: 500, y: 100, w: 200, h: 200 };
++
++    #[test]
++    fn a_move_stops_at_the_gap_and_never_jumps_over() {
++        let a = Rect::new(100, 100, 200, 200);
++        assert_eq!(movable(&a, 400, 0, &[OTHER], GAP), (184, 0));
++        assert_eq!(movable(&a, 2000, 0, &[OTHER], GAP), (184, 0));
++        assert_eq!(movable(&a, 400, 40, &[OTHER], GAP), (184, 40));
++        assert_eq!(movable(&a, 0, 400, &[OTHER], GAP), (0, 400));
++    }
++
++    #[test]
++    fn a_window_already_on_top_of_another_can_leave() {
++        let a = Rect::new(550, 150, 100, 100);
++        assert_eq!(movable(&a, 0, -300, &[OTHER], GAP), (0, -300));
++    }
++
++    #[test]
++    fn growing_stops_at_the_neighbour() {
++        let before = Rect::new(100, 100, 300, 200);
++        let grown = Rect::new(40, 80, 520, 240); // grown around its middle, past the gap line at 484
++        let r = fitted(&before, grown, &[OTHER], GAP);
++        assert_eq!(r, Rect::new(40, 80, 444, 240));
++        assert!(!hits(&r, &OTHER, GAP));
++        assert_eq!(fitted(&before, grown, &[Rect::new(484, 100, 10, 10)], GAP).right(), 468);
++    }
++
++    #[test]
++    fn growing_into_a_corner_keeps_the_bigger_box() {
++        let before = Rect::new(100, 100, 380, 180); // left of OTHER, its gap line at 484
++        let r = fitted(&before, Rect::new(100, 100, 500, 300), &[OTHER], GAP);
++        assert!(!hits(&r, &OTHER, GAP));
++        assert_eq!(r, Rect::new(100, 100, 384, 300));
++    }
++}
+diff --git a/src/sizes.rs b/src/sizes.rs
+new file mode 100644
+index 0000000..a852db8
+--- /dev/null
++++ b/src/sizes.rs
+@@ -0,0 +1,40 @@
++//! Window sizes remembered per monitor and app. The plugin writes one `monitor<TAB>app<TAB>w<TAB>h` line per pair
++//! to ~/.local/state/hypr-canvas/sizes when a window closes; a new window of that app on that monitor opens at it.
++
++pub fn path() -> String {
++    let dir = std::env::var("XDG_STATE_HOME")
++        .ok()
++        .filter(|d| !d.is_empty())
++        .unwrap_or_else(|| format!("{}/.local/state", std::env::var("HOME").unwrap_or_default()));
++    format!("{dir}/hypr-canvas/sizes")
++}
++
++/// The size remembered for `app` on `monitor` in `text` (the file's contents).
++pub fn find(text: &str, monitor: &str, app: &str) -> Option<(i32, i32)> {
++    text.lines().rev().find_map(|line| {
++        let mut f = line.split('\t');
++        if f.next()? != monitor || f.next()? != app {
++            return None;
++        }
++        let (w, h) = (f.next()?.trim().parse().ok()?, f.next()?.trim().parse().ok()?);
++        (w > 0 && h > 0).then_some((w, h))
++    })
++}
++
++pub fn remembered(monitor: &str, app: &str) -> Option<(i32, i32)> {
++    find(&std::fs::read_to_string(path()).ok()?, monitor, app)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn finds_the_size_for_that_app_on_that_monitor() {
++        let text = "DP-1\tkitty\t617\t356\nDP-2\tkitty\t900\t1400\nDP-1\torg.gnome.Nautilus\t1000\t700\nbroken line\n";
++        assert_eq!(find(text, "DP-2", "kitty"), Some((900, 1400)));
++        assert_eq!(find(text, "DP-1", "kitty"), Some((617, 356)));
++        assert_eq!(find(text, "DP-2", "org.gnome.Nautilus"), None);
++        assert_eq!(find(text, "DP-1", "kit"), None);
++    }
++}
+diff --git a/tests/plugin/room.sh b/tests/plugin/room.sh
+new file mode 100755
+index 0000000..56c6939
+--- /dev/null
++++ b/tests/plugin/room.sh
+@@ -0,0 +1,130 @@
++#!/usr/bin/env bash
++# Room between windows, in a nested Hyprland with the plugin and the daemon: a dragged window stops `gap` short of
++# another (never jumps over it), slides along it, snaps next to it; a corner resize stops at it; grow stops at it;
++# a closing window's size is remembered for its app on its monitor and the next one opens at that size.
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg/hypr-canvas" "$TMP/state"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++printf 'gap = 16\nsnap = 24\n' >"$TMP/cfg/hypr-canvas/config"
++export XDG_STATE_HOME=$TMP/state # the plugin (inside Hyprland) writes the sizes there, the daemon reads them
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "", mode = "1600x900@60", position = "0x0", scale = 1 })
++hl.config({ general = { border_size = 2 }, animations = { enabled = false }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true } })
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++hl.bind("mouse:272", hl.dsp.window.drag(), { mouse = true })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++XDG_CONFIG_HOME=$TMP/cfg AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++cleanup() {
++    [ -n "${DPID:-}" ] && kill $DPID 2>/dev/null
++    [ -n "${PPID_:-}" ] && kill $PPID_ 2>/dev/null
++    for p in $(pgrep -f "kitty --class tR"); do kill "$p" 2>/dev/null; done
++    kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"
++}
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc plugin load "$SO" >/dev/null
++MON=$(hc monitors -j | jq -r '.[0].name')
++open() { # class
++    WAYLAND_DISPLAY=$ND kitty --class "$1" -o confirm_os_window_close=0 >/dev/null 2>&1 &
++    for _ in $(seq 40); do hc clients -j | jq -e ".[] | select(.class==\"$1\")" >/dev/null && break; sleep 0.25; done
++    sleep 0.3
++}
++addr() { hc clients -j | jq -r ".[] | select(.class==\"$1\") | .address" | head -1; }
++geo() { hc clients -j | jq -r ".[] | select(.class==\"$1\") | \"\(.at[0]) \(.at[1]) \(.size[0]) \(.size[1])\"" | head -1; }
++put() { # class x y w h
++    local a; a=$(addr "$1")
++    hc dispatch "hl.dsp.window.resize({ window = \"address:$a\", x = $4, y = $5, relative = false })" >/dev/null
++    hc dispatch "hl.dsp.window.move({ window = \"address:$a\", x = $2, y = $3, relative = false })" >/dev/null
++    sleep 0.3
++}
++open tRa; open tRb
++cv daemon >"$TMP/daemon.log" 2>&1 & DPID=$!
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++
++if (cd "$ROOT/tests/plugin" && wayland-scanner client-header vptr.xml "$TMP/vptr-client.h" && wayland-scanner private-code vptr.xml "$TMP/vptr-code.c" &&
++    gcc -I"$TMP" -o "$TMP/vptr" vptr.c "$TMP/vptr-code.c" $(pkg-config --cflags --libs wayland-client)) 2>/dev/null; then
++    mkfifo "$TMP/ptr"; WAYLAND_DISPLAY=$ND "$TMP/vptr" <"$TMP/ptr" & PPID_=$!; exec 9>"$TMP/ptr"
++else echo "SKIP: no virtual pointer"; exit 1; fi
++ptr() { echo "$@" >&9; }
++# drag from (x, y) by (dx, dy) in n steps
++drag() {
++    local x=$1 y=$2 dx=$3 dy=$4 n=${5:-20}
++    ptr abs "$x" "$y" 1600 900; ptr sleep 60; ptr down; ptr sleep 60
++    for _ in $(seq "$n"); do ptr rel $((dx / n)) $((dy / n)); ptr sleep 16; done
++    ptr sleep 60; ptr up; ptr sleep 200
++    sleep $(awk "BEGIN { print (60 + 60 + $n * 16 + 60 + 200) / 1000 + 0.4 }") # vptr sleeps on its own queue: wait them out
++}
++
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++is() { [ "$1" = "$2" ] && echo ok || echo "got '$1', want '$2'"; }
++
++# B stays at 800,100 400x300 (its gap line on the left is x = 784)
++reset() { put tRb 800 100 400 300; put tRa "$1" "$2" 400 300; }
++
++reset 100 100
++drag 300 250 1000 0
++assert "drag into a window: stops at the gap" "$(is "$(geo tRa)" "384 100 400 300")"
++
++reset 100 100
++drag 300 250 1000 0 2
++assert "a fast drag never jumps over it" "$(is "$(geo tRa)" "384 100 400 300")"
++
++reset 100 100
++drag 300 250 1000 60
++assert "diagonal: slides along its side" "$(is "$(geo tRa)" "384 160 400 300")"
++
++reset 100 110
++drag 300 250 260 0
++assert "close by: snaps next to it with the gap, tops lined up" "$(is "$(geo tRa)" "384 100 400 300")"
++
++reset 100 500
++drag 300 650 1000 0
++assert "below it: passes freely" "$(is "$(geo tRa)" "1100 500 400 300")"
++
++reset 100 100
++drag 510 410 600 0
++assert "corner resize: stops at the gap" "$(is "$(geo tRa)" "100 100 684 300")"
++
++reset 100 100
++drag 510 410 268 -6
++assert "corner resize: edge snaps to the gap line, bottoms lined up" "$(is "$(geo tRa)" "100 100 684 300")"
++
++# grow (Super + front side button) stops at the neighbour
++put tRa 100 100 600 300
++hc dispatch "hl.dsp.focus({ window = \"address:$(addr tRa)\" })" >/dev/null; sleep 0.2
++cv grow >/dev/null; sleep 0.6
++assert "grow stops at the neighbour" "$(geo tRa | awk '{ print ($1 + $3 <= 784) ? "ok" : $0 }')"
++
++# keyboard move (Super+Shift+arrow) stops at it
++put tRa 100 100 400 300
++hc dispatch "hl.dsp.focus({ window = \"address:$(addr tRa)\" })" >/dev/null; sleep 0.2
++cv move right >/dev/null; sleep 0.8
++assert "keyboard move stops at the gap" "$(is "$(geo tRa)" "384 100 400 300")"
++
++# size memory: close at 700x500, the next one opens at 700x500
++put tRa 100 100 700 500
++hc dispatch "hl.dsp.window.close({ window = \"address:$(addr tRa)\" })" >/dev/null; sleep 0.6
++assert "closing remembers the size" "$(is "$(grep "tRa" "$TMP/state/hypr-canvas/sizes" 2>/dev/null)" "$MON	tRa	700	500")"
++open tRa; sleep 0.6
++assert "the next one opens at that size" "$(geo tRa | awk '{ print $3 "x" $4 }' | sed 's/^700x500$/ok/')"
++assert "and not on top of the other" "$(hc clients -j | jq -r '[.[] | select(.class=="tRa" or .class=="tRb") | {x: .at[0], y: .at[1], r: (.at[0] + .size[0]), b: (.at[1] + .size[1])}] | if (.[0].x < .[1].r + 16 and .[1].x < .[0].r + 16 and .[0].y < .[1].b + 16 and .[1].y < .[0].b + 16) then "overlap: \(.)" else "ok" end')"
++exit $fail
+diff --git a/tests/room_test.cpp b/tests/room_test.cpp
+new file mode 100644
+index 0000000..02ca47a
+--- /dev/null
++++ b/tests/room_test.cpp
+@@ -0,0 +1,118 @@
++// Checks plugin/room.hpp: make test-room
++#include "../plugin/room.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++using room::Box;
++static int failed = 0;
++
++#define CHECK(cond)                                                                                                                                                                \
++    do {                                                                                                                                                                           \
++        if (!(cond)) {                                                                                                                                                             \
++            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);                                                                                                            \
++            failed++;                                                                                                                                                              \
++        }                                                                                                                                                                          \
++    } while (0)
++
++static bool same(const Box& a, const Box& b) {
++    return std::abs(a.x - b.x) < 0.5 && std::abs(a.y - b.y) < 0.5 && std::abs(a.w - b.w) < 0.5 && std::abs(a.h - b.h) < 0.5;
++}
++
++int main() {
++    const double            GAP = 16, SNAP = 24;
++    const Box               other{500, 100, 200, 200};
++    const std::vector<Box>  obs{other};
++
++    // moving right into a window stops at the gap
++    {
++        Box a{100, 100, 200, 200};
++        Box m = room::moved(a, 1000, 0, obs, GAP);
++        CHECK(same(m, Box{284, 100, 200, 200}));
++        CHECK(!room::hits(m, other, GAP));
++    }
++    // a big jump never passes through (no tunnelling)
++    {
++        Box a{100, 100, 200, 200};
++        Box m = room::moved(a, 900, 0, obs, GAP);
++        CHECK(m.x <= 284 + 0.5);
++    }
++    // diagonal into the side slides along it
++    {
++        Box a{100, 100, 200, 200};
++        Box m = room::moved(a, 400, 50, obs, GAP);
++        CHECK(same(m, Box{284, 150, 200, 200}));
++    }
++    // free movement is untouched
++    {
++        Box a{100, 400, 200, 200};
++        CHECK(same(room::moved(a, 300, 10, obs, GAP), Box{400, 410, 200, 200}));
++    }
++    // a window already overlapping can be dragged out
++    {
++        Box a{550, 150, 100, 100};
++        Box m = room::moved(a, 0, 400, obs, GAP);
++        CHECK(same(m, Box{550, 550, 100, 100}));
++    }
++    // dragged past the corner: the y axis is free first, so it can go around
++    {
++        Box a{100, 320, 200, 200}; // just below the gap line of `other`
++        Box m = room::moved(a, 600, 0, obs, GAP);
++        CHECK(same(m, Box{700, 320, 200, 200}));
++    }
++
++    // snapping: within SNAP of the gap line it lands exactly on it
++    {
++        Box a{270, 120, 200, 200}; // right edge 470, gap line at 484
++        Box s = room::snapped(a, obs, GAP, SNAP);
++        CHECK(s.x == 284);
++        CHECK(s.y == 100); // tops line up too (within SNAP, beside it)
++    }
++    // far away: no snap
++    {
++        Box a{100, 100, 200, 200};
++        CHECK(room::snapped(a, obs, GAP, SNAP) == a);
++    }
++    // below it: snaps under with the gap and lines up the left edge
++    {
++        Box a{510, 330, 150, 100};
++        Box s = room::snapped(a, obs, GAP, SNAP);
++        CHECK(s.y == 316);
++        CHECK(s.x == 500);
++    }
++
++    // resize: growing the right edge into a window stops at the gap
++    {
++        Box before{100, 100, 200, 200}, now{100, 100, 600, 250};
++        Box f = room::fitted(before, now, obs, GAP);
++        CHECK(same(f, Box{100, 100, 384, 250}));
++        CHECK(!room::hits(f, other, GAP));
++    }
++    // growing down into a window below stops at the gap
++    {
++        const std::vector<Box> below{{100, 500, 300, 100}};
++        Box                    before{100, 100, 200, 200}, now{100, 100, 250, 600};
++        CHECK(same(room::fitted(before, now, below, GAP), Box{100, 100, 250, 384}));
++    }
++    // growing towards the corner of a window: keeps the bigger of the two possible boxes
++    {
++        Box before{100, 100, 380, 180}, now{100, 100, 500, 300};
++        Box f = room::fitted(before, now, obs, GAP);
++        CHECK(!room::hits(f, other, GAP));
++        CHECK(f.w * f.h >= 380 * 180);
++    }
++    // resize edge snap: right edge within SNAP of the gap line
++    {
++        Box a{100, 100, 370, 200};
++        Box s = room::snappedEdges(a, {.right = true, .bottom = true}, obs, GAP, SNAP, 50, 50);
++        CHECK(s.r() == 484);
++        CHECK(s.b() == 300); // bottom lines up with the window beside it
++    }
++
++    if (failed) {
++        std::printf("%d failed\n", failed);
++        return 1;
++    }
++    std::printf("room: all ok\n");
++    return 0;
++}
+-- 
+2.56.1
+

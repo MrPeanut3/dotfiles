@@ -1,0 +1,68 @@
+From a36d6283a6f6f4db3689dd76959020a8198058cd Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:20:27 +0100
+Subject: [PATCH 2/8] windows command: every window's position on the IPC
+ plane, including parked ones
+
+---
+ src/control.rs |  2 ++
+ src/daemon.rs  | 10 ++++++++++
+ src/main.rs    |  2 +-
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/control.rs b/src/control.rs
+index 0579678..a481b98 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -26,6 +26,7 @@ pub enum Cmd {
+     DragStart(DragMode),
+     DragEnd,
+     Status,
++    Windows,
+     Quit,
+ }
+ 
+@@ -56,6 +57,7 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+         },
+         "drag-end" => Ok(Cmd::DragEnd),
+         "status" => Ok(Cmd::Status),
++        "windows" => Ok(Cmd::Windows),
+         "quit" => Ok(Cmd::Quit),
+         other => Err(format!("unknown command '{other}'")),
+     }
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 26ea1fa..932d846 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -322,6 +322,16 @@ impl Daemon {
+                 }
+                 Ok(line)
+             }
++            (Cmd::Windows, Some(s)) => {
++                // one line per window: address, where the camera puts it on the IPC plane, size, workspace
++                let mut lines = Vec::new();
++                for ws in s.workspaces() {
++                    for (addr, r) in self.canvas.placed_on(ws) {
++                        lines.push(format!("{addr} {} {} {} {} {ws}", r.x, r.y, r.w, r.h));
++                    }
++                }
++                Ok(lines.join("\n"))
++            }
+             _ => Ok("bye".into()),
+         }
+     }
+diff --git a/src/main.rs b/src/main.rs
+index c9d66fd..e790627 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset\n       hypr-canvas center|home|back|status|quit\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+-- 
+2.56.1
+

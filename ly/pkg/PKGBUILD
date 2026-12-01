@@ -1,0 +1,69 @@
+# ly 1.5.0 for the Arch PC, until Arch's own package moves past 1.4.1 (flagged out of date since 2026-08).
+# This is Arch's PKGBUILD (gitlab.archlinux.org/archlinux/packaging/packages/ly, maintainer Christian Heusel)
+# with three changes: pkgver 1.5.0; the zig dependencies are fetched by `zig build --fetch` instead of being
+# listed as tarballs (1.5.0's list changed); no pinned -Dtarget/-Dcpu, because with a pinned target zig 0.17
+# leaves out /usr/include and the PAM and xcb headers aren't found (built for this PC only, so native is fine).
+# Source: upstream's v1.5.0 tag plus one local patch, kmscon-no-led-errors.patch. Inside kmscon ly runs on a pty
+# where the keyboard LED ioctls always fail, so 1.5.0 always shows "failed to set numlock" / "failed to get lock
+# state" in its info line (not fixed upstream as of 2026-11-30). The patch skips those calls under --use-kmscon-vt.
+# 1.5.0 is wanted for box_position_h / box_position_v (the login box in the top right).
+# pkgrel 1.1 keeps Arch's ly 1.5.0-2 or newer counting as newer, so a normal pacman -Syu replaces this package
+# (the error line then comes back unless upstream fixed it).
+# Build: makepkg -s   Install: sudo pacman -U ly-1.5.0-1.1-x86_64.pkg.tar.zst
+
+pkgname=ly
+pkgver=1.5.0
+pkgrel=1.1
+pkgdesc="TUI display manager"
+arch=(x86_64)
+url="https://codeberg.org/fairyglade/ly"
+license=('WTFPL')
+depends=(pam glibc libxcb)
+makedepends=(git zig)
+options=(!debug)
+install=ly.install
+optdepends=('xorg-xauth: for X server sessions'
+            'libxcb: for X server sessions')
+backup=(
+    etc/$pkgname/{config.ini,setup.sh}
+    etc/pam.d/ly
+)
+source=("git+$url.git#tag=v${pkgver}"
+        kmscon-no-led-errors.patch)
+b2sums=('SKIP'
+        '2d4bb0929f290d9731bd696944218e8ce1631ad9f4234b3698f09d801ffe1269bb862c9a5746ce0fe303d69405f4c8a301edf6de7e75661bca1bde60f2cf6a1c')
+
+# zig 0.17 has no --global-cache-dir; keep its package cache inside the build folder
+export ZIG_GLOBAL_CACHE_DIR="$PWD/src/zig-global-cache"
+
+prepare() {
+    cd "$pkgname"
+    git apply "$srcdir/kmscon-no-led-errors.patch"
+    zig build --fetch=all
+}
+
+build() {
+    cd "$pkgname"
+    zig build \
+      --search-prefix /usr \
+      -Ddest_directory="$pkgdir" \
+      -Dname="ly-dm" \
+      --system zig-pkg \
+      --build-id=sha1 \
+      -Doptimize=ReleaseSafe
+}
+
+package() {
+    cd "$pkgname"
+
+    zig build \
+      --search-prefix /usr \
+      -Ddest_directory="$pkgdir" \
+      -Dname="ly-dm" \
+      --system zig-pkg \
+      --build-id=sha1 \
+      -Doptimize=ReleaseSafe \
+      installexe
+
+    install -Dm644 license.md "$pkgdir/usr/share/licenses/$pkgname/WTFPL"
+}

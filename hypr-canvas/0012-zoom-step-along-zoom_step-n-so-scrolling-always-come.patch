@@ -1,0 +1,62 @@
+From 6d7613969e0df9b91c142c628b1d492a53f50fe7 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 22:12:14 +0100
+Subject: [PATCH] zoom: step along zoom_step^n so scrolling always comes back
+ to exactly 1x, even after hitting zoom_min/zoom_max
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/zoom.rs | 31 +++++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/zoom.rs b/src/zoom.rs
+index 1fef31c..a9d46ed 100644
+--- a/src/zoom.rs
++++ b/src/zoom.rs
+@@ -20,9 +20,14 @@ impl Default for Zoom {
+ 
+ impl Zoom {
+     pub fn changed(self, action: Action, cfg: &Config) -> Self {
++        // In/Out move along the grid zoom_step^n, so stepping always comes back to exactly 1x, even after a
++        // clamp to zoom_min/zoom_max or a `zoom set` left the factor between levels. Anything but exactly 1x
++        // resamples every window and the whole screen looks soft.
++        const EPS: f64 = 1e-6;
++        let level = self.0.ln() / cfg.zoom_step.ln();
+         let factor = match action {
+-            Action::In => self.0 * cfg.zoom_step,
+-            Action::Out => self.0 / cfg.zoom_step,
++            Action::In => cfg.zoom_step.powi((level + EPS).floor() as i32 + 1),
++            Action::Out => cfg.zoom_step.powi((level - EPS).ceil() as i32 - 1),
+             Action::Set(s) => s,
+             Action::Reset => 1.0,
+         };
+@@ -98,4 +103,26 @@ mod tests {
+         assert_eq!(z.changed(Action::Reset, &cfg).0, 1.0);
+         assert_eq!((z.distance(400), z.distance(240)), (320, 192));
+     }
++
++    // Zooming out past the 0.25 limit clamps the factor off the step grid; zooming back in must still land on
++    // exactly 1x (0.95 or 1.19 resamples every window and makes the whole screen look soft).
++    #[test]
++    fn steps_return_to_exactly_one_after_hitting_a_limit() {
++        let cfg = Config::default();
++        for (out, back) in [(Action::Out, Action::In), (Action::In, Action::Out)] {
++            let mut z = Zoom::default();
++            for _ in 0..20 {
++                z = z.changed(out, &cfg);
++            }
++            let mut seen_one = false;
++            for _ in 0..20 {
++                z = z.changed(back, &cfg);
++                seen_one |= z.0 == 1.0;
++            }
++            assert!(seen_one, "never landed on 1x");
++        }
++        // an off-grid zoom (zoom set 0.9) steps to the next grid level, which is 1x
++        assert_eq!(Zoom(0.9).changed(Action::In, &cfg).0, 1.0);
++        assert_eq!(Zoom(1.1).changed(Action::Out, &cfg).0, 1.0);
++    }
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Download files with a readable progress bar. Interrupted downloads continue on the next run.
+Usage: hc-dl [-o NAME] URL [URL...]"""
+import argparse, os, re, shutil, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+ACCENT, DIM, RED, OFF = ("\033[36m", "\033[90m", "\033[31m", "\033[0m") if sys.stderr.isatty() else ("",) * 4
+
+
+def size(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def clock(s):
+    h, m, s = int(s) // 3600, int(s) % 3600 // 60, int(s) % 60
+    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def line(name, done, total, speed, finished=False, took=0.0):
+    """name, bar, then numbers; numbers are left out (least useful first) until the bar fits."""
+    width = shutil.get_terminal_size().columns - 1
+    pct = f"{done * 100 // total:3}%" if total else ""
+    amount, rate, left = size(done), "", ""
+    if finished:
+        rate = f"in {clock(took)}"
+    else:
+        rate = f"{size(speed)}/s"
+        if total:
+            amount = f"{size(done).split()[0] if size(done).split()[1] == size(total).split()[1] else size(done)}/{size(total)}"
+            left = clock((total - done) / speed) if speed else ""
+    longest = max(10, width // 3)
+    short = name if len(name) <= longest else name[: longest - 1] + "…"
+    if not total:
+        return f"{short}  {amount}  {rate}"[:width]
+    for parts in ((pct, amount, rate, left), (pct, rate, left), (pct, left), (pct,)):
+        tail = "  ".join(x for x in parts if x)
+        room = width - len(short) - len(tail) - 4
+        if room >= 10:
+            break
+    room = max(room, 1)
+    full = room * done // total
+    return f"{short}  {ACCENT}{'━' * full}{DIM}{'─' * (room - full)}{OFF}  {tail}"
+
+
+def show(text, last=False):
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r\033[2K{text}" + ("\n" if last else ""))
+    elif last:
+        sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
+def report(state, pct=0):
+    """Tell the terminal how far along this is (OSC 9;4); kitty shows it on the tab."""
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\033]9;4;{state};{pct}\033\\")
+
+
+def clean(name):
+    name = os.path.basename(name.replace("\\", "/"))
+    return re.sub(r"[\x00-\x1f\x7f]", "", name).lstrip(".").strip()[:200] or "download"
+
+
+def free_name(path):
+    stem, suffix = path.name, ""
+    m = re.match(r"(.+?)((\.tar)?\.[A-Za-z0-9]{1,8})$", path.name)
+    if m:
+        stem, suffix = m.group(1), m.group(2)
+    n, out = 0, path
+    while out.exists():
+        n += 1
+        out = path.with_name(f"{stem}-{n}{suffix}")
+    return out
+
+
+def fetch(url, output):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("only http and https addresses")
+    guess = output or clean(urllib.parse.unquote(urllib.parse.urlsplit(url).path))
+    part, tag = Path(guess + ".part"), Path(guess + ".part.tag")
+    request = urllib.request.Request(url, headers={"User-Agent": "hc-dl", "Accept-Encoding": "identity"})
+    have = part.stat().st_size if part.is_file() and tag.is_file() else 0
+    if have:
+        request.add_header("Range", f"bytes={have}-")
+        request.add_header("If-Range", tag.read_text().strip())
+    try:
+        response = urllib.request.urlopen(request, timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code != 416 or not have:
+            raise
+        part.unlink()  # the kept piece doesn't fit the file any more: start over
+        tag.unlink()
+        return fetch(url, output)
+    with response:
+        name = output or clean(response.headers.get_filename() or guess)
+        if name != guess:
+            part, tag, have = Path(name + ".part"), Path(name + ".part.tag"), 0
+        if response.status != 206:
+            have = 0
+        elif not response.headers.get("Content-Range", "").startswith(f"bytes {have}-"):
+            raise ValueError("the server resumed at the wrong place")
+        length = response.headers.get("Content-Length")
+        total = have + int(length) if length and length.isdigit() else 0
+        # only a strong ETag or a date proves the file is unchanged when resuming
+        etag = response.headers.get("ETag", "")
+        proof = etag if etag and not etag.startswith("W/") else response.headers.get("Last-Modified", "")
+        done, began, drawn, speed = have, time.monotonic(), 0.0, 0.0
+        with open(part, "ab" if have else "wb") as f:
+            if proof:
+                tag.write_text(proof)
+            else:
+                tag.unlink(missing_ok=True)
+            while chunk := response.read1(1 << 16):
+                f.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if now - drawn >= 0.1:
+                    speed = (done - have) / max(now - began, 1e-3)
+                    show(line(name, done, total, speed))
+                    report(1 if total else 3, done * 100 // total if total else 0)
+                    drawn = now
+    if total and done < total:
+        raise ValueError(f"connection closed at {size(done)} of {size(total)}; run it again to continue")
+    final = free_name(Path(name))
+    part.rename(final)
+    tag.unlink(missing_ok=True)
+    show(line(final.name, done, total or done, 0, True, time.monotonic() - began), last=True)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="dl", description=__doc__.split("\n")[0])
+    p.add_argument("-o", "--output", metavar="NAME", help="save under this name (one URL)")
+    p.add_argument("urls", nargs="+", metavar="URL")
+    a = p.parse_args()
+    if a.output and len(a.urls) > 1:
+        p.error("-o takes a single URL")
+    failed = False
+    for url in a.urls:
+        try:
+            fetch(url, a.output)
+        except KeyboardInterrupt:
+            show(f"{DIM}stopped; run it again to continue{OFF}", last=True)
+            report(0)
+            sys.exit(130)
+        except (OSError, ValueError) as e:  # URLError and HTTPError are OSErrors
+            show(f"{RED}failed{OFF} {url}: {getattr(e, 'reason', e) if not hasattr(e, 'code') else f'{e.code} {e.reason}'}", last=True)
+            failed = True
+        report(0)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

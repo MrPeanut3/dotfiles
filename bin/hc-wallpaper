@@ -1,0 +1,38 @@
+#!/bin/bash
+# Set a monitor's wallpaper. The primary monitor's wallpaper also recolours the whole desktop.
+#   hc-wallpaper <monitor> <image>    e.g. hc-wallpaper DP-1 ~/Pictures/Wallpapers/so-fluffy.png
+#   hc-wallpaper --recolour           make the colours again from the primary wallpaper
+# Quickshell draws the wallpapers from ~/.local/state/hyprland-config/wallpapers.json.
+# The primary monitor: HC_PRIMARY, else ~/.config/hyprland-config/primary, else the first one Hyprland lists.
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+repo="$(dirname "$here")"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config"
+primary="${HC_PRIMARY:-}"
+[ -n "$primary" ] || primary="$(head -n1 "${XDG_CONFIG_HOME:-$HOME/.config}/hyprland-config/primary" 2>/dev/null || true)"
+[ -n "$primary" ] || primary="$(hyprctl monitors -j 2>/dev/null | jq -r '.[0].name // empty' 2>/dev/null || true)"
+mkdir -p "$state"
+json="$state/wallpapers.json"
+[ -s "$json" ] || echo '{}' > "$json"
+
+if [ "${1:-}" != "--recolour" ]; then
+    [ $# -eq 2 ] || { echo "usage: hc-wallpaper <monitor> <image> | --recolour" >&2; exit 2; }
+    img="$(readlink -f "$2")"
+    [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+    tmp="$(mktemp)"
+    jq --arg m "$1" --arg p "$img" '.[$m] = $p' "$json" > "$tmp" && mv "$tmp" "$json"
+    [ -n "$primary" ] || primary="$1"
+    [ "$1" = "$primary" ] || exit 0
+fi
+
+# the primary monitor's image; without one (an unplugged or renamed monitor), the first that is set
+img="$(jq -r --arg m "$primary" '.[$m] // ([.[]] | first) // empty' "$json")"
+[ -n "$img" ] || { echo "no wallpaper set" >&2; exit 1; }
+# colours straight from the wallpaper's pixels (bin/palette.py): shell, borders, terminal
+python "$here/palette.py" "$img" --write "$state" >/dev/null
+# new border colours without a reload (a reload turns floating windows back into tiled ones)
+lua="$(sed -n 's/^ *\([a-z]*\) *= *"\([0-9a-f]*\)",*/\1=\2/p' "$state/colours.lua")"
+get() { echo "$lua" | sed -n "s/^$1=//p"; }
+hyprctl eval "hl.config({ general = { col = { active_border = 'rgb($(get fg))', inactive_border = 'rgba($(get muted)44)' } }, misc = { background_color = 'rgb($(get bg))' } })" >/dev/null 2>&1 || true
+# open terminals reload their config (and with it the new colours)
+pkill -USR1 -x kitty 2>/dev/null || true

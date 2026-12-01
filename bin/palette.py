@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""The desktop's colours, taken straight from a wallpaper's pixels (no Material tones, which turned a
+black + red wallpaper into brown, pink and salmon).
+
+  palette.py <image>                  print the 5 shell colours as JSON (the wallpaper picker's preview)
+  palette.py <image> --write <dir>    also write colours.json, colours.lua, kitty.conf and gtk.css into <dir>
+
+accent  the wallpaper's own strong colour: its most common saturated hue, at the lightness it mostly has
+bg      near-black with a hint of that hue
+fg      warm off-white (pure light grey for a grey wallpaper)
+muted   a neutral grey for secondary text and inactive borders
+A black-and-white wallpaper gives only greys: the accent never invents a colour that isn't there.
+"""
+import colorsys
+import json
+import sys
+from pathlib import Path
+
+from PIL import Image
+
+
+def hex_(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(c * 255))) for c in rgb)
+
+
+def hls(h, l, s):
+    return colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, l)), max(0.0, min(1.0, s)))
+
+
+def luminance(rgb):
+    def lin(c):
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def palette(path):
+    im = Image.open(path).convert("RGB")
+    im.thumbnail((320, 320))
+    data = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
+    px = [(r / 255, g / 255, b / 255) for r, g, b in data]
+    hl = [colorsys.rgb_to_hls(*p) for p in px]  # (h, l, s)
+
+    # saturated, not too dark or light: the colour the wallpaper is "about"
+    vivid = [(h, l, s) for h, l, s in hl if s > 0.35 and 0.12 < l < 0.85]
+    colourful = len(vivid) > 0.02 * len(hl)
+    if colourful:
+        bins = [0.0] * 36
+        for h, l, s in vivid:
+            bins[int(h * 36) % 36] += s
+        top = max(range(36), key=lambda i: bins[i])
+        near = [(h, l, s) for h, l, s in vivid if min(abs(int(h * 36) - top), 36 - abs(int(h * 36) - top)) <= 1]
+        hue = sorted(h for h, _, _ in near)[len(near) // 2]
+        light = sorted(l for _, l, _ in near)[int(len(near) * 0.85)]  # strong, not the darkest shade
+        sat = sorted(s for _, _, s in near)[len(near) // 2]
+        accent = hls(hue, max(light, 0.38), max(sat, 0.55))
+        tint = min(sat, 0.9)
+    else:  # muted or grey: a light accent from the wallpaper's own tones, tinted only as much as it is
+        mids = [(h, l, s) for h, l, s in hl if 0.12 < l < 0.95] or [(0.0, 0.75, 0.0)]
+        tinted = [(h, l, s) for h, l, s in mids if s > 0.06]
+        if len(tinted) > 0.2 * len(mids):
+            bins = [0.0] * 36
+            for h, l, s in tinted:
+                bins[int(h * 36) % 36] += s
+            top = max(range(36), key=lambda i: bins[i])
+            near = [h for h, l, s in tinted if min(abs(int(h * 36) - top), 36 - abs(int(h * 36) - top)) <= 1]
+            hue = sorted(near)[len(near) // 2]
+            tint = min(sorted(s for _, _, s in tinted)[len(tinted) // 2], 0.35)
+        else:
+            hue, tint = 0.0, 0.0
+        light = sorted(l for _, l, _ in mids)[int(len(mids) * 0.8)]
+        accent = hls(hue, max(light, 0.62), tint)
+
+    bg = hls(hue, 0.035, tint * 0.8)
+    fg = hls(hue, 0.88, tint * 0.15)
+    muted = hls(hue, 0.55, tint * 0.06)
+    on_accent = fg if contrast(accent, fg) >= contrast(accent, bg) else bg
+    return {"hue": hue, "tint": tint, "accent": accent, "bg": bg, "fg": fg, "muted": muted, "onAccent": on_accent}
+
+
+# ANSI slots 1-6 keep their meaning (red, green, yellow, blue, magenta, cyan): ls, git, errors and
+# btop rely on telling them apart. Lukas (2026-11-30): the hue-only version left the terminal black and white.
+ANSI_HUES = [0.01, 0.31, 0.11, 0.59, 0.84, 0.50]
+PULL = 0.12  # how far each colour leans toward the wallpaper's hue (0 = plain ANSI)
+
+
+def lean(base, toward, amount):
+    d = (toward - base + 0.5) % 1.0 - 0.5  # shortest way round the colour wheel
+    return base + d * amount
+
+
+def terminal(p):
+    """16 terminal colours: real ANSI hues, soft enough for a near-black bg, leaning a little toward the wallpaper."""
+    h, t = p["hue"], p["tint"]
+    pull = PULL if t > 0.05 else 0.0
+    hues = [lean(b, h, pull) for b in ANSI_HUES]
+    normal = [hls(x, 0.62, 0.58) for x in hues]
+    bright = [hls(x, 0.72, 0.65) for x in hues]
+    cols = {0: p["bg"], 7: p["fg"], 8: p["muted"], 15: p["fg"]}
+    for i in range(6):
+        cols[1 + i] = normal[i]
+        cols[9 + i] = bright[i]
+    return cols
+
+
+def write(p, d):
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    five = {k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent")}
+    (d / "colours.json").write_text(json.dumps({**five, "mode": "dark"}, indent=2) + "\n")
+    lua = "".join(f'    {k:<7} = "{five[k][1:]}",\n' for k in ("bg", "fg", "muted", "accent"))
+    (d / "colours.lua").write_text("-- Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.\nreturn {\n" + lua + "}\n")
+    k = ["# Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit.",
+         f"foreground {five['fg']}", f"background {five['bg']}", f"cursor {five['accent']}",
+         f"cursor_text_color {five['onAccent']}", f"selection_background {five['accent']}",
+         f"selection_foreground {five['onAccent']}", f"url_color {five['accent']}",
+         f"active_border_color {five['accent']}"]
+    k += [f"color{i} {hex_(c)}" for i, c in sorted(terminal(p).items())]
+    (d / "kitty.conf").write_text("\n".join(k) + "\n")
+    (d / "gtk.css").write_text(gtk(p, five))
+
+
+def mix(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+
+def gtk(p, five):
+    """libadwaita's colour variables from the wallpaper, then the repo's gtk/gtk.css (the blocky style)."""
+    fg = p["fg"]
+    rgba = lambda c, a: "rgba(%d, %d, %d, %.2f)" % (*(round(x * 255) for x in c), a)
+    raised, popover = hex_(mix(p["bg"], fg, 0.04)), hex_(mix(p["bg"], fg, 0.07))
+    v = {
+        "window-bg-color": five["bg"], "window-fg-color": five["fg"],
+        "view-bg-color": five["bg"], "view-fg-color": five["fg"],
+        "headerbar-bg-color": five["bg"], "headerbar-fg-color": five["fg"],
+        "headerbar-backdrop-color": five["bg"], "headerbar-border-color": five["fg"],
+        "headerbar-shade-color": rgba(fg, 0.12),
+        "sidebar-bg-color": raised, "sidebar-fg-color": five["fg"], "sidebar-backdrop-color": raised,
+        "sidebar-border-color": rgba(fg, 0.12), "sidebar-shade-color": "rgba(0, 0, 0, 0.25)",
+        "secondary-sidebar-bg-color": raised, "secondary-sidebar-fg-color": five["fg"],
+        "secondary-sidebar-backdrop-color": raised, "secondary-sidebar-border-color": rgba(fg, 0.12),
+        "card-bg-color": rgba(fg, 0.05), "card-fg-color": five["fg"],
+        "popover-bg-color": popover, "popover-fg-color": five["fg"],
+        "dialog-bg-color": popover, "dialog-fg-color": five["fg"],
+        "thumbnail-bg-color": popover, "thumbnail-fg-color": five["fg"],
+        "accent-bg-color": five["accent"], "accent-fg-color": five["onAccent"], "accent-color": five["accent"],
+        "border-color": rgba(fg, 0.12),
+    }
+    style = (Path(__file__).resolve().parent.parent / "gtk" / "gtk.css").read_text()
+    return ("/* Generated from the wallpaper by bin/palette.py (hyprland-config). Do not edit: change gtk/gtk.css. */\n"
+            ":root {\n" + "".join(f"    --{k}: {c};\n" for k, c in v.items()) + "}\n\n" + style)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 4) or (len(sys.argv) == 4 and sys.argv[2] != "--write"):
+        sys.exit(__doc__)
+    p = palette(sys.argv[1])
+    if len(sys.argv) == 4:
+        write(p, sys.argv[3])
+    print(json.dumps({k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent")}))

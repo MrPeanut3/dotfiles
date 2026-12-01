@@ -1,0 +1,250 @@
+From 37a69131dd494f2fb9460c6fd70ffb0ad731c5f1 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 21:53:02 +0100
+Subject: [PATCH] place <address> <x> <y> [workspace]: put one window at a
+ spot, optionally on another monitor's desktop; on (or within the gap of)
+ another window it goes to the nearest free spot (room::freed, the plugin's
+ rule). For dragging windows in the shell's overview. Tests: cargo test
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/canvas.rs  | 21 +++++++++++++++++++++
+ src/control.rs | 18 ++++++++++++++++++
+ src/daemon.rs  | 25 +++++++++++++++++++++++--
+ src/ipc.rs     |  5 +++++
+ src/main.rs    |  2 +-
+ src/room.rs    | 47 +++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 115 insertions(+), 3 deletions(-)
+
+diff --git a/src/canvas.rs b/src/canvas.rs
+index 00e93b2..52436fe 100644
+--- a/src/canvas.rs
++++ b/src/canvas.rs
+@@ -146,6 +146,16 @@ impl Canvas {
+         }
+     }
+ 
++    /// Puts a window where the current camera draws it at `at`; the next `pan_to` places it there.
++    pub fn place_window(&mut self, addr: &str, at: (i32, i32)) {
++        if let Some(ws) = self.workspace_of(addr) {
++            let off = self.offset(ws);
++            if let Some(w) = self.wins.get_mut(addr) {
++                w.canvas = (at.0 + off.0, at.1 + off.1);
++            }
++        }
++    }
++
+     /// Sets the camera and returns the windows that must move. `views` are the screen areas of every
+     /// monitor: a window that is or will be on any of them moves. `keep` stays where the user holds it
+     /// (a window being dragged) and its canvas position is rebased instead.
+@@ -247,6 +257,17 @@ mod tests {
+         assert!(c.priority.is_none());
+     }
+ 
++    #[test]
++    fn a_placed_window_goes_there_even_off_screen_and_keeps_that_spot() {
++        let mut c = Canvas::default();
++        c.sync(&[client("0xa", 100, 100), client("0xb", 800, 100)]);
++        c.pan_to(1, (50, 0), &[view()], 200, None);
++        c.place_window("0xa", (9000, -40));
++        let moves = c.pan_to(1, (50, 0), &[view()], 200, None);
++        assert_eq!((moves.len(), moves[0].x, moves[0].y), (1, 9000, -40));
++        assert_eq!(c.canvas_rect("0xa").unwrap(), Rect::new(9050, -40, 400, 300));
++    }
++
+     #[test]
+     fn centering_and_back() {
+         let mut c = Canvas::default();
+diff --git a/src/control.rs b/src/control.rs
+index 025f3b3..c5e1269 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -27,6 +27,9 @@ pub enum Cmd {
+     /// The next (true) or previous window in reading order: pan to it and focus it (Alt+Tab).
+     Cycle(bool),
+     Move(Dir),
++    /// Put one window at a spot (as its desktop's camera draws it), optionally on another monitor's workspace:
++    /// a window dragged in the overview.
++    Place(String, (i32, i32), Option<i64>),
+     Center,
+     Home,
+     Zoom(Action),
+@@ -57,6 +60,16 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+             _ => Err("cycle needs next|prev".into()),
+         },
+         "move" => Ok(Cmd::Move(dir()?)),
++        "place" => {
++            let bad = || "place needs <address> <x> <y> [workspace]".to_string();
++            let addr = arg.ok_or_else(bad)?.to_string();
++            let nums: Vec<i64> = words.map(|w| w.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
++            match nums[..] {
++                [x, y] => Ok(Cmd::Place(addr, (x as i32, y as i32), None)),
++                [x, y, ws] => Ok(Cmd::Place(addr, (x as i32, y as i32), Some(ws))),
++                _ => Err(bad()),
++            }
++        }
+         "center" => Ok(Cmd::Center),
+         "zoom" => match (arg, words.next(), words.next()) {
+             (Some("in"), None, None) => Ok(Cmd::Zoom(Action::In)),
+@@ -131,6 +144,11 @@ mod tests {
+         assert!(parse("").is_err());
+         assert!(parse("explode").is_err());
+         assert_eq!(parse("release"), Ok(Cmd::Release));
++        assert_eq!(parse("place 0x5f 100 -2000"), Ok(Cmd::Place("0x5f".into(), (100, -2000), None)));
++        assert_eq!(parse("place 0x5f 1 2 3"), Ok(Cmd::Place("0x5f".into(), (1, 2), Some(3))));
++        for invalid in ["place", "place 0x5f 1", "place 0x5f a 2", "place 0x5f 1 2 x", "place 0x5f 1 2 3 4"] {
++            assert!(parse(invalid).is_err(), "{invalid}");
++        }
+         assert_eq!((parse("grow"), parse("shrink")), (Ok(Cmd::Scale(true)), Ok(Cmd::Scale(false))));
+         assert_eq!(parse("zoom set 0.5"), Ok(Cmd::Zoom(Action::Set(0.5))));
+         for invalid in ["zoom", "zoom reset extra", "zoom set NaN", "zoom set inf", "zoom set"] {
+diff --git a/src/daemon.rs b/src/daemon.rs
+index faf2809..5880471 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -6,12 +6,12 @@
+ use crate::canvas::Canvas;
+ use crate::config::Config;
+ use crate::control::{Cmd, DragMode};
+-use crate::ipc::{focus_direction_expr, focus_expr, glide_animation_expr, move_animation_expr, move_expr, resize_expr, zoom_expr, Hypr};
++use crate::ipc::{focus_direction_expr, focus_expr, glide_animation_expr, move_animation_expr, move_expr, resize_expr, workspace_expr, zoom_expr, Hypr};
+ use crate::model::{parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::{cycle_target, find_target};
+ use crate::place::{spiral_free, Rng};
+ use crate::json::Json;
+-use crate::room::movable;
++use crate::room::{freed, movable};
+ use crate::sizes;
+ pub use crate::server::run;
+ use crate::fullscreen::Big;
+@@ -207,6 +207,7 @@ impl Daemon {
+             Cmd::DragEnd | Cmd::Quit | Cmd::Status | Cmd::Windows => {}
+             Cmd::Scale(grow) => return self.scale(grow),
+             Cmd::Move(_) | Cmd::Center => self.interrupt_active()?,
++            Cmd::Place(..) => self.interrupt_all()?,
+             _ => self.interrupt_focused()?,
+         }
+         let screens = match cmd {
+@@ -304,6 +305,26 @@ impl Daemon {
+                 self.glide(&s, to, vec![], None)?;
+                 ok()
+             }
++            (Cmd::Place(addr, at, to), Some(s)) => {
++                let Some(from) = self.canvas.workspace_of(&addr) else { return Ok("none".into()) };
++                let ws = to.unwrap_or(from);
++                if !s.views.iter().any(|v| v.ws == ws) {
++                    return Ok("none".into());
++                }
++                if ws != from {
++                    self.hypr.batch(&[workspace_expr(&addr, ws)])?;
++                }
++                let s = self.refresh()?.on(ws);
++                let Some(me) = self.canvas.screen_rect(&addr) else { return Ok("none".into()) };
++                // dropped on (or within the gap of) another window: the nearest free spot, like a mouse drag
++                let others: Vec<Rect> = self.placed(&s).into_iter().filter(|(a, _)| *a != addr).map(|(_, r)| r).collect();
++                let r = freed(Rect::new(at.0, at.1, me.w, me.h), &others, self.cfg.gap, s.viewport(self.zoom(&s)));
++                self.canvas.place_window(&addr, (r.x, r.y));
++                self.canvas.priority = Some(addr);
++                let off = self.canvas.offset(ws);
++                self.glide(&s, off, vec![], None)?;
++                ok()
++            }
+             (Cmd::Center, Some(s)) => {
+                 let Some(win) = self.active()? else { return Ok("none".into()) };
+                 let s = s.on(win.ws);
+diff --git a/src/ipc.rs b/src/ipc.rs
+index d982685..60c9814 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -89,6 +89,11 @@ pub fn move_expr(addr: &str, x: i32, y: i32) -> String {
+     format!(r#"hl.dsp.window.move({{ window = "address:{}", x = {x}, y = {y}, relative = false }})"#, safe(addr))
+ }
+ 
++/// Hands a window to another monitor's workspace without following it there.
++pub fn workspace_expr(addr: &str, ws: i64) -> String {
++    format!(r#"hl.dsp.window.move({{ window = "address:{}", workspace = {ws}, follow = false }})"#, safe(addr))
++}
++
+ /// Plugin functions live under hl.plugin; /dispatch only accepts a dispatcher or a Lua function.
+ /// `ws` names the workspace to zoom (a plugin without that argument zooms the focused monitor).
+ pub fn zoom_expr(factor: f64, cx: i32, cy: i32, ws: i64) -> String {
+diff --git a/src/main.rs b/src/main.rs
+index 812e373..e0be36b 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px] | cycle next|prev\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px] | cycle next|prev\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas place <address> <x> <y> [workspace]\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+diff --git a/src/room.rs b/src/room.rs
+index f46d66d..e01888d 100644
+--- a/src/room.rs
++++ b/src/room.rs
+@@ -80,6 +80,29 @@ pub fn fitted(before: &Rect, mut now: Rect, others: &[Rect], gap: i32) -> Rect {
+     now
+ }
+ 
++/// The spot nearest to `a` where it keeps `gap` clear of every window: where a window dropped onto another from
++/// the overview ends up (the plugin's `room::freed` does this for mouse drags). Each coordinate stays or lands on a
++/// gap line. A drop made inside `view` prefers spots fully inside it.
++pub fn freed(a: Rect, others: &[Rect], gap: i32, view: Rect) -> Rect {
++    let clear = |b: &Rect| !others.iter().any(|o| hits(b, o, gap));
++    if clear(&a) {
++        return a;
++    }
++    let (mut xs, mut ys) = (vec![a.x], vec![a.y]);
++    for o in others {
++        xs.extend([o.right() + gap, o.x - gap - a.w]);
++        ys.extend([o.bottom() + gap, o.y - gap - a.h]);
++    }
++    let inside = |b: &Rect| b.x >= view.x && b.y >= view.y && b.right() <= view.right() && b.bottom() <= view.bottom();
++    let (cx, cy) = a.center();
++    let on_screen = cx >= view.x && cx < view.right() && cy >= view.y && cy < view.bottom();
++    xs.iter()
++        .flat_map(|&x| ys.iter().map(move |&y| Rect::new(x, y, a.w, a.h)))
++        .filter(clear)
++        .min_by_key(|b| (on_screen && !inside(b), ((b.x - a.x) as i64).pow(2) + ((b.y - a.y) as i64).pow(2)))
++        .unwrap_or(a)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -87,6 +110,30 @@ mod tests {
+     const GAP: i32 = 16;
+     const OTHER: Rect = Rect { x: 500, y: 100, w: 200, h: 200 };
+ 
++    const VIEW: Rect = Rect { x: 0, y: 0, w: 1600, h: 900 };
++
++    #[test]
++    fn a_clear_drop_stays_where_it_is() {
++        let a = Rect::new(900, 400, 200, 200);
++        assert_eq!(freed(a, &[OTHER], GAP, VIEW), a);
++        assert_eq!(freed(Rect::new(716, 100, 200, 200), &[OTHER], GAP, VIEW).x, 716); // on the gap line
++    }
++
++    #[test]
++    fn a_drop_on_a_window_goes_to_the_nearest_free_spot() {
++        assert_eq!(freed(Rect::new(640, 120, 200, 200), &[OTHER], GAP, VIEW), Rect::new(716, 120, 200, 200));
++        assert_eq!(freed(Rect::new(500, 260, 200, 200), &[OTHER], GAP, VIEW), Rect::new(500, 316, 200, 200));
++    }
++
++    #[test]
++    fn a_drop_on_screen_stays_on_screen_and_one_far_away_stays_near_there() {
++        let edge = Rect { x: 1390, y: 100, w: 200, h: 200 }; // no room to its right inside the view
++        let r = freed(Rect::new(1400, 120, 200, 200), &[edge], GAP, VIEW);
++        assert!(r.right() <= VIEW.right() && !hits(&r, &edge, GAP), "{r:?}");
++        let far = Rect { x: 9000, y: 100, w: 200, h: 200 };
++        assert_eq!(freed(Rect::new(9140, 120, 200, 200), &[far], GAP, VIEW), Rect::new(9216, 120, 200, 200));
++    }
++
+     #[test]
+     fn a_move_stops_at_the_gap_and_never_jumps_over() {
+         let a = Rect::new(100, 100, 200, 200);
+-- 
+2.56.1
+

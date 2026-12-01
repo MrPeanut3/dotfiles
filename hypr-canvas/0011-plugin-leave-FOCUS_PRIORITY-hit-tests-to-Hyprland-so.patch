@@ -1,0 +1,29 @@
+From c9fbdd57dc12bf008848d60079441fefa49ef0ca Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 21:48:45 +0100
+Subject: [PATCH] plugin: leave FOCUS_PRIORITY hit tests to Hyprland, so clicks
+ on menus above an enlarged window stay on the menu
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ plugin/main.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 27450d5..13e0a55 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -216,7 +216,9 @@ static PHLWINDOW drawnAt(const Vector2D& pos, const PHLMONITOR& monitor, const P
+ static PHLWINDOW hkWindowAt(void* thisptr, const Vector2D& pos, uint16_t properties, PHLWINDOW ignoreWindow) {
+     auto       orig = (FWindowAt)g_hookWindowAt->m_original;
+     const auto mon  = monitorAt(pos);
+-    if (!mon)
++    // FOCUS_PRIORITY asks only for windows that go above the layers (permission popups). Answering it with a drawn
++    // window would send clicks on a menu or launcher to the window underneath.
++    if (!mon || (properties & Desktop::View::FOCUS_PRIORITY))
+         return orig(thisptr, pos, properties, ignoreWindow);
+     if (auto z = zoomOf(mon->m_activeWorkspace)) {
+         // A window drawn at 1x does not follow the zoom's inverse, so ask what is drawn there.
+-- 
+2.56.1
+

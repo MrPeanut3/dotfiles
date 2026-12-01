@@ -1,0 +1,311 @@
+From 65869bde0c07f91570399735d1f43e90f31a82b2 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 17:39:27 +0100
+Subject: [PATCH] Pans glide: jumps, steps, cycle, home/back and follow animate
+ windowsMove with an ease-out curve; desktop drags ease with a short one.
+ Parked windows first jump to where the old camera would show them, so they
+ slide in with the rest. New: cycle next|prev (Alt+Tab without a list: glide
+ to the next window in reading order and focus it)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/canvas.rs     | 16 ++++++++++---
+ src/control.rs    | 10 ++++++++
+ src/daemon.rs     | 60 +++++++++++++++++++++++++++++++++++++++++++----
+ src/ipc.rs        |  6 +++++
+ src/main.rs       |  2 +-
+ src/nav.rs        | 31 ++++++++++++++++++++++++
+ tests/zoom_ipc.rs |  4 ++--
+ 7 files changed, 118 insertions(+), 11 deletions(-)
+
+diff --git a/src/canvas.rs b/src/canvas.rs
+index 0300ab2..00e93b2 100644
+--- a/src/canvas.rs
++++ b/src/canvas.rs
+@@ -34,6 +34,9 @@ pub struct Move {
+     pub y: i32,
+     pub w: i32,
+     pub h: i32,
++    /// Where the window would be under the old camera, when it is parked somewhere else (off screen and
++    /// stale). An animated pan puts it there first, so it slides in with the rest instead of flying in.
++    pub from: Option<(i32, i32)>,
+ }
+ 
+ #[derive(Default)]
+@@ -147,6 +150,7 @@ impl Canvas {
+     /// monitor: a window that is or will be on any of them moves. `keep` stays where the user holds it
+     /// (a window being dragged) and its canvas position is rebased instead.
+     pub fn pan_to(&mut self, ws: i64, off: (i32, i32), views: &[Rect], margin: i32, keep: Option<&str>) -> Vec<Move> {
++        let old = self.cams.entry(ws).or_default().off;
+         self.cams.entry(ws).or_default().off = off;
+         let near: Vec<Rect> = views.iter().map(|v| v.grow(margin)).collect();
+         let priority = self.priority.clone();
+@@ -163,8 +167,11 @@ impl Canvas {
+             let destination = Rect::new(target.0, target.1, w.size.0, w.size.1);
+             // Move what will be (or is now) visible; anything else stays parked off screen.
+             let seen = near.iter().any(|n| destination.intersects(n)) || views.iter().any(|v| w.screen().intersects(v));
+-            if seen || priority.as_deref() == Some(addr.as_str()) {
+-                moves.push(Move { addr: addr.clone(), x: target.0, y: target.1, w: w.size.0, h: w.size.1 });
++            let prio = priority.as_deref() == Some(addr.as_str());
++            if seen || prio {
++                let before = (w.canvas.0 - old.0, w.canvas.1 - old.1);
++                let from = (before != w.shown && !prio).then_some(before);
++                moves.push(Move { addr: addr.clone(), x: target.0, y: target.1, w: w.size.0, h: w.size.1, from });
+                 w.shown = target;
+             }
+         }
+@@ -201,7 +208,10 @@ mod tests {
+         let moves = c.pan_to(1, (7500, 0), &[view()], 200, None);
+         let b = moves.iter().find(|m| m.addr == "0xb").expect("b enters the view");
+         assert_eq!(b.x, 500);
+-        assert!(moves.iter().any(|m| m.addr == "0xa"), "a leaves the view and must be moved or parked");
++        // b was parked at 8000 while the old camera (50) would show it at 7950: a glide starts it there
++        assert_eq!(b.from, Some((7950, 100)));
++        let a = moves.iter().find(|m| m.addr == "0xa").expect("a leaves the view and must be moved or parked");
++        assert_eq!(a.from, None, "a was where the old camera put it");
+     }
+ 
+     #[test]
+diff --git a/src/control.rs b/src/control.rs
+index 44ce6a3..025f3b3 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -24,6 +24,8 @@ pub enum FullMode {
+ pub enum Cmd {
+     Pan(Dir, Option<i32>),
+     Look(Dir),
++    /// The next (true) or previous window in reading order: pan to it and focus it (Alt+Tab).
++    Cycle(bool),
+     Move(Dir),
+     Center,
+     Home,
+@@ -49,6 +51,11 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+     match name {
+         "pan" => Ok(Cmd::Pan(dir()?, words.next().and_then(|p| p.parse().ok()))),
+         "look" => Ok(Cmd::Look(dir()?)),
++        "cycle" => match arg {
++            Some("next") => Ok(Cmd::Cycle(true)),
++            Some("prev") => Ok(Cmd::Cycle(false)),
++            _ => Err("cycle needs next|prev".into()),
++        },
+         "move" => Ok(Cmd::Move(dir()?)),
+         "center" => Ok(Cmd::Center),
+         "zoom" => match (arg, words.next(), words.next()) {
+@@ -116,6 +123,9 @@ mod tests {
+         assert_eq!(parse("pan left 120"), Ok(Cmd::Pan(Dir::Left, Some(120))));
+         assert_eq!(parse("pan up"), Ok(Cmd::Pan(Dir::Up, None)));
+         assert_eq!(parse("look r\n"), Ok(Cmd::Look(Dir::Right)));
++        assert_eq!(parse("cycle next\n"), Ok(Cmd::Cycle(true)));
++        assert_eq!(parse("cycle prev"), Ok(Cmd::Cycle(false)));
++        assert!(parse("cycle").is_err());
+         assert_eq!(parse("drag-start edge"), Ok(Cmd::DragStart(DragMode::Edge)));
+         assert!(parse("pan sideways").is_err());
+         assert!(parse("").is_err());
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 7e3f704..a80a67d 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -6,9 +6,9 @@
+ use crate::canvas::Canvas;
+ use crate::config::Config;
+ use crate::control::{Cmd, DragMode};
+-use crate::ipc::{focus_direction_expr, focus_expr, move_expr, resize_expr, zoom_expr, Hypr};
++use crate::ipc::{focus_direction_expr, focus_expr, glide_animation_expr, move_animation_expr, move_expr, resize_expr, zoom_expr, Hypr};
+ use crate::model::{parse_clients, parse_views, Client, Rect, View};
+-use crate::nav::find_target;
++use crate::nav::{cycle_target, find_target};
+ use crate::place::{spiral_free, Rng};
+ pub use crate::server::run;
+ use crate::fullscreen::Big;
+@@ -18,6 +18,14 @@ use std::io;
+ use std::time::{Duration, Instant};
+ 
+ const DRAG_IDLE_LIMIT: Duration = Duration::from_secs(10);
++/// Pans glide: jumps, steps, Alt+Tab, home/back, follow (Hyprland speed, 1 = 100 ms).
++const GLIDE_SPEED: f64 = 3.6;
++/// A drag pan eases after the cursor instead of sticking to it.
++const DRAG_SPEED: f64 = 1.2;
++/// How long after the last animated move the move animation is switched off again (so window drags stay direct).
++fn glide_time(speed: f64) -> Duration {
++    Duration::from_millis((speed * 100.0) as u64 + 60)
++}
+ 
+ /// Every monitor at the time of a command, the focused one first.
+ #[derive(Clone, Debug)]
+@@ -106,9 +114,9 @@ impl Daemon {
+         self.canvas.remember(s.focus().ws);
+     }
+ 
+-    /// Puts the focused monitor's camera at `off`.
++    /// Puts the focused monitor's camera at `off`, gliding there.
+     fn glide(&mut self, s: &Screens, off: (i32, i32), extra: Vec<String>, keep: Option<&str>) -> io::Result<()> {
+-        self.place(s, off, extra, keep, None)
++        self.place_with(s, off, extra, keep, None, Some(GLIDE_SPEED))
+     }
+ 
+     /// Sets the focused monitor's camera and sends every resulting window move and `extra`, plus the
+@@ -120,6 +128,20 @@ impl Daemon {
+         extra: Vec<String>,
+         keep: Option<&str>,
+         requested: Option<Zoom>,
++    ) -> io::Result<()> {
++        self.place_with(s, off, extra, keep, requested, None)
++    }
++
++    /// `place`, and with `glide` (a Hyprland animation speed) the windows move with the glide curve. A zoom
++    /// never glides: the plugin scales at once, so moving windows would lag behind it.
++    pub(crate) fn place_with(
++        &mut self,
++        s: &Screens,
++        off: (i32, i32),
++        extra: Vec<String>,
++        keep: Option<&str>,
++        requested: Option<Zoom>,
++        glide: Option<f64>,
+     ) -> io::Result<()> {
+         let ws = s.focus().ws;
+         let zoom = requested.unwrap_or_else(|| self.zoom(s));
+@@ -127,6 +149,24 @@ impl Daemon {
+         let moves = self.canvas.pan_to(ws, off, &[s.viewport(zoom)], zoom.distance(self.cfg.margin), keep);
+         self.canvas.clear_priority();
+ 
++        if let (Some(speed), None) = (glide, requested) {
++            if moves.is_empty() {
++                return self.hypr.batch(&extra);
++            }
++            // parked windows first jump (unanimated) to where the old camera would show them, then all glide
++            let parked: Vec<String> = moves.iter().filter_map(|m| m.from.map(|(x, y)| move_expr(&m.addr, x, y))).collect();
++            let mut exprs = Vec::new();
++            if !parked.is_empty() {
++                exprs.push(move_animation_expr(false));
++                exprs.extend(parked);
++            }
++            exprs.push(glide_animation_expr(speed));
++            exprs.extend(moves.iter().map(|m| move_expr(&m.addr, m.x, m.y)));
++            exprs.extend(extra);
++            self.animating = Some(Instant::now() + glide_time(speed));
++            return self.hypr.batch(&exprs);
++        }
++
+         let mut exprs: Vec<String> = moves.iter().map(|m| move_expr(&m.addr, m.x, m.y)).collect();
+         exprs.extend(extra);
+ 
+@@ -221,6 +261,16 @@ impl Daemon {
+                 self.glide(&s, to, vec![focus_expr(&target)], None)?;
+                 ok()
+             }
++            (Cmd::Cycle(forward), Some(s)) => {
++                let all = self.placed(&s);
++                let active = self.active()?.map(|c| c.addr);
++                let Some(target) = cycle_target(&all, active.as_deref(), forward).map(str::to_string) else { return Ok("none".into()) };
++                let rect = all.iter().find(|(a, _)| *a == target).map(|(_, r)| *r).ok_or_else(|| other("window vanished"))?;
++                let to = self.offset_to_center(&s, &rect);
++                self.remember(&s);
++                self.glide(&s, to, vec![focus_expr(&target)], None)?;
++                ok()
++            }
+             (Cmd::Move(dir), Some(s)) => {
+                 let Some(win) = self.active()?.filter(|c| c.floating && !c.fullscreen) else { return Ok("none".into()) };
+                 let s = s.on(win.ws);
+@@ -408,7 +458,7 @@ impl Daemon {
+                 let (ix, iy) = (d.acc.0.round() as i32, d.acc.1.round() as i32);
+                 d.acc = (d.acc.0 - ix as f64, d.acc.1 - iy as f64);
+                 if ix != 0 || iy != 0 {
+-                    self.glide(&s, (off.0 - ix, off.1 - iy), vec![], None)?;
++                    self.place_with(&s, (off.0 - ix, off.1 - iy), vec![], None, None, Some(DRAG_SPEED))?;
+                 }
+             }
+             DragMode::Edge => {
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 56a7b21..d982685 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -106,6 +106,12 @@ pub fn move_animation_expr(on: bool) -> String {
+     format!(r#"function() hl.animation({{ leaf = "windowsMove", enabled = {on}{style} }}) end"#)
+ }
+ 
++/// The move animation on as a glide for panning: a quick start and a long soft landing (ease-out quint).
++/// `speed` is Hyprland's: 1 = 100 ms.
++pub fn glide_animation_expr(speed: f64) -> String {
++    format!(r#"function() hl.curve("hc-glide", {{ type = "bezier", points = {{ {{0.22, 1}}, {{0.36, 1}} }} }}) hl.animation({{ leaf = "windowsMove", enabled = true, speed = {speed}, bezier = "hc-glide" }}) end"#)
++}
++
+ /// The move animation on as a pop: a fast start that overshoots a little and settles (grow/shrink).
+ pub fn pop_animation_expr() -> String {
+     r#"function() hl.curve("hc-pop", { type = "bezier", points = { {0.34, 1.56}, {0.64, 1} } }) hl.animation({ leaf = "windowsMove", enabled = true, speed = 2.2, bezier = "hc-pop" }) end"#.into()
+diff --git a/src/main.rs b/src/main.rs
+index c973d96..812e373 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px] | cycle next|prev\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+diff --git a/src/nav.rs b/src/nav.rs
+index cbd0b95..900a94b 100644
+--- a/src/nav.rs
++++ b/src/nav.rs
+@@ -72,10 +72,41 @@ pub fn find_target<'a>(cands: &'a [(String, Rect)], from: &Rect, dir: Dir) -> Op
+     cands.iter().filter(|(_, r)| behind(r) < 0).min_by_key(|(_, r)| behind(r)).map(|(a, _)| a.as_str())
+ }
+ 
++/// Alt+Tab without a list: the window after `active` (or before it) in reading order across the desktop,
++/// left to right by middle, then top to bottom. Wraps around; with no active window it starts at an end.
++pub fn cycle_target<'a>(all: &'a [(String, Rect)], active: Option<&str>, forward: bool) -> Option<&'a str> {
++    let mut order: Vec<&(String, Rect)> = all.iter().collect();
++    order.sort_by_key(|(a, r)| (r.center().0, r.center().1, a.clone()));
++    let n = order.len();
++    if n == 0 {
++        return None;
++    }
++    let pick = match active.and_then(|a| order.iter().position(|(x, _)| x == a)) {
++        Some(i) if forward => (i + 1) % n,
++        Some(i) => (i + n - 1) % n,
++        None if forward => 0,
++        None => n - 1,
++    };
++    Some(order[pick].0.as_str())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn cycles_left_to_right_and_wraps() {
++        let all = [w("right", 900, 0), w("left", -400, 300), w("mid", 200, -100)];
++        assert_eq!(cycle_target(&all, Some("left"), true), Some("mid"));
++        assert_eq!(cycle_target(&all, Some("mid"), true), Some("right"));
++        assert_eq!(cycle_target(&all, Some("right"), true), Some("left"));
++        assert_eq!(cycle_target(&all, Some("left"), false), Some("right"));
++        assert_eq!(cycle_target(&all, None, true), Some("left"));
++        assert_eq!(cycle_target(&all, None, false), Some("right"));
++        assert_eq!(cycle_target(&[w("only", 0, 0)], Some("only"), true), Some("only"));
++        assert_eq!(cycle_target(&[], None, true), None);
++    }
++
+     fn w(name: &str, x: i32, y: i32) -> (String, Rect) {
+         (name.to_string(), Rect::new(x, y, 100, 100))
+     }
+diff --git a/tests/zoom_ipc.rs b/tests/zoom_ipc.rs
+index 9eca300..02d6335 100644
+--- a/tests/zoom_ipc.rs
++++ b/tests/zoom_ipc.rs
+@@ -46,8 +46,8 @@ fn parked_window_moves_before_zoom_dispatch_and_missing_plugin_does_not_break_pa
+         frame(
+             monitor,
+             &placed,
+-            r#"/dispatch hl.dsp.window.move({ window = "address:0xa", x = 1000, y = 100, relative = false })"#,
+-            "ok",
++            r#"/dispatch function() hl.curve("hc-glide", { type = "bezier", points = { {0.22, 1}, {0.36, 1} } }) hl.animation({ leaf = "windowsMove", enabled = true, speed = 3.6, bezier = "hc-glide" }) end;/dispatch hl.dsp.window.move({ window = "address:0xa", x = 1000, y = 100, relative = false })"#,
++            "ok\n\n\nok",
+         );
+     });
+     let mut daemon = Daemon::new(Hypr::at(dir.clone()), Config::default());
+-- 
+2.56.1
+

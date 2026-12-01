@@ -1,0 +1,116 @@
+From 00684d5055dd73a731823e4b0c5a0aab5ab783a9 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:56:36 +0100
+Subject: [PATCH 7/8] plugin: resize cursor over the bottom-right corner zone,
+ app cursor back when leaving it
+
+---
+ plugin/main.cpp | 64 +++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 51 insertions(+), 13 deletions(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 43a46ec..a000ddb 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -284,6 +284,21 @@ static bool inCorner(const PHLWINDOW& w, const Vector2D& m) {
+     return m.x >= cx - CORNER_IN && m.x <= cx + CORNER_OUT && m.y >= cy - CORNER_IN && m.y <= cy + CORNER_OUT;
+ }
+ 
++// The window whose bottom-right corner zone is under the cursor. The window whose content is under the cursor
++// keeps the pointer, unless the cursor is in that window's own corner.
++static PHLWINDOW cornerWindowAt(const Vector2D& mouse) {
++    auto top = Desktop::viewState()->hitTest().windowAt(mouse, Desktop::View::ALLOW_FLOATING);
++    if (top && top->isFloating() && inCorner(top, mouse))
++        return top;
++    PHLWINDOW pick;
++    if (!top || !screenBox(top).containsPoint(mouse)) {
++        for (auto const& w : Desktop::windowState()->windows())
++            if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && inCorner(w, mouse))
++                pick = w; // later in the list = drawn on top
++    }
++    return pick;
++}
++
+ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer) {
+     auto orig = (FMouseDown)g_hookMouseDown->m_original;
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_RELEASED && g_zoomResize) {
+@@ -292,18 +307,7 @@ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPoin
+         return;
+     }
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_PRESSED && g_pInputManager) {
+-        const Vector2D mouse = g_pInputManager->getMouseCoordsInternal();
+-        // the window whose content is under the cursor keeps the click, unless it is in that window's own corner
+-        auto      top = Desktop::viewState()->hitTest().windowAt(mouse, Desktop::View::ALLOW_FLOATING);
+-        PHLWINDOW pick;
+-        if (top && top->isFloating() && inCorner(top, mouse))
+-            pick = top;
+-        else if (!top || !screenBox(top).containsPoint(mouse)) {
+-            for (auto const& w : Desktop::windowState()->windows())
+-                if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && inCorner(w, mouse))
+-                    pick = w; // later in the list = drawn on top
+-        }
+-        if (pick) {
++        if (auto pick = cornerWindowAt(g_pInputManager->getMouseCoordsInternal())) {
+             g_layoutManager->beginDragTarget(pick->layoutTarget(), MBIND_RESIZE, Layout::CORNER_BOTTOMRIGHT);
+             g_zoomResize = true;
+             return;
+@@ -312,6 +316,39 @@ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPoin
+     orig(thisptr, e, pointer);
+ }
+ 
++// The resize cursor while the pointer is in a corner zone; leaving it gives the app its own cursor back.
++using FMouseMove = void (*)(void* thisptr, uint32_t time, bool refocus, bool mouse, std::optional<Vector2D> overridePos, bool pointerOnly);
++static CFunctionHook* g_hookMouseMove = nullptr;
++static bool           g_cornerCursor  = false;
++
++static void hkMouseMove(void* thisptr, uint32_t time, bool refocus, bool mouse, std::optional<Vector2D> overridePos, bool pointerOnly) {
++    ((FMouseMove)g_hookMouseMove->m_original)(thisptr, time, refocus, mouse, overridePos, pointerOnly);
++    if (!g_pInputManager || g_zoomResize || (g_layoutManager && g_layoutManager->dragController()->mode() != MBIND_INVALID))
++        return; // during a resize or a Super+drag the cursor stays as it is
++    const Vector2D pos   = g_pInputManager->getMouseCoordsInternal();
++    const bool     over  = !!cornerWindowAt(pos);
++    if (over) {
++        if (!g_cornerCursor || g_pInputManager->m_borderIconDirection != BORDERICON_DOWN_RIGHT) {
++            g_pInputManager->m_borderIconDirection   = BORDERICON_DOWN_RIGHT;
++            g_pInputManager->m_cursorImageOverridden = true;
++            g_pHyprRenderer->setCursorFromName("se-resize");
++        }
++        g_cornerCursor = true;
++    } else if (g_cornerCursor) {
++        g_cornerCursor = false;
++        // over a window, that app's own cursor comes back; over the empty desktop, the plain arrow
++        g_pInputManager->m_borderIconDirection = BORDERICON_NONE;
++        if (Desktop::viewState()->hitTest().windowAt(pos, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING))
++        {
++            g_pInputManager->restoreCursorIconToApp();
++            g_pInputManager->m_cursorImageOverridden = false; // so the app's own cursor request (sent on enter) applies
++        } else {
++            g_pInputManager->m_cursorImageOverridden = false;
++            g_pHyprRenderer->setCursorFromName("left_ptr");
++        }
++    }
++}
++
+ static CFunctionHook* hookSymbol(const char* symbol, void* hook) {
+     void* fn = dlsym(RTLD_DEFAULT, symbol);
+     auto  h  = fn ? HyprlandAPI::createFunctionHook(PHANDLE, fn, hook) : nullptr;
+@@ -458,6 +495,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_hookRenderMonitor = hookSymbol("_ZN6Render13IHyprRenderer13renderMonitorEN9Hyprutils6Memory14CSharedPointerIN7Monitor8CMonitorEEEb", (void*)&hkRenderMonitor);
+ 
+     g_hookDragMove = hookSymbol("_ZN6Layout13Supplementary20CDragStateController9mouseMoveERKN9Hyprutils4Math8Vector2DE", (void*)&hkDragMove);
++    g_hookMouseMove = hookSymbol("_ZN13CInputManager16mouseMoveUnifiedEjbbSt8optionalIN9Hyprutils4Math8Vector2DEEb", (void*)&hkMouseMove);
+     g_hookMouseDown = hookSymbol("_ZN13CInputManager22processMouseDownNormalERKN8IPointer12SButtonEventEN9Hyprutils6Memory14CSharedPointerIS0_EE", (void*)&hkMouseDown);
+ 
+     return {"hypr-canvas-plugin", "Canvas zoom rendering and hit-testing plugin for hypr-canvas", "hypr-canvas", "1.0.0"};
+@@ -473,7 +511,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+         g_hookWindowSurfaceAt = nullptr;
+     }
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+-                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown}) {
++                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+-- 
+2.56.1
+

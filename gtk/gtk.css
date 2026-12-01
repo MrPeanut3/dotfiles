@@ -1,0 +1,77 @@
+/* hyprland-config: GTK 4 / libadwaita apps (Nautilus first) in the shell's look.
+   bin/palette.py puts the wallpaper's colours in front of this file and writes the result to
+   ~/.local/state/hyprland-config/gtk.css, which ~/.config/gtk-4.0/gtk.css links to (install.sh).
+   Look: blocky like the shell (2026-11-30): square everything, flat, 1 px quiet lines inside, a 2 px
+   off-white outline round menus, accent-filled picks, Rubik. GTK reads this when an app starts:
+   restart Nautilus (nautilus -q) to see a change. */
+
+window {
+    font-family: "Rubik";
+    font-size: 11pt;
+}
+
+/* square, like the shell; radio buttons stay round so they read as radios */
+* { border-radius: 0; }
+radio, check.radio, checkbutton radio { border-radius: 9999px; }
+:root { --window-radius: 0; }
+
+/* header: same colour as the window, one quiet line under it */
+headerbar, headerbar:backdrop {
+    box-shadow: inset 0 -1px var(--border-color);
+}
+
+/* sidebar rows: accent block for the current place, a light tint on hover */
+.navigation-sidebar > row { margin: 1px 6px; padding: 6px 10px; }
+.navigation-sidebar > row:hover { background-color: alpha(var(--window-fg-color), 0.08); }
+.navigation-sidebar > row:selected,
+.navigation-sidebar > row:selected:hover {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+}
+.navigation-sidebar > row:selected image { color: var(--accent-fg-color); }
+
+/* files: picked ones as accent blocks, hover a light tint */
+gridview > child:hover, columnview > listview > row:hover,
+listview > row:hover { background-color: alpha(var(--window-fg-color), 0.06); }
+gridview > child:selected, gridview > child:selected:hover,
+columnview > listview > row:selected, columnview > listview > row:selected:hover {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+}
+gridview > child:selected label, columnview > listview > row:selected label { color: var(--accent-fg-color); }
+
+/* menus and popovers: like the shell's panels, a 2 px off-white outline */
+popover > contents, popover.menu > contents {
+    border: 2px solid var(--window-fg-color);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    padding: 6px;
+}
+popover > arrow { border: 2px solid var(--window-fg-color); }
+popover.menu modelbutton { padding: 6px 10px; }
+popover.menu modelbutton:hover, popover.menu modelbutton:selected {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+}
+popover.menu modelbutton:hover label, popover.menu modelbutton:selected label,
+popover.menu modelbutton:hover accelerator, popover.menu modelbutton:selected accelerator {
+    color: var(--accent-fg-color);
+}
+
+/* buttons: flat until hovered, accent when pressed or on */
+button:hover { background-color: alpha(var(--window-fg-color), 0.10); }
+button:checked, button:active {
+    background-color: var(--accent-bg-color);
+    color: var(--accent-fg-color);
+}
+
+/* the path bar and search: a plain box with a 1 px line, accent line when focused */
+entry, .linked > entry, .path-bar {
+    background-color: alpha(var(--window-fg-color), 0.05);
+    box-shadow: inset 0 0 0 1px var(--border-color);
+}
+entry:focus-within { box-shadow: inset 0 0 0 2px var(--accent-bg-color); outline: none; }
+
+/* dialogs and toasts square too, with the outline */
+dialog.floating sheet, window.dialog, toast {
+    box-shadow: 0 0 0 2px var(--window-fg-color), 0 8px 24px rgba(0, 0, 0, 0.5);
+}

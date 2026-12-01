@@ -1,0 +1,103 @@
+From 285dfb8ccc8d84975523067630bf31a2121f23bc Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 16:09:36 +0100
+Subject: [PATCH 8/8] open_size: new windows larger than this open at this size
+
+---
+ src/config.rs | 10 +++++++++-
+ src/daemon.rs | 16 ++++++++++++----
+ src/ipc.rs    |  4 ++++
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index 8bf5db5..666b9f3 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -12,11 +12,12 @@ pub struct Config {
+     pub invert: bool,
+     pub place: bool, // open new windows near the middle of the view, on a loose spiral, without overlapping
+     pub gap: i32,    // px kept between a new window and the others
++    pub open_size: Option<(i32, i32)>, // `open_size = 714x414`: new windows larger than this open at this size
+ }
+ 
+ impl Default for Config {
+     fn default() -> Self {
+-        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0, place: true, gap: 16 }
++        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0, place: true, gap: 16, open_size: None }
+     }
+ }
+ 
+@@ -45,6 +46,13 @@ impl Config {
+                 "invert" => c.invert = value.parse().unwrap_or(c.invert),
+                 "place" => c.place = value.parse().unwrap_or(c.place),
+                 "gap" => c.gap = value.parse().unwrap_or(c.gap).max(0),
++                "open_size" => {
++                    let mut it = value.split('x').map(|n| n.trim().parse::<i32>().ok());
++                    c.open_size = match (it.next().flatten(), it.next().flatten()) {
++                        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
++                        _ => None,
++                    };
++                }
+                 _ => {}
+             }
+         }
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 9a20824..78b95a9 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -6,7 +6,7 @@
+ use crate::canvas::{owner, Canvas, Move};
+ use crate::config::Config;
+ use crate::control::{Cmd, DragMode};
+-use crate::ipc::{focus_direction_expr, focus_expr, move_expr, move_to_workspace_expr, zoom_all_expr, zoom_expr, Hypr};
++use crate::ipc::{focus_direction_expr, focus_expr, move_expr, resize_expr, move_to_workspace_expr, zoom_all_expr, zoom_expr, Hypr};
+ use crate::model::{bounds, parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::find_target;
+ use crate::place::{spiral_free, Rng};
+@@ -374,7 +374,14 @@ impl Daemon {
+         }
+         let addr = format!("0x{addr}");
+         let s = self.refresh()?;
+-        let Some(me) = self.canvas.screen_rect(&addr) else { return Ok(()) }; // not floating, or fullscreen
++        let Some(mut me) = self.canvas.screen_rect(&addr) else { return Ok(()) }; // not floating, or fullscreen
++        let mut exprs = Vec::new();
++        if let Some((mw, mh)) = self.cfg.open_size {
++            if me.w > mw || me.h > mh {
++                (me.w, me.h) = (me.w.min(mw), me.h.min(mh));
++                exprs.push(resize_expr(&addr, me.w, me.h));
++            }
++        }
+         let zoom = self.zoom(&s);
+         let a = s.anchor();
+         let c = s.focus().rect.center();
+@@ -384,9 +391,10 @@ impl Daemon {
+         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+             ^ u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap_or(0);
+         let (x, y) = spiral_free(mid, (me.w, me.h), &taken, self.cfg.gap, &mut Rng::new(seed));
+-        if (x, y) != (me.x, me.y) {
+-            self.hypr.batch(&[move_expr(&addr, x, y)])?;
++        if (x, y) != (me.x, me.y) || !exprs.is_empty() {
++            exprs.push(move_expr(&addr, x, y));
+         }
++        self.hypr.batch(&exprs)?;
+         let s = self.refresh()?;
+         let Some(screen) = self.canvas.screen_rect(&addr) else { return Ok(()) };
+         let shown: i64 = s.viewports(self.zoom(&s)).iter().map(|v| screen.overlap_area(v)).sum();
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 51ae1ef..5314ad8 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -84,6 +84,10 @@ fn safe(addr: &str) -> &str {
+     if addr.starts_with("0x") && addr[2..].bytes().all(|b| b.is_ascii_hexdigit()) { addr } else { "0x0" }
+ }
+ 
++pub fn resize_expr(addr: &str, w: i32, h: i32) -> String {
++    format!(r#"hl.dsp.window.resize({{ window = "address:{}", x = {w}, y = {h}, relative = false }})"#, safe(addr))
++}
++
+ pub fn move_expr(addr: &str, x: i32, y: i32) -> String {
+     format!(r#"hl.dsp.window.move({{ window = "address:{}", x = {x}, y = {y}, relative = false }})"#, safe(addr))
+ }
+-- 
+2.56.1
+

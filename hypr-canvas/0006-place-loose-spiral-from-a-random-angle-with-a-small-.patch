@@ -1,0 +1,224 @@
+From a8c5d7852eecf48a9b934944a88b883591af1d4e Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:50:42 +0100
+Subject: [PATCH 6/8] place: loose spiral from a random angle with a small
+ nudge, 16 px gap
+
+---
+ src/config.rs |   4 +-
+ src/daemon.rs |   8 ++--
+ src/place.rs  | 126 ++++++++++++++++++++++++++++++--------------------
+ 3 files changed, 83 insertions(+), 55 deletions(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index f02c353..8bf5db5 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -10,13 +10,13 @@ pub struct Config {
+     pub zoom_min: f64,
+     pub zoom_max: f64,
+     pub invert: bool,
+-    pub place: bool, // open new windows as close to the middle of the view as possible without overlapping
++    pub place: bool, // open new windows near the middle of the view, on a loose spiral, without overlapping
+     pub gap: i32,    // px kept between a new window and the others
+ }
+ 
+ impl Default for Config {
+     fn default() -> Self {
+-        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0, place: true, gap: 4 }
++        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0, place: true, gap: 16 }
+     }
+ }
+ 
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 0935e60..9a20824 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -9,7 +9,7 @@ use crate::control::{Cmd, DragMode};
+ use crate::ipc::{focus_direction_expr, focus_expr, move_expr, move_to_workspace_expr, zoom_all_expr, zoom_expr, Hypr};
+ use crate::model::{bounds, parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::find_target;
+-use crate::place::nearest_free;
++use crate::place::{spiral_free, Rng};
+ pub use crate::server::run;
+ use crate::zoom::Zoom;
+ use std::collections::HashMap;
+@@ -366,7 +366,7 @@ impl Daemon {
+         self.glide(&s, to, vec![], None)
+     }
+ 
+-    /// A new window: put it as close to the middle of the focused monitor's view as it fits without
++    /// A new window: put it near the middle of the focused monitor's view, on a loose spiral, without
+     /// overlapping a window on any visible workspace; if that is off screen, the view follows it.
+     fn open(&mut self, addr: &str) -> io::Result<()> {
+         if addr.is_empty() {
+@@ -381,7 +381,9 @@ impl Daemon {
+         let mid = zoom.to_world((c.0 as f64, c.1 as f64), a, a);
+         let mid = (mid.0.round() as i32, mid.1.round() as i32);
+         let taken: Vec<Rect> = self.placed(&s).into_iter().filter(|(w, _)| *w != addr).map(|(_, r)| r).collect();
+-        let (x, y) = nearest_free(mid, (me.w, me.h), &taken, self.cfg.gap);
++        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
++            ^ u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap_or(0);
++        let (x, y) = spiral_free(mid, (me.w, me.h), &taken, self.cfg.gap, &mut Rng::new(seed));
+         if (x, y) != (me.x, me.y) {
+             self.hypr.batch(&[move_expr(&addr, x, y)])?;
+         }
+diff --git a/src/place.rs b/src/place.rs
+index 02f407b..082d580 100644
+--- a/src/place.rs
++++ b/src/place.rs
+@@ -1,75 +1,101 @@
+-//! Where a new window opens: as close to the middle of the view as it can get without overlapping another window.
++//! Where a new window opens: near the middle of the view, never on top of another window. The window's middle
++//! walks outward from the view's middle along a spiral that starts at a random angle and takes the first spot
++//! where it fits, plus a small random nudge. That piles windows up loosely around the middle instead of in a grid.
+ 
+ use crate::model::Rect;
+ 
+-/// Top-left corner for a window of `size` whose middle wants to be at `center`. Other windows (`taken`) are
+-/// kept `gap` px away. The nearest free spot either is the wanted one or touches a taken window's side with
+-/// one or both edges, so every combination of those x and y values is tried and the closest free one wins.
+-pub fn nearest_free(center: (i32, i32), size: (i32, i32), taken: &[Rect], gap: i32) -> (i32, i32) {
++const STEP: f64 = 24.0; // px walked along the spiral between tries
++const TURN: f64 = 140.0; // px the spiral grows per turn
++const SQUASH: f64 = 0.62; // screens are wider than tall, so the spiral is too
++const JITTER: f64 = 28.0; // largest random nudge, px
++const TRIES: usize = 6000;
++
++/// A small xorshift generator: placement only needs to look random, not be random.
++pub struct Rng(u64);
++
++impl Rng {
++    pub fn new(seed: u64) -> Self {
++        Self(seed | 1)
++    }
++    /// A number in [0, 1).
++    pub fn next(&mut self) -> f64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 11) as f64 / (1u64 << 53) as f64
++    }
++    fn signed(&mut self) -> f64 {
++        self.next() * 2.0 - 1.0
++    }
++}
++
++/// Top-left corner for a window of `size` that wants its middle at `center`, `gap` px clear of every `taken` window.
++pub fn spiral_free(center: (i32, i32), size: (i32, i32), taken: &[Rect], gap: i32, rng: &mut Rng) -> (i32, i32) {
+     let (w, h) = size;
+-    let want = (center.0 - w / 2, center.1 - h / 2);
+     let grown: Vec<Rect> = taken.iter().map(|r| Rect::new(r.x - gap, r.y - gap, r.w + 2 * gap, r.h + 2 * gap)).collect();
+     let free = |x: i32, y: i32| !grown.iter().any(|r| x < r.right() && x + w > r.x && y < r.bottom() && y + h > r.y);
+-    if free(want.0, want.1) {
+-        return want;
+-    }
+-    let mut xs = vec![want.0];
+-    let mut ys = vec![want.1];
+-    for r in &grown {
+-        xs.extend([r.right(), r.x - w]);
+-        ys.extend([r.bottom(), r.y - h]);
+-    }
+-    let dist = |x: i32, y: i32| {
+-        let (dx, dy) = ((x - want.0) as i64, (y - want.1) as i64);
+-        dx * dx + dy * dy
+-    };
+-    let mut best: Option<(i64, (i32, i32))> = None;
+-    for &x in &xs {
+-        for &y in &ys {
+-            let d = dist(x, y);
+-            if best.is_some_and(|(b, _)| d >= b) || !free(x, y) {
+-                continue;
+-            }
+-            best = Some((d, (x, y)));
++    let nudge = (rng.signed() * JITTER, rng.signed() * JITTER);
++    let start = rng.next() * std::f64::consts::TAU;
++    let k = TURN / std::f64::consts::TAU; // r = k * theta
++    let mut theta: f64 = 0.0;
++    for _ in 0..TRIES {
++        let r = k * theta;
++        let a = start + theta;
++        let cx = center.0 as f64 + nudge.0 + r * a.cos();
++        let cy = center.1 as f64 + nudge.1 + r * a.sin() * SQUASH;
++        let (x, y) = ((cx - w as f64 / 2.0).round() as i32, (cy - h as f64 / 2.0).round() as i32);
++        if free(x, y) {
++            return (x, y);
+         }
++        // the same arc length per step at every radius (r dtheta = STEP), and a first step out of the middle
++        theta += if r < STEP { STEP / k.max(1.0) } else { STEP / r };
+     }
+-    best.map_or(want, |(_, p)| p)
++    (center.0 - w / 2, center.1 - h / 2)
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+-    #[test]
+-    fn empty_desktop_uses_the_middle() {
+-        assert_eq!(nearest_free((960, 540), (800, 600), &[], 4), (560, 240));
++    fn overlaps(me: Rect, taken: &[Rect], gap: i32) -> bool {
++        taken.iter().any(|t| me.intersects(&Rect::new(t.x - gap, t.y - gap, t.w + 2 * gap, t.h + 2 * gap)))
+     }
+ 
+     #[test]
+-    fn taken_middle_moves_to_the_closest_free_side() {
+-        // a wide window fills the middle row; above or below it is much closer than past its ends
+-        let taken = [Rect::new(360, 390, 1200, 300)];
+-        let (x, y) = nearest_free((960, 540), (400, 300), &taken, 4);
+-        assert_eq!(x, 760);
+-        assert!(y == 390 - 4 - 300 || y == 390 + 300 + 4, "y = {y}");
++    fn empty_desktop_uses_about_the_middle() {
++        let (x, y) = spiral_free((960, 540), (800, 600), &[], 16, &mut Rng::new(7));
++        assert!((x - 560).abs() <= JITTER as i32 + 1 && (y - 240).abs() <= JITTER as i32 + 1, "{x},{y}");
+     }
+ 
+     #[test]
+-    fn a_wide_window_goes_above_or_below() {
+-        // a tall narrow free column is far from the middle; going below the taken window is closer
+-        let taken = [Rect::new(0, 400, 1920, 200)];
+-        let (x, y) = nearest_free((960, 500), (1600, 300), &taken, 4);
+-        assert_eq!(x, 160);
+-        assert!(y == 604 || y == 400 - 4 - 300, "y = {y}");
++    fn many_windows_never_overlap_and_stay_close() {
++        for seed in 1..20 {
++            let mut rng = Rng::new(seed);
++            let mut taken: Vec<Rect> = Vec::new();
++            for i in 0..8 {
++                let size = (500 + (i * 70) % 400, 350 + (i * 53) % 300);
++                let (x, y) = spiral_free((960, 540), size, &taken, 16, &mut rng);
++                let me = Rect::new(x, y, size.0, size.1);
++                assert!(!overlaps(me, &taken, 16), "seed {seed}: window {i} overlaps");
++                let (cx, cy) = me.center();
++                assert!((cx - 960).abs() < 3000 && (cy - 540).abs() < 2000, "seed {seed}: window {i} went far: {cx},{cy}");
++                taken.push(me);
++            }
++        }
+     }
+ 
+     #[test]
+-    fn never_overlaps() {
+-        let taken = [Rect::new(500, 200, 900, 700), Rect::new(1404, 200, 400, 700), Rect::new(100, 200, 396, 700)];
+-        let (x, y) = nearest_free((960, 540), (600, 400), &taken, 4);
+-        let me = Rect::new(x, y, 600, 400);
+-        for t in &taken {
+-            assert!(!me.intersects(&Rect::new(t.x - 4, t.y - 4, t.w + 8, t.h + 8)), "{me:?} overlaps {t:?}");
+-        }
++    fn not_a_grid() {
++        // the same three windows land in different places with different seeds
++        let place = |seed| {
++            let mut rng = Rng::new(seed);
++            let mut taken = vec![];
++            for _ in 0..3 {
++                let (x, y) = spiral_free((960, 540), (600, 400), &taken, 16, &mut rng);
++                taken.push(Rect::new(x, y, 600, 400));
++            }
++            taken
++        };
++        assert_ne!(place(3), place(11));
+     }
+ }
+-- 
+2.56.1
+

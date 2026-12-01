@@ -1,0 +1,350 @@
+From 656f9c8b7b3e1a668a1c9b5e6d3674c0827a6e6f Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 22:34:00 +0100
+Subject: [PATCH] grow/shrink: the focused window 1.2x bigger or smaller with a
+ pop; growing stops at the visible desktop less the gap, each side on its own
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/control.rs        |  5 +++
+ src/daemon.rs         |  1 +
+ src/fullscreen.rs     | 31 ++++++++++++++++--
+ src/ipc.rs            |  5 +++
+ src/lib.rs            |  1 +
+ src/main.rs           |  2 +-
+ src/scale.rs          | 76 +++++++++++++++++++++++++++++++++++++++++++
+ tests/plugin/scale.sh | 64 ++++++++++++++++++++++++++++++++++++
+ tests/scale_ipc.rs    | 35 ++++++++++++++++++++
+ 9 files changed, 217 insertions(+), 3 deletions(-)
+ create mode 100644 src/scale.rs
+ create mode 100755 tests/plugin/scale.sh
+ create mode 100644 tests/scale_ipc.rs
+
+diff --git a/src/control.rs b/src/control.rs
+index 2ed7306..44ce6a3 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -30,6 +30,8 @@ pub enum Cmd {
+     Zoom(Action),
+     /// Super was let go: every zoomed monitor back to 1x, what is under the cursor stays under it.
+     Release,
++    /// The focused window 1.2x bigger (true) or smaller, with a pop.
++    Scale(bool),
+     Back,
+     DragStart(DragMode),
+     DragEnd,
+@@ -63,6 +65,8 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+             _ => Err("fullscreen needs near|full".into()),
+         },
+         "release" => Ok(Cmd::Release),
++        "grow" => Ok(Cmd::Scale(true)),
++        "shrink" => Ok(Cmd::Scale(false)),
+         "home" => Ok(Cmd::Home),
+         "back" => Ok(Cmd::Back),
+         "drag-start" => match arg {
+@@ -117,6 +121,7 @@ mod tests {
+         assert!(parse("").is_err());
+         assert!(parse("explode").is_err());
+         assert_eq!(parse("release"), Ok(Cmd::Release));
++        assert_eq!((parse("grow"), parse("shrink")), (Ok(Cmd::Scale(true)), Ok(Cmd::Scale(false))));
+         assert_eq!(parse("zoom set 0.5"), Ok(Cmd::Zoom(Action::Set(0.5))));
+         for invalid in ["zoom", "zoom reset extra", "zoom set NaN", "zoom set inf", "zoom set"] {
+             assert!(parse(invalid).is_err());
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 226535a..7e3f704 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -162,6 +162,7 @@ impl Daemon {
+         match cmd {
+             Cmd::Fullscreen(mode) => return self.fullscreen(mode),
+             Cmd::DragEnd | Cmd::Quit | Cmd::Status | Cmd::Windows => {}
++            Cmd::Scale(grow) => return self.scale(grow),
+             Cmd::Move(_) | Cmd::Center => self.interrupt_active()?,
+             _ => self.interrupt_focused()?,
+         }
+diff --git a/src/fullscreen.rs b/src/fullscreen.rs
+index 6f6a0d5..3d402b4 100644
+--- a/src/fullscreen.rs
++++ b/src/fullscreen.rs
+@@ -5,7 +5,8 @@
+ 
+ use crate::control::FullMode;
+ use crate::daemon::Daemon;
+-use crate::ipc::{fullscreen_expr, move_animation_expr, move_expr, resize_expr, top_expr, unzoom_expr};
++use crate::ipc::{fullscreen_expr, move_animation_expr, move_expr, pop_animation_expr, resize_expr, top_expr, unzoom_expr};
++use crate::scale::{scaled, FACTOR};
+ use crate::model::Rect;
+ use std::io;
+ use std::time::{Duration, Instant};
+@@ -120,9 +121,35 @@ impl Daemon {
+         self.big.retain(|_, b| b.addr != addr);
+     }
+ 
++    /// `grow` / `shrink`: the focused window 1.2x bigger or smaller with a pop, growing up to the visible
++    /// desktop less the gap, each side on its own. A Super+F window goes back first.
++    pub(crate) fn scale(&mut self, grow: bool) -> io::Result<String> {
++        self.interrupt_active()?;
++        let s = self.refresh()?;
++        let Some(win) = self.active()? else { return Ok("none".into()) };
++        if win.fullscreen {
++            return Ok("none".into());
++        }
++        let on = s.on(win.ws);
++        let zoom = self.canvas.zoom(win.ws);
++        let area = on.viewport(zoom).grow(-zoom.distance(self.cfg.fullscreen_gap + self.cfg.border));
++        let r = scaled(win.rect, area, if grow { FACTOR } else { 1.0 / FACTOR });
++        if r == win.rect {
++            return Ok("ok".into());
++        }
++        let mut exprs = if grow { vec![top_expr(&win.addr)] } else { vec![] };
++        exprs.extend([resize_expr(&win.addr, r.w, r.h), move_expr(&win.addr, r.x, r.y)]);
++        self.animate_with(pop_animation_expr(), exprs)?;
++        Ok("ok".into())
++    }
++
+     /// Sends `exprs` with the move animation on, and schedules switching it off.
+     fn animate(&mut self, exprs: Vec<String>) -> io::Result<()> {
+-        let mut batch = vec![move_animation_expr(true)];
++        self.animate_with(move_animation_expr(true), exprs)
++    }
++
++    fn animate_with(&mut self, style: String, exprs: Vec<String>) -> io::Result<()> {
++        let mut batch = vec![style];
+         batch.extend(exprs);
+         self.animating = Some(Instant::now() + GROW);
+         self.hypr.batch(&batch)
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 2fb8302..56a7b21 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -106,6 +106,11 @@ pub fn move_animation_expr(on: bool) -> String {
+     format!(r#"function() hl.animation({{ leaf = "windowsMove", enabled = {on}{style} }}) end"#)
+ }
+ 
++/// The move animation on as a pop: a fast start that overshoots a little and settles (grow/shrink).
++pub fn pop_animation_expr() -> String {
++    r#"function() hl.curve("hc-pop", { type = "bezier", points = { {0.34, 1.56}, {0.64, 1} } }) hl.animation({ leaf = "windowsMove", enabled = true, speed = 2.2, bezier = "hc-pop" }) end"#.into()
++}
++
+ pub fn top_expr(addr: &str) -> String {
+     format!(r#"hl.dsp.window.alter_zorder({{ window = "address:{}", mode = "top" }})"#, safe(addr))
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index cf1abb7..b849dc0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,5 +8,6 @@ pub mod json;
+ pub mod model;
+ pub mod nav;
+ pub mod place;
++pub mod scale;
+ mod server;
+ pub mod zoom;
+diff --git a/src/main.rs b/src/main.rs
+index 2a8e8f6..c973d96 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full | grow|shrink\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+diff --git a/src/scale.rs b/src/scale.rs
+new file mode 100644
+index 0000000..d15fa1f
+--- /dev/null
++++ b/src/scale.rs
+@@ -0,0 +1,76 @@
++//! `grow` / `shrink`: the focused window gets `factor` times bigger or smaller around its middle.
++//! Growing stops at the visible desktop less a gap, each side on its own: a window as wide as the
++//! screen keeps growing taller, and the other way round. A grown window is pushed back inside the walls.
++
++use crate::model::Rect;
++
++pub const FACTOR: f64 = 1.2;
++/// Shrinking stops here (apps usually refuse to go smaller anyway).
++pub const MIN: (i32, i32) = (160, 100);
++
++/// `win` resized by `factor` around its middle; growing stays inside `area` (the walls, gap included).
++pub fn scaled(win: Rect, area: Rect, factor: f64) -> Rect {
++    let (x, w) = axis(win.x, win.w, area.x, area.w, factor, MIN.0);
++    let (y, h) = axis(win.y, win.h, area.y, area.h, factor, MIN.1);
++    Rect::new(x, y, w, h)
++}
++
++fn axis(pos: i32, len: i32, lo: i32, span: i32, factor: f64, min: i32) -> (i32, i32) {
++    let want = (len as f64 * factor).round() as i32;
++    let grow = factor > 1.0;
++    // a window already past the walls keeps its size when growing; shrinking never grows one
++    let new = if grow { want.min(span).max(len) } else { want.max(min).min(len) };
++    let mut p = pos + (len - new) / 2;
++    if grow && new <= span {
++        p = p.clamp(lo, lo + span - new);
++    }
++    (p, new)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const AREA: Rect = Rect { x: 0, y: 40, w: 1000, h: 700 };
++
++    #[test]
++    fn grows_by_the_factor_around_the_middle() {
++        let r = scaled(Rect::new(400, 300, 200, 100), AREA, FACTOR);
++        assert_eq!(r, Rect::new(380, 290, 240, 120));
++        assert_eq!(r.center(), (500, 350));
++    }
++
++    #[test]
++    fn each_side_stops_at_its_walls_and_the_other_keeps_growing() {
++        // as wide as the area already: only the height grows
++        let r = scaled(Rect::new(0, 300, 1000, 100), AREA, FACTOR);
++        assert_eq!((r.x, r.w, r.h), (0, 1000, 120));
++        // keeps growing until both sides fill the area
++        let mut r = Rect::new(450, 350, 100, 60);
++        for _ in 0..40 {
++            r = scaled(r, AREA, FACTOR);
++        }
++        assert_eq!(r, AREA);
++    }
++
++    #[test]
++    fn a_grown_window_is_pushed_back_inside_the_walls() {
++        let r = scaled(Rect::new(-50, 700, 300, 200), AREA, FACTOR);
++        assert_eq!((r.x, r.y), (0, 740 - 240));
++        assert_eq!((r.w, r.h), (360, 240));
++    }
++
++    #[test]
++    fn shrinks_around_the_middle_down_to_a_minimum() {
++        let r = scaled(Rect::new(400, 300, 240, 120), AREA, 1.0 / FACTOR);
++        assert_eq!(r, Rect::new(420, 310, 200, 100));
++        let r = scaled(Rect::new(400, 300, 170, 100), AREA, 1.0 / FACTOR);
++        assert_eq!((r.w, r.h), MIN);
++    }
++
++    #[test]
++    fn a_window_bigger_than_the_area_is_not_shrunk_by_growing() {
++        let r = scaled(Rect::new(-100, 0, 1200, 900), AREA, FACTOR);
++        assert_eq!((r.w, r.h), (1200, 900));
++    }
++}
+diff --git a/tests/plugin/scale.sh b/tests/plugin/scale.sh
+new file mode 100755
+index 0000000..fea8ac2
+--- /dev/null
++++ b/tests/plugin/scale.sh
+@@ -0,0 +1,64 @@
++#!/usr/bin/env bash
++# grow/shrink in a nested Hyprland: the pop animation runs (sizes in between), and the window ends at the
++# right size, stopping at the screen less the gap.
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "", mode = "1600x900@60", position = "0x0", scale = 1 })
++hl.config({ general = { border_size = 2 }, animations = { enabled = true }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true } })
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++cleanup() { [ -n "${DPID:-}" ] && kill $DPID 2>/dev/null; pkill -f "kitty --class tR" 2>/dev/null; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc plugin load "$SO" >/dev/null
++WAYLAND_DISPLAY=$ND kitty --class tR -o confirm_os_window_close=0 >/dev/null 2>&1 &
++for _ in $(seq 40); do hc clients -j | grep -q '"tR"' && break; sleep 0.25; done
++cv daemon >"$TMP/daemon.log" 2>&1 & DPID=$!
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++fail=0
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++geo() { hc clients -j | jq -r '.[] | select(.class=="tR") | "\(.at[0]) \(.at[1]) \(.size[0]) \(.size[1])"'; }
++A=$(hc clients -j | jq -r '.[] | select(.class=="tR") | .address')
++hc dispatch "hl.dsp.window.resize({ window = \"address:$A\", x = 400, y = 300, relative = false })" >/dev/null
++hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 600, y = 300, relative = false })" >/dev/null
++hc dispatch "hl.dsp.focus({ window = \"address:$A\" })" >/dev/null; sleep 0.4
++if [ -n "${FRAMES:-}" ]; then cv shrink >/dev/null; sleep 0.6; hc dispatch "hl.dsp.window.resize({ window = \"address:$A\", x = 400, y = 300, relative = false })" >/dev/null; hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 600, y = 300, relative = false })" >/dev/null; sleep 0.6
++  M=$(hc monitors -j | jq -r '.[0].name'); cv grow >/dev/null & GP=$!
++  for i in $(seq -w 1 16); do WAYLAND_DISPLAY=$ND grim -o "$M" "$FRAMES/f$i.png"; done; wait $GP; sleep 0.5
++  hc dispatch "hl.dsp.window.resize({ window = \"address:$A\", x = 400, y = 300, relative = false })" >/dev/null; hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 600, y = 300, relative = false })" >/dev/null; sleep 0.6
++fi
++r=$(cv grow)
++assert "grow answers ok" "$([ "$r" = ok ] && echo ok || echo "$r")"
++# the window's drawn size mid-animation, from the screen: width of the non-background run on its middle row
++sleep 0.05; WAYLAND_DISPLAY=$ND grim -o "$(hc monitors -j | jq -r '.[0].name')" "$TMP/mid.png" 2>/dev/null
++sleep 0.5
++assert "grow: 400x300 -> 480x360, same middle" "$([ "$(geo)" = "560 270 480 360" ] && echo ok || geo)"
++for _ in $(seq 12); do cv grow >/dev/null; sleep 0.35; done
++# 1600x900, no bar: walls 26 px in
++assert "grow stops at the screen less the gap" "$([ "$(geo)" = "26 26 1548 848" ] && echo ok || geo)"
++cv shrink >/dev/null; sleep 0.5
++assert "shrink: 1/1.2 around the middle" "$(geo | awk '{print ($3==1290 && $4==707) ? "ok" : $0}')"
++[ -f "$TMP/mid.png" ] && cp "$TMP/mid.png" "${SHOT:-/dev/null}" 2>/dev/null
++exit $fail
+diff --git a/tests/scale_ipc.rs b/tests/scale_ipc.rs
+new file mode 100644
+index 0000000..66c2312
+--- /dev/null
++++ b/tests/scale_ipc.rs
+@@ -0,0 +1,35 @@
++//! `grow` / `shrink` resize the focused window around its middle with the pop animation.
++
++mod common;
++
++use common::{fake, order};
++
++#[test]
++fn grow_pops_the_focused_window_bigger_around_its_middle() {
++    let mut f = fake("grow");
++    f.run("grow"); // 0xa: 400x300 at 200,200 -> 480x360, same middle (400,350)
++    let sent = f.sent();
++    order(&sent, &["hc-pop", r#"alter_zorder({ window = "address:0xa""#,
++        r#"resize({ window = "address:0xa", x = 480, y = 360"#, r#"move({ window = "address:0xa", x = 160, y = 170"#]);
++}
++
++#[test]
++fn grow_stops_at_the_screen_less_the_gap_and_shrink_has_no_raise() {
++    let mut f = fake("grow-wall");
++    f.put([50, 40, 900, 300], 0);
++    f.run("grow"); // usable area 1000x760 below a 40 px bar, less 24 gap + 2 border on each side
++    let sent = f.sent();
++    assert!(sent.contains(r#"resize({ window = "address:0xa", x = 948, y = 360"#), "{sent}");
++    assert!(sent.contains(r#"move({ window = "address:0xa", x = 26, y = 66"#), "{sent}");
++    f.put([200, 200, 480, 360], 0);
++    f.run("shrink");
++    let sent = f.sent();
++    assert!(sent.contains(r#"resize({ window = "address:0xa", x = 400, y = 300"#) && !sent.contains("alter_zorder"), "{sent}");
++}
++
++#[test]
++fn grow_leaves_a_real_fullscreen_window_alone() {
++    let mut f = fake("grow-full");
++    f.put([0, 0, 1000, 800], 1);
++    assert_eq!(f.run("grow"), "none");
++}
+-- 
+2.56.1
+

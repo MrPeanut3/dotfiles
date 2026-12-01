@@ -1,0 +1,1543 @@
+From 99993e41e93e753a7d06644b4f5d2613d06847a1 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 21:21:40 +0100
+Subject: [PATCH] a desktop per monitor: own camera and zoom, windows clipped
+ to their monitor, drag hands them over; fullscreen keeps the zoom and draws
+ only the big window at 1x
+
+---
+ README.md               |   2 +-
+ plugin/main.cpp         | 197 +++++++++++++++++++++++++++------
+ src/canvas.rs           |  68 +-----------
+ src/daemon.rs           | 235 +++++++++++++---------------------------
+ src/fullscreen.rs       | 115 ++++++++++----------
+ src/ipc.rs              |  15 +--
+ tests/common/mod.rs     | 119 ++++++++++++++++++++
+ tests/fullscreen_ipc.rs | 133 ++++++++---------------
+ tests/split_ipc.rs      |  67 ++++++++++++
+ tests/zoom_ipc.rs       |  15 ---
+ 10 files changed, 542 insertions(+), 424 deletions(-)
+ create mode 100644 tests/common/mod.rs
+ create mode 100644 tests/split_ipc.rs
+
+diff --git a/README.md b/README.md
+index 0c20b88..8a65bad 100644
+--- a/README.md
++++ b/README.md
+@@ -97,7 +97,7 @@ Lua config docs for the exact syntax of your version).
+ | `pan <dir> [px]` | move the camera |
+ | `move <dir>` | move the focused window; at the screen edge the canvas moves instead |
+ | `center`, `home`, `back` | center the focused window, return to the origin, previous camera position |
+-| `fullscreen near\|full` | the focused window grows over the others (`near`: the usable area less `fullscreen_gap`, 24 px; `full`: real fullscreen); either one puts it back. Zoom is 1x meanwhile; panning, jumping, a new window, Alt+Tab or the overview put it back first |
++| `fullscreen near\|full` | the focused window grows over the others (`near`: the usable area less `fullscreen_gap`, 24 px; `full`: real fullscreen); either one puts it back. The plugin draws it at 1x while the rest keeps the zoom; panning, zooming or jumping on its monitor, a new window there, Alt+Tab or the overview put it back first |
+ | `drag-start pan\|edge`, `drag-end` | desktop drag, or edge push while dragging a window (bind to mouse buttons) |
+ | `zoom in`, `zoom out` | multiply or divide the current workspace's zoom by `zoom_step` |
+ | `zoom set <factor>`, `zoom reset` | set an absolute zoom or return to 1x, within the configured limits |
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index a000ddb..27450d5 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -10,6 +10,7 @@
+ #include <hyprland/src/state/MonitorState.hpp>
+ #include <hyprland/src/desktop/state/FocusState.hpp>
+ #include <hyprland/src/desktop/state/WindowState.hpp>
++#include <hyprland/src/desktop/state/GlobalWindowController.hpp>
+ #include <hyprland/src/desktop/view/WLSurface.hpp>
+ #include <hyprland/src/render/ElementRenderer.hpp>
+ // mouseMove needs the drag origin, which the controller keeps private.
+@@ -27,6 +28,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <format>
+ #include <optional>
+ #include <vector>
+ 
+@@ -66,8 +68,27 @@ static bool settledAtOne(const SZoom& z) {
+     return z.to == 1.0f && progress(z) >= 1.0f;
+ }
+ 
++// A window drawn at 1x while the rest of its workspace keeps the zoom (the daemon's `fullscreen`). `blend` eases
++// between the workspace's factor (0) and 1x (1), over the same time as Hyprland's resize, so it grows in one motion.
++struct SExempt {
++    PHLWINDOWREF                          window;
++    float                                 from = 0.0f, to = 1.0f;
++    std::chrono::steady_clock::time_point start;
++};
++static std::vector<SExempt> g_exempt;
++
++static float ease(std::chrono::steady_clock::time_point start) {
++    const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
++    return 1.0f - std::pow(1.0f - std::clamp(ms / ANIM_MS, 0.0f, 1.0f), 5.0f);
++}
++
++static float blendOf(const SExempt& e) {
++    return e.from + (e.to - e.from) * ease(e.start);
++}
++
+ static bool animating() {
+-    return std::ranges::any_of(g_zooms, [](const SZoom& z) { return progress(z) < 1.0f; });
++    return std::ranges::any_of(g_zooms, [](const SZoom& z) { return progress(z) < 1.0f; }) ||
++        std::ranges::any_of(g_exempt, [](const SExempt& e) { return ease(e.start) < 1.0f; });
+ }
+ 
+ static std::optional<SView> zoomOf(const PHLWORKSPACE& ws) {
+@@ -81,13 +102,55 @@ static std::optional<SView> zoomOf(const PHLWORKSPACE& ws) {
+     return std::nullopt;
+ }
+ 
++static PHLMONITOR monitorAt(const Vector2D& pos) {
++    if (State::monitorState()) {
++        for (auto const& m : State::monitorState()->monitors()) {
++            if (m && CBox{m->m_position, m->m_size}.containsPoint(pos))
++                return m;
++        }
++    }
++    return nullptr;
++}
++
++// Every monitor is its own desktop: a floating window is on exactly one. (A mouse move hands it over: hkDragMove.)
++static PHLMONITOR monitorOf(const PHLWINDOW& w) {
++    return w && w->m_workspace ? w->m_workspace->m_monitor.lock() : nullptr;
++}
++
++// A window of another monitor's desktop: panning can put its box over this monitor, where it must not show.
++static bool foreign(const PHLWINDOW& w, const PHLMONITOR& monitor) {
++    if (!w || !monitor || !w->isFloating())
++        return false;
++    const auto own = monitorOf(w);
++    return own && own != monitor;
++}
++
+ static std::optional<SView> zoomOf(const PHLWINDOW& w) {
+-    return w && w->isFloating() ? zoomOf(w->m_workspace) : std::nullopt;
++    if (!w || !w->isFloating())
++        return std::nullopt;
++    auto z = zoomOf(w->m_workspace);
++    if (!z)
++        return z;
++    std::erase_if(g_exempt, [](const SExempt& e) { return !e.window || (e.to == 0.0f && ease(e.start) >= 1.0f); });
++    for (auto const& e : g_exempt) {
++        if (e.window.lock() == w)
++            z->factor += (1.0f - z->factor) * blendOf(e);
++    }
++    return std::abs(z->factor - 1.0f) < 0.0001f ? std::nullopt : z;
+ }
+ 
+-static std::optional<SView> focusedZoom() {
+-    auto mon = Desktop::focusState()->monitor();
+-    return mon ? zoomOf(mon->m_activeWorkspace) : std::nullopt;
++static void setExempt(const PHLWINDOW& w, bool on) {
++    const auto  now = std::chrono::steady_clock::now();
++    const float to  = on ? 1.0f : 0.0f;
++    for (auto& e : g_exempt) {
++        if (e.window.lock() != w)
++            continue;
++        if (e.to != to)
++            e = {w, blendOf(e), to, now};
++        return;
++    }
++    if (on)
++        g_exempt.push_back({w, 0.0f, 1.0f, now});
+ }
+ 
+ // Zoom centers are global layout coordinates (hit-testing, visibility and damage use those), but render passes work
+@@ -129,15 +192,47 @@ static CFunctionHook* g_hookRenderMonitor = nullptr;
+ using FWindowAt = PHLWINDOW (*)(void* thisptr, const Vector2D& pos, uint16_t properties, PHLWINDOW ignoreWindow);
+ using FWindowSurfaceAt = SP<CWLSurfaceResource> (*)(void* thisptr, const Vector2D& pos, PHLWINDOW window, Vector2D& surfaceLocal);
+ 
++static CBox drawnBox(const PHLWINDOW& w, CBox b) {
++    if (auto z = zoomOf(w)) {
++        b.x = z->center.x + (b.x - z->center.x) * z->factor;
++        b.y = z->center.y + (b.y - z->center.y) * z->factor;
++        b.w *= z->factor;
++        b.h *= z->factor;
++    }
++    return b;
++}
++
++// The topmost floating window of this monitor's desktop that is drawn under `pos`.
++static PHLWINDOW drawnAt(const Vector2D& pos, const PHLMONITOR& monitor, const PHLWINDOW& ignore) {
++    PHLWINDOW pick;
++    for (auto const& w : Desktop::windowState()->windows()) {
++        if (w && w != ignore && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && monitorOf(w) == monitor &&
++            drawnBox(w, w->getWindowMainSurfaceBox()).containsPoint(pos))
++            pick = w; // later in the list = drawn on top
++    }
++    return pick;
++}
++
+ static PHLWINDOW hkWindowAt(void* thisptr, const Vector2D& pos, uint16_t properties, PHLWINDOW ignoreWindow) {
+-    auto orig = (FWindowAt)g_hookWindowAt->m_original;
+-    if (auto z = focusedZoom()) {
++    auto       orig = (FWindowAt)g_hookWindowAt->m_original;
++    const auto mon  = monitorAt(pos);
++    if (!mon)
++        return orig(thisptr, pos, properties, ignoreWindow);
++    if (auto z = zoomOf(mon->m_activeWorkspace)) {
++        // A window drawn at 1x does not follow the zoom's inverse, so ask what is drawn there.
++        if (!g_exempt.empty()) {
++            if (auto w = drawnAt(pos, mon, ignoreWindow))
++                return w;
++        }
+         Vector2D invPos = z->center + (pos - z->center) / z->factor;
+-        auto w = orig(thisptr, invPos, properties, ignoreWindow);
+-        if (w && w->isFloating())
++        auto     w      = orig(thisptr, invPos, properties, ignoreWindow);
++        if (w && w->isFloating() && !foreign(w, mon))
+             return w;
++        w = orig(thisptr, pos, properties, ignoreWindow);
++        return w && w->isFloating() ? drawnAt(pos, mon, ignoreWindow) : w;
+     }
+-    return orig(thisptr, pos, properties, ignoreWindow);
++    auto w = orig(thisptr, pos, properties, ignoreWindow);
++    return foreign(w, mon) ? drawnAt(pos, mon, ignoreWindow) : w;
+ }
+ 
+ static SP<CWLSurfaceResource> hkWindowSurfaceAt(void* thisptr, const Vector2D& pos, PHLWINDOW window, Vector2D& surfaceLocal) {
+@@ -193,6 +288,8 @@ static bool hkVisibleOnMonitor(void* thisptr, PHLMONITOR monitor) {
+     for (auto const& w : Desktop::windowState()->windows()) {
+         if (!w || &w->presentation() != thisptr)
+             continue;
++        if (foreign(w, monitor))
++            return false;
+         if (auto z = zoomOf(w); z && monitor) {
+             CBox box = w->getFullWindowBoundingBox();
+             box.x    = z->center.x + (box.x - z->center.x) * z->factor;
+@@ -206,6 +303,19 @@ static bool hkVisibleOnMonitor(void* thisptr, PHLMONITOR monitor) {
+     return ((FVisible)g_hookVisible->m_original)(thisptr, monitor);
+ }
+ 
++using FShouldRender = bool (*)(void* thisptr, PHLWINDOW window, PHLMONITOR monitor);
++using FShouldRenderInScene = bool (*)(void* thisptr, PHLWINDOW window, PHLMONITOR monitor, PHLWORKSPACE workspace, Render::eSceneMode mode);
++static CFunctionHook* g_hookShouldRender        = nullptr;
++static CFunctionHook* g_hookShouldRenderInScene = nullptr;
++
++static bool hkShouldRender(void* thisptr, PHLWINDOW window, PHLMONITOR monitor) {
++    return !foreign(window, monitor) && ((FShouldRender)g_hookShouldRender->m_original)(thisptr, window, monitor);
++}
++
++static bool hkShouldRenderInScene(void* thisptr, PHLWINDOW window, PHLMONITOR monitor, PHLWORKSPACE workspace, Render::eSceneMode mode) {
++    return !foreign(window, monitor) && ((FShouldRenderInScene)g_hookShouldRenderInScene->m_original)(thisptr, window, monitor, workspace, mode);
++}
++
+ // Hyprland damages the unscaled window box, so moving or updating a zoomed window would leave ghosts in the scaled
+ // area. Whenever it damages a zoomed window, damage the box where that window is actually drawn too.
+ // These two also schedule the frame: a window whose unscaled boxes are off the monitor would otherwise never trigger a redraw.
+@@ -248,11 +358,36 @@ static void hkRenderMonitor(void* thisptr, PHLMONITOR monitor, bool commit) {
+ using FDragMove = void (*)(void* thisptr, const Vector2D& mousePos);
+ 
+ // Hyprland moves and resizes by the raw cursor delta; on a zoomed window that is `factor` times too small on screen.
++// A move also crosses monitors: the point of the window that was grabbed stays under the cursor, at the zoom of
++// whichever monitor the cursor is on. `g_grab` is that point, from the window's corner, in unzoomed pixels.
++static std::optional<Vector2D> g_grab;
++static WP<Layout::ITarget>     g_grabbed;
++
++static Vector2D unzoomed(const Vector2D& screen, const PHLMONITOR& mon) {
++    if (auto z = mon ? zoomOf(mon->m_activeWorkspace) : std::nullopt)
++        return z->center + (screen - z->center) / z->factor;
++    return screen;
++}
++
+ static void hkDragMove(void* thisptr, const Vector2D& mousePos) {
+     auto  orig = (FDragMove)g_hookDragMove->m_original;
+     auto& drag = *(Layout::Supplementary::CDragStateController*)thisptr;
+     auto  t    = drag.target();
+-    if (auto z = t ? zoomOf(t->window()) : std::nullopt)
++    auto  w    = t ? t->window() : nullptr;
++    if (!w || !w->isFloating())
++        return orig(thisptr, mousePos);
++    if (drag.mode() == MBIND_MOVE) {
++        if (!g_grab || g_grabbed.lock() != t) {
++            g_grab    = unzoomed(drag.m_beginDragXY, monitorAt(drag.m_beginDragXY)) - drag.m_beginDragPositionXY;
++            g_grabbed = t;
++        }
++        const auto to = monitorAt(mousePos);
++        if (to && to->m_activeWorkspace && to != monitorOf(w))
++            Desktop::globalWindowController()->moveWindowToWorkspace(w, to->m_activeWorkspace); // placed below
++        const Vector2D corner = unzoomed(mousePos, to) - *g_grab;
++        return orig(thisptr, drag.m_beginDragXY + (corner - drag.m_beginDragPositionXY));
++    }
++    if (auto z = zoomOf(w))
+         return orig(thisptr, drag.m_beginDragXY + (mousePos - drag.m_beginDragXY) / z->factor);
+     orig(thisptr, mousePos);
+ }
+@@ -268,14 +403,7 @@ static constexpr double CORNER_OUT = 28.0;
+ static constexpr double CORNER_IN  = 14.0;
+ 
+ static CBox screenBox(const PHLWINDOW& w) {
+-    CBox b = w->getWindowMainSurfaceBox();
+-    if (auto z = zoomOf(w)) {
+-        b.x = z->center.x + (b.x - z->center.x) * z->factor;
+-        b.y = z->center.y + (b.y - z->center.y) * z->factor;
+-        b.w *= z->factor;
+-        b.h *= z->factor;
+-    }
+-    return b;
++    return drawnBox(w, w->getWindowMainSurfaceBox());
+ }
+ 
+ static bool inCorner(const PHLWINDOW& w, const Vector2D& m) {
+@@ -290,10 +418,11 @@ static PHLWINDOW cornerWindowAt(const Vector2D& mouse) {
+     auto top = Desktop::viewState()->hitTest().windowAt(mouse, Desktop::View::ALLOW_FLOATING);
+     if (top && top->isFloating() && inCorner(top, mouse))
+         return top;
+-    PHLWINDOW pick;
++    const auto mon = monitorAt(mouse);
++    PHLWINDOW  pick;
+     if (!top || !screenBox(top).containsPoint(mouse)) {
+         for (auto const& w : Desktop::windowState()->windows())
+-            if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && inCorner(w, mouse))
++            if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && monitorOf(w) == mon && inCorner(w, mouse))
+                 pick = w; // later in the list = drawn on top
+     }
+     return pick;
+@@ -301,6 +430,8 @@ static PHLWINDOW cornerWindowAt(const Vector2D& mouse) {
+ 
+ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer) {
+     auto orig = (FMouseDown)g_hookMouseDown->m_original;
++    if (e.state == WL_POINTER_BUTTON_STATE_PRESSED)
++        g_grab.reset(); // a new drag grabs a new point
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_RELEASED && g_zoomResize) {
+         g_zoomResize = false;
+         g_layoutManager->endDragTarget();
+@@ -393,16 +524,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+         return 0;
+     });
+ 
+-    // hl.plugin.canvas.zoom_all(factor, cx, cy): the same zoom for the active workspace of every monitor, around one
+-    // shared point, so monitors next to each other keep showing one continuous canvas.
+-    HyprlandAPI::addLuaFunction(PHANDLE, "canvas", "zoom_all", [](lua_State* L) -> int {
+-        const double factor = luaL_checknumber(L, 1);
+-        const Vector2D center = {luaL_checknumber(L, 2), luaL_checknumber(L, 3)};
+-        if (State::monitorState()) {
+-            for (auto const& m : State::monitorState()->monitors()) {
+-                if (m)
+-                    setZoom(m->m_activeWorkspace, factor > 0.001 ? (float)factor : 1.0f, center);
+-            }
++    // hl.plugin.canvas.unzoom(address, on): draw that window at 1x whatever its monitor's zoom is, or stop doing so
++    HyprlandAPI::addLuaFunction(PHANDLE, "canvas", "unzoom", [](lua_State* L) -> int {
++        const std::string address = luaL_checkstring(L, 1);
++        const bool        on      = lua_toboolean(L, 2);
++        for (auto const& w : Desktop::windowState()->windows()) {
++            if (w && std::format("0x{:x}", reinterpret_cast<uintptr_t>(w.get())) == address)
++                setExempt(w, on);
+         }
+         damageAllMonitors();
+         return 0;
+@@ -489,6 +617,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+             g_hookVisible->hook();
+     }
+ 
++    g_hookShouldRender = hookSymbol("_ZN6Render13IHyprRenderer18shouldRenderWindowEN9Hyprutils6Memory14CSharedPointerIN7Desktop4View7CWindowEEENS3_IN7Monitor8CMonitorEEE", (void*)&hkShouldRender);
++    g_hookShouldRenderInScene = hookSymbol("_ZN6Render13IHyprRenderer25shouldRenderWindowInSceneEN9Hyprutils6Memory14CSharedPointerIN7Desktop4View7CWindowEEENS3_IN7Monitor8CMonitorEEENS3_IN9Workspace12CHLWorkspaceEEENS_10eSceneModeE", (void*)&hkShouldRenderInScene);
++
+     g_hookDamageWindow  = hookSymbol("_ZN6Render13IHyprRenderer12damageWindowEN9Hyprutils6Memory14CSharedPointerIN7Desktop4View7CWindowEEEb", (void*)&hkDamageWindow);
+     g_hookDamageSurface = hookSymbol("_ZN6Render13IHyprRenderer13damageSurfaceEN9Hyprutils6Memory14CSharedPointerI18CWLSurfaceResourceEEddd", (void*)&hkDamageSurface);
+ 
+@@ -511,7 +642,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
+         g_hookWindowSurfaceAt = nullptr;
+     }
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+-                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove}) {
++                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
++                       &g_hookShouldRender, &g_hookShouldRenderInScene}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+@@ -519,4 +651,5 @@ APICALL EXPORT void PLUGIN_EXIT() {
+     }
+     g_renderStageListener.reset();
+     g_zooms.clear();
++    g_exempt.clear();
+ }
+diff --git a/src/canvas.rs b/src/canvas.rs
+index 724405d..0300ab2 100644
+--- a/src/canvas.rs
++++ b/src/canvas.rs
+@@ -34,21 +34,6 @@ pub struct Move {
+     pub y: i32,
+     pub w: i32,
+     pub h: i32,
+-    /// The workspace the window is on now.
+-    pub ws: i64,
+-}
+-
+-impl Move {
+-    pub fn rect(&self) -> Rect {
+-        Rect::new(self.x, self.y, self.w, self.h)
+-    }
+-}
+-
+-/// The workspace of the screen that holds the middle of `r`, from (screen area, workspace) pairs.
+-/// None when the middle is on no screen: the window then stays on its workspace, parked off screen.
+-pub fn owner(r: &Rect, screens: &[(Rect, i64)]) -> Option<i64> {
+-    let (cx, cy) = r.center();
+-    screens.iter().find(|(s, _)| cx >= s.x && cx < s.right() && cy >= s.y && cy < s.bottom()).map(|(_, ws)| *ws)
+ }
+ 
+ #[derive(Default)]
+@@ -95,6 +80,10 @@ impl Canvas {
+         }
+     }
+ 
++    pub fn workspace_of(&self, addr: &str) -> Option<i64> {
++        self.wins.get(addr).map(|w| w.ws)
++    }
++
+     pub fn is_empty(&self, ws: i64) -> bool {
+         !self.wins.values().any(|w| w.ws == ws)
+     }
+@@ -175,26 +164,18 @@ impl Canvas {
+             // Move what will be (or is now) visible; anything else stays parked off screen.
+             let seen = near.iter().any(|n| destination.intersects(n)) || views.iter().any(|v| w.screen().intersects(v));
+             if seen || priority.as_deref() == Some(addr.as_str()) {
+-                moves.push(Move { addr: addr.clone(), x: target.0, y: target.1, w: w.size.0, h: w.size.1, ws: w.ws });
++                moves.push(Move { addr: addr.clone(), x: target.0, y: target.1, w: w.size.0, h: w.size.1 });
+                 w.shown = target;
+             }
+         }
+         moves
+     }
+ 
+-    /// Clears the window that must be placed even off screen, once every workspace of a linked pan is done.
++    /// Clears the window that must be placed even off screen, once the pan is done.
+     pub fn clear_priority(&mut self) {
+         self.priority = None;
+     }
+ 
+-    /// Records that a window was handed to another workspace; its canvas position follows that camera.
+-    pub fn reassign(&mut self, addr: &str, ws: i64) {
+-        let off = self.offset(ws);
+-        if let Some(w) = self.wins.get_mut(addr) {
+-            w.ws = ws;
+-            w.canvas = (w.shown.0 + off.0, w.shown.1 + off.1);
+-        }
+-    }
+ }
+ 
+ #[cfg(test)]
+@@ -278,41 +259,4 @@ mod tests {
+         assert!(c.is_empty(1));
+     }
+ 
+-    fn client_on(addr: &str, x: i32, y: i32, ws: i64) -> Client {
+-        Client { ws, ..client(addr, x, y) }
+-    }
+-
+-    #[test]
+-    fn pan_counts_windows_visible_on_any_monitor() {
+-        // DP-2 portrait at 1920..3000, DP-1 at 3000..4920 (like Lukas's desk).
+-        let views = [Rect::new(1920, 0, 1080, 1920), Rect::new(3000, 412, 1920, 1080)];
+-        let mut c = Canvas::default();
+-        c.sync(&[client_on("0xa", 3100, 500, 1), client_on("0xb", 20000, 500, 1)]);
+-        // Pan 1000 px right: 0xa slides from DP-1 into DP-2's area and must still be moved.
+-        let moves = c.pan_to(1, (1000, 0), &views, 200, None);
+-        assert_eq!(moves.len(), 1);
+-        assert_eq!((moves[0].addr.as_str(), moves[0].x, moves[0].ws), ("0xa", 2100, 1));
+-    }
+-
+-    #[test]
+-    fn owner_is_the_screen_holding_the_window_middle() {
+-        let screens = [(Rect::new(1920, 0, 1080, 1920), 2), (Rect::new(3000, 412, 1920, 1080), 1)];
+-        assert_eq!(owner(&Rect::new(2100, 500, 400, 300), &screens), Some(2));
+-        assert_eq!(owner(&Rect::new(3500, 600, 400, 300), &screens), Some(1));
+-        // Middle just past the shared edge belongs to DP-1.
+-        assert_eq!(owner(&Rect::new(2850, 600, 400, 300), &screens), Some(1));
+-        // Off every screen: no owner, the window stays parked on its own workspace.
+-        assert_eq!(owner(&Rect::new(9000, 600, 400, 300), &screens), None);
+-    }
+-
+-    #[test]
+-    fn reassigned_window_keeps_its_screen_spot_under_the_new_camera() {
+-        let mut c = Canvas::default();
+-        c.sync(&[client_on("0xa", 3100, 500, 1)]);
+-        c.pan_to(2, (40, 0), &[view()], 0, None); // workspace 2's camera sits at 40
+-        c.pan_to(1, (1000, 0), &[Rect::new(1920, 0, 1080, 1920)], 200, None);
+-        c.reassign("0xa", 2);
+-        assert_eq!(c.windows_on(2), vec![("0xa".to_string(), Rect::new(2140, 500, 400, 300))]);
+-        assert!(c.is_empty(1));
+-    }
+ }
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 33f15e7..7e03746 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -1,13 +1,13 @@
+ //! Camera state and command, event, and gesture handling.
+ //!
+-//! Every monitor is a view onto one canvas. The active workspaces of all monitors pan together, and a
+-//! window that slides onto another monitor is handed to that monitor's workspace, so it stays visible.
++//! Every monitor has its own desktop: its workspace has its own camera and zoom, and a command only
++//! moves the monitor it is about. A window changes monitor only when the user drags it across.
+ 
+-use crate::canvas::{owner, Canvas, Move};
++use crate::canvas::Canvas;
+ use crate::config::Config;
+ use crate::control::{Cmd, DragMode};
+-use crate::ipc::{focus_direction_expr, focus_expr, move_expr, resize_expr, move_to_workspace_expr, zoom_all_expr, zoom_expr, Hypr};
+-use crate::model::{bounds, parse_clients, parse_views, Client, Rect, View};
++use crate::ipc::{focus_direction_expr, focus_expr, move_expr, resize_expr, zoom_expr, Hypr};
++use crate::model::{parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::find_target;
+ use crate::place::{spiral_free, Rng};
+ pub use crate::server::run;
+@@ -30,39 +30,19 @@ impl Screens {
+         &self.views[0]
+     }
+ 
+-    /// The point every monitor zooms around. One shared point keeps zoomed monitors lined up;
+-    /// with a single monitor it is that monitor's center, as before.
+-    pub(crate) fn anchor(&self) -> (i32, i32) {
+-        if self.views.len() == 1 {
+-            return self.focus().center;
++    /// These screens as seen by the monitor showing `ws` (unchanged if none does).
++    pub(crate) fn on(&self, ws: i64) -> Screens {
++        let mut views = self.views.clone();
++        if let Some(i) = views.iter().position(|v| v.ws == ws) {
++            views.swap(0, i);
+         }
+-        let rects: Vec<Rect> = self.views.iter().map(|v| v.rect).collect();
+-        bounds(&rects).map_or(self.focus().center, |b| b.center())
++        Screens { views }
+     }
+ 
+-    /// Active workspaces of all monitors, focused first, without repeats.
+-    pub(crate) fn workspaces(&self) -> Vec<i64> {
+-        let mut out: Vec<i64> = Vec::new();
+-        for v in &self.views {
+-            if !out.contains(&v.ws) {
+-                out.push(v.ws);
+-            }
+-        }
+-        out
+-    }
+-
+-    /// The canvas area each monitor shows at `zoom`, on the unscaled IPC plane.
+-    pub(crate) fn viewports(&self, zoom: Zoom) -> Vec<Rect> {
+-        let a = self.anchor();
+-        self.views.iter().map(|v| zoom.viewport(v.rect, a)).collect()
+-    }
+-
+-    /// The IPC point that is drawn in the middle of the focused monitor at `zoom`.
+-    fn focus_point(&self, zoom: Zoom) -> (i32, i32) {
+-        let a = self.anchor();
+-        let c = self.focus().center;
+-        let p = zoom.to_world((c.0 as f64, c.1 as f64), a, a);
+-        (p.0.round() as i32, p.1.round() as i32)
++    /// The canvas area the focused monitor shows at `zoom`, on the unscaled IPC plane.
++    pub(crate) fn viewport(&self, zoom: Zoom) -> Rect {
++        let v = self.focus();
++        zoom.viewport(v.rect, v.center)
+     }
+ }
+ 
+@@ -80,10 +60,8 @@ pub struct Daemon {
+     pub(crate) canvas: Canvas,
+     pub(crate) cfg: Config,
+     drag: Option<Drag>,
+-    /// The zoom last sent to the plugin: visible workspaces, anchor and factor.
+-    applied_zoom: Option<(Vec<i64>, (i32, i32), f64)>,
+-    /// The window `fullscreen` made big, and how to put it back.
+-    pub(crate) big: Option<Big>,
++    /// The window `fullscreen` made big on each workspace, and how to put it back.
++    pub(crate) big: HashMap<i64, Big>,
+     /// When to switch the move animation off again.
+     pub(crate) animating: Option<Instant>,
+ }
+@@ -94,7 +72,7 @@ fn other(msg: &str) -> io::Error {
+ 
+ impl Daemon {
+     pub fn new(hypr: Hypr, cfg: Config) -> Self {
+-        Self { hypr, canvas: Canvas::default(), cfg, drag: None, applied_zoom: None, big: None, animating: None }
++        Self { hypr, canvas: Canvas::default(), cfg, drag: None, big: HashMap::new(), animating: None }
+     }
+ 
+     pub fn dragging(&self) -> bool {
+@@ -125,97 +103,55 @@ impl Daemon {
+     }
+ 
+     fn remember(&mut self, s: &Screens) {
+-        for ws in s.workspaces() {
+-            self.canvas.remember(ws);
+-        }
++        self.canvas.remember(s.focus().ws);
+     }
+ 
+-    /// Puts the focused workspace's camera at `off` and moves every other visible workspace's camera by
+-    /// the same amount, so the monitors pan as one.
++    /// Puts the focused monitor's camera at `off`.
+     fn glide(&mut self, s: &Screens, off: (i32, i32), extra: Vec<String>, keep: Option<&str>) -> io::Result<()> {
+-        let targets = self.linked(s, off);
+-        self.place(s, targets, extra, keep, None)
++        self.place(s, off, extra, keep, None)
+     }
+ 
+-    pub(crate) fn linked(&self, s: &Screens, off: (i32, i32)) -> HashMap<i64, (i32, i32)> {
+-        let focus = s.focus().ws;
+-        let now = self.canvas.offset(focus);
+-        let delta = (off.0 - now.0, off.1 - now.1);
+-        s.workspaces()
+-            .into_iter()
+-            .map(|ws| {
+-                let o = self.canvas.offset(ws);
+-                (ws, if ws == focus { off } else { (o.0 + delta.0, o.1 + delta.1) })
+-            })
+-            .collect()
+-    }
+-
+-    /// Sets each visible workspace's camera and sends every resulting window move, workspace handover and
+-    /// `extra`, plus the zoom when it changed, as one batch.
++    /// Sets the focused monitor's camera and sends every resulting window move and `extra`, plus the
++    /// zoom when one is requested (the plugin applies it to the focused monitor), as one batch.
+     pub(crate) fn place(
+         &mut self,
+         s: &Screens,
+-        targets: HashMap<i64, (i32, i32)>,
++        off: (i32, i32),
+         extra: Vec<String>,
+         keep: Option<&str>,
+         requested: Option<Zoom>,
+     ) -> io::Result<()> {
++        let ws = s.focus().ws;
+         let zoom = requested.unwrap_or_else(|| self.zoom(s));
+-        let anchor = s.anchor();
+-        let viewports = s.viewports(zoom);
+-        let screens: Vec<(Rect, i64)> = viewports.iter().copied().zip(s.views.iter().map(|v| v.ws)).collect();
+-        let margin = zoom.distance(self.cfg.margin);
+-
+-        let mut moves: Vec<Move> = Vec::new();
+-        for ws in s.workspaces() {
+-            let off = targets.get(&ws).copied().unwrap_or_else(|| self.canvas.offset(ws));
+-            moves.extend(self.canvas.pan_to(ws, off, &viewports, margin, keep));
+-        }
++        let anchor = s.focus().center;
++        let moves = self.canvas.pan_to(ws, off, &[s.viewport(zoom)], zoom.distance(self.cfg.margin), keep);
+         self.canvas.clear_priority();
+ 
+-        let mut exprs = Vec::new();
+-        for m in &moves {
+-            // A window whose middle lands on another monitor joins that monitor's workspace.
+-            if let Some(to) = owner(&m.rect(), &screens).filter(|to| *to != m.ws) {
+-                exprs.push(move_to_workspace_expr(&m.addr, to));
+-                self.canvas.reassign(&m.addr, to);
+-            }
+-            exprs.push(move_expr(&m.addr, m.x, m.y));
+-        }
++        let mut exprs: Vec<String> = moves.iter().map(|m| move_expr(&m.addr, m.x, m.y)).collect();
+         exprs.extend(extra);
+ 
+-        let state = (s.workspaces(), anchor, zoom.0);
+-        let send_zoom = requested.is_some() || self.applied_zoom.as_ref().is_some_and(|old| *old != state);
+-        if !send_zoom {
++        if requested.is_none() {
+             return self.hypr.batch(&exprs);
+         }
+-        // One monitor keeps the plugin's original call, so an older plugin build still works.
+-        exprs.push(if s.views.len() > 1 { zoom_all_expr(zoom.0, anchor.0, anchor.1) } else { zoom_expr(zoom.0, anchor.0, anchor.1) });
++        exprs.push(zoom_expr(zoom.0, anchor.0, anchor.1));
+         let result = self.hypr.batch(&exprs);
+         if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Unsupported) {
+             self.canvas.clear_zoom();
+-            self.applied_zoom = None;
+-            if requested.is_none() {
+-                return Ok(());
+-            }
+         }
+         result?;
+-        for ws in s.workspaces() {
+-            self.canvas.set_zoom(ws, zoom);
+-        }
+-        self.applied_zoom = Some(state);
++        self.canvas.set_zoom(ws, zoom);
+         Ok(())
+     }
+ 
+-    /// Every window of the visible workspaces where the cameras put it, on the IPC plane.
++    /// Every window of the focused monitor's workspace where its camera puts it, on the IPC plane.
+     fn placed(&self, s: &Screens) -> Vec<(String, Rect)> {
+-        s.workspaces().into_iter().flat_map(|ws| self.canvas.placed_on(ws)).collect()
++        self.canvas.placed_on(s.focus().ws)
+     }
+ 
+     /// Focused-workspace camera offset that draws `r` in the middle of the focused monitor.
+     fn offset_to_center(&self, s: &Screens, r: &Rect) -> (i32, i32) {
+         let (cx, cy) = r.center();
+-        let (px, py) = s.focus_point(self.zoom(s));
++        let (px, py) = s.focus().center; // the zoom anchor: drawn in the middle at any zoom
+         let off = self.canvas.offset(s.focus().ws);
+         (off.0 + cx - px, off.1 + cy - py)
+     }
+@@ -226,7 +162,8 @@ impl Daemon {
+         match cmd {
+             Cmd::Fullscreen(mode) => return self.fullscreen(mode),
+             Cmd::DragEnd | Cmd::Quit | Cmd::Status | Cmd::Windows => {}
+-            _ => self.interrupt()?,
++            Cmd::Move(_) | Cmd::Center => self.interrupt_active()?,
++            _ => self.interrupt_focused()?,
+         }
+         let screens = match cmd {
+             Cmd::DragEnd | Cmd::Quit => None,
+@@ -236,8 +173,8 @@ impl Daemon {
+         match (cmd, screens) {
+             (Cmd::Zoom(action), Some(s)) => {
+                 let zoom = self.zoom(&s).changed(action, &self.cfg);
+-                let targets = self.linked(&s, self.canvas.offset(s.focus().ws));
+-                self.place(&s, targets, vec![], None, Some(zoom))?;
++                let off = self.canvas.offset(s.focus().ws);
++                self.place(&s, off, vec![], None, Some(zoom))?;
+                 ok()
+             }
+             (Cmd::Pan(dir, px), Some(s)) => {
+@@ -255,7 +192,7 @@ impl Daemon {
+                     return ok();
+                 }
+                 let active = self.active()?.map(|c| c.addr);
+-                let fp = s.focus_point(self.zoom(&s));
++                let fp = s.focus().center;
+                 let from = active
+                     .as_deref()
+                     .and_then(|a| all.iter().find(|(x, _)| x == a).map(|(_, r)| *r))
+@@ -270,13 +207,14 @@ impl Daemon {
+             }
+             (Cmd::Move(dir), Some(s)) => {
+                 let Some(win) = self.active()?.filter(|c| c.floating && !c.fullscreen) else { return Ok("none".into()) };
++                let s = s.on(win.ws);
+                 let (vx, vy) = dir.vector();
+                 let zoom = self.zoom(&s);
+-                let bounds = bounds(&s.viewports(zoom)).ok_or_else(|| other("no monitor"))?;
++                let bounds = s.viewport(zoom);
+                 let step = zoom.distance(self.cfg.step);
+                 let (dx, dy) = (vx * step, vy * step);
+                 let r = Rect::new(win.rect.x + dx, win.rect.y + dy, win.rect.w, win.rect.h);
+-                // Past the edge of all monitors the window stays put and the rest of the canvas moves instead.
++                // Past the edge of its monitor the window stays put and the rest of the canvas moves instead.
+                 let over = |lo: i32, hi: i32, vlo: i32, vhi: i32, d: i32| match d.signum() {
+                     1 => (hi - vhi).max(0),
+                     -1 => (lo - vlo).min(0),
+@@ -294,6 +232,7 @@ impl Daemon {
+             }
+             (Cmd::Center, Some(s)) => {
+                 let Some(win) = self.active()? else { return Ok("none".into()) };
++                let s = s.on(win.ws);
+                 let rect = self.placed(&s).into_iter().find(|(a, _)| *a == win.addr).map(|(_, r)| r);
+                 let rect = rect.ok_or_else(|| other("not a floating window"))?;
+                 let to = self.offset_to_center(&s, &rect);
+@@ -303,8 +242,7 @@ impl Daemon {
+             }
+             (Cmd::Home, Some(s)) => {
+                 self.remember(&s);
+-                let targets = s.workspaces().into_iter().map(|ws| (ws, (0, 0))).collect();
+-                self.place(&s, targets, vec![], None, None)?;
++                self.glide(&s, (0, 0), vec![], None)?;
+                 ok()
+             }
+             (Cmd::Back, Some(s)) => {
+@@ -327,18 +265,17 @@ impl Daemon {
+             }
+             (Cmd::Status, Some(s)) => {
+                 let o = self.canvas.offset(s.focus().ws);
+-                let windows: usize = s.workspaces().into_iter().map(|ws| self.canvas.windows_on(ws).len()).sum();
++                let windows = self.canvas.windows_on(s.focus().ws).len();
+                 let mut line = format!("workspace={} offset={},{} windows={} zoom={}", s.focus().ws, o.0, o.1, windows, self.zoom(&s).0);
+                 if s.views.len() > 1 {
+-                    let wss: Vec<String> = s.workspaces().iter().map(i64::to_string).collect();
+-                    line = format!("{line} monitors={} linked={}", s.views.len(), wss.join(","));
++                    line = format!("{line} monitors={}", s.views.len());
+                 }
+                 Ok(line)
+             }
+             (Cmd::Windows, Some(s)) => {
+                 // one line per window: address, where the camera puts it on the IPC plane, size, workspace
+                 let mut lines = Vec::new();
+-                for ws in s.workspaces() {
++                for ws in s.views.iter().map(|v| v.ws) {
+                     for (addr, r) in self.canvas.placed_on(ws) {
+                         lines.push(format!("{addr} {} {} {} {} {ws}", r.x, r.y, r.w, r.h));
+                     }
+@@ -352,17 +289,12 @@ impl Daemon {
+     /// Hyprland event socket line, e.g. `activewindowv2>>55d0c0f0`.
+     pub fn on_event(&mut self, line: &str) -> io::Result<()> {
+         if let Some(addr) = line.strip_prefix("closewindow>>") {
+-            return self.closed(&format!("0x{addr}"));
+-        }
+-        if line.starts_with("openwindow>>") || line == "openlayer>>hc-alttab" || line == "openlayer>>hc-overview" {
+-            self.interrupt()?;
++            self.closed(&format!("0x{addr}"));
++            return Ok(());
+         }
+-        if self.applied_zoom.is_some() && (line.starts_with("workspacev2>>") || line.starts_with("focusedmon>>")) {
+-            self.drag = None;
+-            let s = self.refresh()?;
+-            // The focused workspace's zoom applies to every monitor; `place` sends it when it changed.
+-            let targets = self.linked(&s, self.canvas.offset(s.focus().ws));
+-            return self.place(&s, targets, vec![], None, None);
++        // the switcher and the overview reach every monitor; a new window shrinks only its own monitor's
++        if line == "openlayer>>hc-alttab" || line == "openlayer>>hc-overview" {
++            self.interrupt_all()?;
+         }
+         if let Some(rest) = line.strip_prefix("openwindow>>") {
+             return if self.cfg.place && self.drag.is_none() { self.open(rest.split(',').next().unwrap_or("")) } else { Ok(()) };
+@@ -373,14 +305,15 @@ impl Daemon {
+         }
+         let addr = format!("0x{addr}");
+         let s = self.refresh()?;
++        let Some(ws) = self.canvas.workspace_of(&addr) else { return Ok(()) };
++        let s = s.on(ws);
+         let Some(screen) = self.canvas.screen_rect(&addr) else { return Ok(()) };
+-        let shown: i64 = s.viewports(self.zoom(&s)).iter().map(|v| screen.overlap_area(v)).sum();
+-        if shown * 2 >= screen.area() {
++        if screen.overlap_area(&s.viewport(self.zoom(&s))) * 2 >= screen.area() {
+             return Ok(());
+         }
+-        let s = if self.big.is_some() {
+-            self.interrupt()?;
+-            self.refresh()?
++        let s = if self.big.contains_key(&ws) {
++            self.interrupt(ws)?;
++            self.refresh()?.on(ws)
+         } else {
+             s
+         };
+@@ -397,8 +330,11 @@ impl Daemon {
+             return Ok(());
+         }
+         let addr = format!("0x{addr}");
+-        let s = self.refresh()?;
+-        let Some(mut me) = self.canvas.screen_rect(&addr) else { return Ok(()) }; // not floating, or fullscreen
++        self.refresh()?;
++        let Some(ws) = self.canvas.workspace_of(&addr) else { return Ok(()) }; // not floating, or fullscreen
++        self.interrupt(ws)?;
++        let s = self.refresh()?.on(ws);
++        let Some(mut me) = self.canvas.screen_rect(&addr) else { return Ok(()) };
+         let mut exprs = Vec::new();
+         if let Some((mw, mh)) = self.cfg.open_size {
+             if me.w > mw || me.h > mh {
+@@ -407,7 +343,7 @@ impl Daemon {
+             }
+         }
+         let zoom = self.zoom(&s);
+-        let a = s.anchor();
++        let a = s.focus().center;
+         let c = s.focus().rect.center();
+         let mid = zoom.to_world((c.0 as f64, c.1 as f64), a, a);
+         let mid = (mid.0.round() as i32, mid.1.round() as i32);
+@@ -419,10 +355,9 @@ impl Daemon {
+             exprs.push(move_expr(&addr, x, y));
+         }
+         self.hypr.batch(&exprs)?;
+-        let s = self.refresh()?;
++        let s = self.refresh()?.on(ws);
+         let Some(screen) = self.canvas.screen_rect(&addr) else { return Ok(()) };
+-        let shown: i64 = s.viewports(self.zoom(&s)).iter().map(|v| screen.overlap_area(v)).sum();
+-        if shown * 2 >= screen.area() {
++        if screen.overlap_area(&s.viewport(self.zoom(&s))) * 2 >= screen.area() {
+             return Ok(());
+         }
+         let Some(rect) = self.placed(&s).into_iter().find(|(w, _)| *w == addr).map(|(_, r)| r) else { return Ok(()) };
+@@ -464,8 +399,7 @@ impl Daemon {
+                 let addr = d.dragged.clone().unwrap_or_default();
+                 let Some(win) = self.active()?.filter(|c| c.addr == addr) else { return Ok(false) };
+                 let zoom = self.zoom(&s);
+-                // Only the outer edges of all monitors push, so a window can cross between monitors.
+-                let v = bounds(&s.viewports(zoom)).ok_or_else(|| other("no monitor"))?;
++                let v = s.viewport(zoom);
+                 let (r, m) = (win.rect, zoom.distance(self.cfg.edge));
+                 let push = |lo: i32, hi: i32, vlo: i32, vhi: i32, delta: i32| {
+                     if (delta > 0 && hi >= vhi - m) || (delta < 0 && lo <= vlo + m) { delta } else { 0 }
+@@ -486,34 +420,17 @@ mod tests {
+     use super::*;
+ 
+     fn view(x: i32, y: i32, w: i32, h: i32, ws: i64) -> View {
+-        View { center: (x + w / 2, y + h / 2), rect: Rect::new(x, y, w, h), ws }
+-    }
+-
+-    fn desk() -> Screens {
+-        // Focused DP-1 first, then portrait DP-2 to its left.
+-        Screens { views: vec![view(3000, 412, 1920, 1080, 1), view(1920, 0, 1080, 1920, 2)] }
++        let rect = Rect::new(x, y, w, h);
++        View { center: rect.center(), rect, ws }
+     }
+ 
+     #[test]
+-    fn single_monitor_keeps_its_own_center() {
+-        let s = Screens { views: vec![view(0, 0, 1920, 1080, 1)] };
+-        assert_eq!(s.anchor(), (960, 540));
+-        assert_eq!(s.focus_point(Zoom(0.5)), (960, 540));
+-        assert_eq!(s.viewports(Zoom(1.0)), vec![Rect::new(0, 0, 1920, 1080)]);
+-    }
+-
+-    #[test]
+-    fn monitors_share_one_zoom_anchor() {
+-        let s = desk();
+-        assert_eq!(s.anchor(), (3420, 960));
+-        assert_eq!(s.workspaces(), vec![1, 2]);
+-        // At zoom 1 each monitor shows exactly its own area.
+-        assert_eq!(s.viewports(Zoom(1.0)), vec![Rect::new(3000, 412, 1920, 1080), Rect::new(1920, 0, 1080, 1920)]);
+-        // Zoomed out, both views grow away from the shared anchor and stay next to each other.
+-        let v = s.viewports(Zoom(0.5));
+-        assert_eq!(v[0].x, 2580);
+-        assert_eq!(v[1].right(), 2580);
+-        // The middle of DP-1 is drawn where its IPC point lands after scaling around the anchor.
+-        assert_eq!(s.focus_point(Zoom(0.5)), (4500, 944));
++    fn each_monitor_zooms_around_its_own_middle() {
++        // Focused DP-1 first, then portrait DP-2 to its left.
++        let s = Screens { views: vec![view(3000, 412, 1920, 1080, 1), view(1920, 0, 1080, 1920, 2)] };
++        assert_eq!(s.viewport(Zoom(1.0)), Rect::new(3000, 412, 1920, 1080));
++        assert_eq!(s.viewport(Zoom(0.5)), Rect::new(2040, -128, 3840, 2160));
++        assert_eq!(s.on(2).viewport(Zoom(0.5)), Rect::new(1380, -960, 2160, 3840));
++        assert_eq!(s.on(9).focus().ws, 1);
+     }
+ }
+diff --git a/src/fullscreen.rs b/src/fullscreen.rs
+index f8c9e89..6f6a0d5 100644
+--- a/src/fullscreen.rs
++++ b/src/fullscreen.rs
+@@ -1,12 +1,12 @@
+ //! `fullscreen near|full`: the focused window grows over the others, and either command puts it back.
+ //! `near` resizes it to the monitor's usable area less a gap; `full` is Hyprland's real fullscreen.
+-//! The zoom is 1x while a window is big. The move animation is on only while it grows or shrinks.
++//! The plugin draws the big window at 1x while the rest of its monitor keeps the zoom. Each monitor
++//! can have one. The move animation is on only while a window grows or shrinks.
+ 
+ use crate::control::FullMode;
+-use crate::daemon::{Daemon, Screens};
+-use crate::ipc::{fullscreen_expr, move_animation_expr, move_expr, resize_expr, top_expr};
++use crate::daemon::Daemon;
++use crate::ipc::{fullscreen_expr, move_animation_expr, move_expr, resize_expr, top_expr, unzoom_expr};
+ use crate::model::Rect;
+-use crate::zoom::{Action, Zoom};
+ use std::io;
+ use std::time::{Duration, Instant};
+ 
+@@ -18,26 +18,27 @@ pub(crate) struct Big {
+     mode: FullMode,
+     /// Where the window was, on the canvas.
+     home: Rect,
+-    ws: i64,
+-    /// The zoom to give back.
+-    zoom: f64,
+ }
+ 
+ impl Daemon {
+     pub(crate) fn fullscreen(&mut self, mode: FullMode) -> io::Result<String> {
+         let s = self.refresh()?;
+         let active = self.active()?;
+-        if let Some(big) = &self.big {
++        // The monitor under the mouse first, then the focused window's.
++        for ws in [Some(s.focus().ws), active.as_ref().map(|a| a.ws)].into_iter().flatten() {
++            let Some(big) = self.big.get(&ws) else { continue };
+             // A real fullscreen the app already left (or a closed window) is nothing to put back.
+             let there = match big.mode {
+                 FullMode::Near => self.canvas.canvas_rect(&big.addr).is_some(),
+                 FullMode::Full => active.as_ref().filter(|a| a.addr == big.addr).is_none_or(|a| a.fullscreen),
+             };
+             if there {
+-                self.restore()?;
++                self.restore(ws)?;
+                 return Ok("ok".into());
+             }
+-            self.give_zoom_back()?;
++            if let Some(big) = self.big.remove(&ws) {
++                self.hypr.batch(&[unzoom_expr(&big.addr, false)])?;
++            }
+         }
+         let Some(win) = active else { return Ok("none".into()) };
+         if win.fullscreen {
+@@ -45,71 +46,78 @@ impl Daemon {
+             return Ok("ok".into());
+         }
+         let Some(home) = self.canvas.canvas_rect(&win.addr) else { return Ok("none".into()) };
+-        let zoom = self.zoom(&s);
+-        let view = view_of(&s, zoom, &win.rect);
+-        if zoom.0 != 1.0 {
+-            self.set_zoom(&s, 1.0)?;
+-        }
+-        self.big = Some(Big { addr: win.addr.clone(), mode, home, ws: win.ws, zoom: zoom.0 });
+-        let exprs = match mode {
+-            FullMode::Full => vec![fullscreen_expr(&win.addr, true)],
++        let view = s.on(win.ws).focus().rect;
++        let mut exprs = vec![unzoom_expr(&win.addr, true)];
++        match mode {
++            FullMode::Full => exprs.push(fullscreen_expr(&win.addr, true)),
+             FullMode::Near => {
+                 let r = view.grow(-(self.cfg.fullscreen_gap + self.cfg.border));
+-                vec![top_expr(&win.addr), resize_expr(&win.addr, r.w, r.h), move_expr(&win.addr, r.x, r.y)]
++                exprs.extend([top_expr(&win.addr), resize_expr(&win.addr, r.w, r.h), move_expr(&win.addr, r.x, r.y)]);
+             }
+-        };
+-        if let Err(e) = self.animate(exprs) {
+-            self.big = None;
+-            return Err(e);
+         }
++        self.animate(exprs)?;
++        self.big.insert(win.ws, Big { addr: win.addr, mode, home });
+         Ok("ok".into())
+     }
+ 
+-    /// Puts the big window back where it was, with the animation, and gives the zoom back.
+-    fn restore(&mut self) -> io::Result<()> {
+-        let Some(big) = &self.big else { return Ok(()) };
+-        let exprs = match big.mode {
+-            FullMode::Full => vec![fullscreen_expr(&big.addr, false)],
++    /// Puts a monitor's big window back where it was, with the animation.
++    fn restore(&mut self, ws: i64) -> io::Result<()> {
++        let Some(big) = self.big.get(&ws) else { return Ok(()) };
++        let mut exprs = vec![unzoom_expr(&big.addr, false)];
++        match big.mode {
++            FullMode::Full => exprs.push(fullscreen_expr(&big.addr, false)),
+             FullMode::Near => {
+-                let off = self.canvas.offset(big.ws);
++                let off = self.canvas.offset(ws);
+                 let h = big.home;
+-                vec![resize_expr(&big.addr, h.w, h.h), move_expr(&big.addr, h.x - off.0, h.y - off.1)]
++                exprs.extend([resize_expr(&big.addr, h.w, h.h), move_expr(&big.addr, h.x - off.0, h.y - off.1)]);
+             }
+-        };
++        }
+         self.animate(exprs)?;
+-        self.give_zoom_back()
++        self.big.remove(&ws);
++        Ok(())
+     }
+ 
+-    /// Before a command that moves the view: shrink the big window, wait for it, and snap again.
+-    pub(crate) fn interrupt(&mut self) -> io::Result<()> {
+-        if self.big.is_some() {
++    /// Before something that moves views: shrink their big windows, wait for it, and snap again.
++    fn shrink(&mut self, which: Vec<i64>) -> io::Result<()> {
++        let which: Vec<i64> = which.into_iter().filter(|ws| self.big.contains_key(ws)).collect();
++        if !which.is_empty() {
+             self.refresh()?;
+-            self.restore()?;
++            for ws in which {
++                self.restore(ws)?;
++            }
+             std::thread::sleep(SHRINK);
+         }
+         self.stop_animating()
+     }
+ 
+-    pub(crate) fn closed(&mut self, addr: &str) -> io::Result<()> {
+-        if self.big.as_ref().is_some_and(|b| b.addr == addr) {
+-            self.give_zoom_back()?;
++    pub(crate) fn interrupt(&mut self, ws: i64) -> io::Result<()> {
++        self.shrink(vec![ws])
++    }
++
++    pub(crate) fn interrupt_all(&mut self) -> io::Result<()> {
++        self.shrink(self.big.keys().copied().collect())
++    }
++
++    pub(crate) fn interrupt_focused(&mut self) -> io::Result<()> {
++        if self.big.is_empty() {
++            return self.stop_animating();
+         }
+-        Ok(())
++        let ws = self.refresh()?.focus().ws;
++        self.interrupt(ws)
+     }
+ 
+-    fn give_zoom_back(&mut self) -> io::Result<()> {
+-        let Some(big) = self.big.take() else { return Ok(()) };
+-        if big.zoom != 1.0 {
+-            let s = self.refresh()?;
+-            self.set_zoom(&s, big.zoom)?;
++    pub(crate) fn interrupt_active(&mut self) -> io::Result<()> {
++        if self.big.is_empty() {
++            return self.stop_animating();
++        }
++        match self.active()? {
++            Some(win) => self.interrupt(win.ws),
++            None => self.stop_animating(),
+         }
+-        Ok(())
+     }
+ 
+-    fn set_zoom(&mut self, s: &Screens, factor: f64) -> io::Result<()> {
+-        let zoom = self.zoom(s).changed(Action::Set(factor), &self.cfg);
+-        let targets = self.linked(s, self.canvas.offset(s.focus().ws));
+-        self.place(s, targets, vec![], None, Some(zoom))
++    pub(crate) fn closed(&mut self, addr: &str) {
++        self.big.retain(|_, b| b.addr != addr);
+     }
+ 
+     /// Sends `exprs` with the move animation on, and schedules switching it off.
+@@ -139,10 +147,3 @@ impl Daemon {
+         Ok(())
+     }
+ }
+-
+-/// The usable area of the monitor that shows the middle of `r` (the focused one if none does).
+-fn view_of(s: &Screens, zoom: Zoom, r: &Rect) -> Rect {
+-    let (cx, cy) = r.center();
+-    let shows = |v: &Rect| cx >= v.x && cx < v.right() && cy >= v.y && cy < v.bottom();
+-    s.viewports(zoom).iter().position(shows).map_or(s.focus().rect, |i| s.views[i].rect)
+-}
+diff --git a/src/ipc.rs b/src/ipc.rs
+index a67d240..69b3cab 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -71,9 +71,6 @@ fn check_batch(exprs: &[String], reply: &str) -> io::Result<()> {
+         if expr.contains(ZOOM_CALL) && reason.contains("attempt to index") {
+             return Err(io::Error::new(io::ErrorKind::Unsupported, "zoom: plugin canvas not loaded"));
+         }
+-        if expr.contains(ZOOM_CALL) && reason.contains("attempt to call a nil value") {
+-            return Err(io::Error::new(io::ErrorKind::Unsupported, "zoom: plugin is too old for zoom_all, rebuild it"));
+-        }
+         return Err(io::Error::other(result.lines().next().unwrap_or("missing dispatch reply").to_string()));
+     }
+     Ok(())
+@@ -97,15 +94,9 @@ pub fn zoom_expr(factor: f64, cx: i32, cy: i32) -> String {
+     format!("function() {ZOOM_CALL}({factor}, {cx}, {cy}) end")
+ }
+ 
+-/// Hands a window to another workspace without switching to it. Hyprland repositions it on the
+-/// target monitor, so a `move_expr` must follow in the same batch.
+-pub fn move_to_workspace_expr(addr: &str, ws: i64) -> String {
+-    format!(r#"hl.dsp.window.move({{ window = "address:{}", workspace = {ws}, follow = false }})"#, safe(addr))
+-}
+-
+-/// One zoom for the active workspace of every monitor, around one fixed point, so zoomed monitors line up.
+-pub fn zoom_all_expr(factor: f64, cx: i32, cy: i32) -> String {
+-    format!("function() {ZOOM_CALL}_all({factor}, {cx}, {cy}) end")
++/// Draws one window at 1x whatever its monitor's zoom is (or ends that). Nothing without a plugin that can.
++pub fn unzoom_expr(addr: &str, on: bool) -> String {
++    format!(r#"function() local c = hl.plugin.canvas if c and c.unzoom then c.unzoom("{}", {on}) end end"#, safe(addr))
+ }
+ 
+ /// Turns the window move/resize animation on or off. It is off normally, so that panning snaps.
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+new file mode 100644
+index 0000000..538f4b6
+--- /dev/null
++++ b/tests/common/mod.rs
+@@ -0,0 +1,119 @@
++//! A fake Hyprland command socket that records every dispatch. Monitor 1 (workspace 1) is 1000x800 at
++//! 0,0; `two()` adds monitor 2 (workspace 2) to its right.
++#![allow(dead_code)]
++
++use hypr_canvas::{config::Config, control::parse, daemon::Daemon, ipc::Hypr};
++use std::io::{Read, Write};
++use std::os::unix::net::UnixListener;
++use std::sync::{Arc, Mutex};
++
++#[derive(Clone)]
++pub struct Win {
++    pub addr: String,
++    pub rect: [i32; 4],
++    pub full: i32,
++    pub ws: i64,
++}
++
++pub fn win(addr: &str, rect: [i32; 4], ws: i64) -> Win {
++    Win { addr: addr.into(), rect, full: 0, ws }
++}
++
++#[derive(Default)]
++pub struct State {
++    pub clients: Vec<Win>,
++    pub active: String,
++    pub focused: i64,
++    pub monitors: i64,
++    pub batches: Vec<String>,
++}
++
++pub struct Fake {
++    pub state: Arc<Mutex<State>>,
++    pub daemon: Daemon,
++    dir: std::path::PathBuf,
++}
++
++impl Drop for Fake {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++fn client(c: &Win) -> String {
++    let Win { addr, rect: [x, y, w, h], full, ws } = c;
++    format!(r#"{{"address":"{addr}","mapped":true,"floating":true,"workspace":{{"id":{ws}}},"at":[{x},{y}],"size":[{w},{h}],"fullscreen":{full}}}"#)
++}
++
++fn monitors(s: &State) -> String {
++    let all: Vec<String> = (1..=s.monitors)
++        .map(|n| format!(r#"{{"focused":{},"x":{},"y":0,"width":1000,"height":800,"reserved":[0,40,0,0],"activeWorkspace":{{"id":{n}}}}}"#, n == s.focused, (n - 1) * 1000))
++        .collect();
++    format!("[{}]", all.join(","))
++}
++
++pub fn fake(name: &str) -> Fake {
++    let dir = std::env::temp_dir().join(format!("hc-fake-{}-{name}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let socket = UnixListener::bind(dir.join(".socket.sock")).unwrap();
++    let state = Arc::new(Mutex::new(State { clients: vec![win("0xa", [200, 200, 400, 300], 1)], active: "0xa".into(), focused: 1, monitors: 1, ..State::default() }));
++    let shared = state.clone();
++    std::thread::spawn(move || {
++        for stream in socket.incoming() {
++            let mut stream = stream.unwrap();
++            let mut buf = [0u8; 8192];
++            let n = stream.read(&mut buf).unwrap();
++            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
++            let mut s = shared.lock().unwrap();
++            let reply = match request.as_str() {
++                "j/monitors" => monitors(&s),
++                "j/clients" => format!("[{}]", s.clients.iter().map(client).collect::<Vec<_>>().join(",")),
++                "j/activewindow" => s.clients.iter().find(|c| c.addr == s.active).map_or("{}".into(), client),
++                _ => {
++                    s.batches.push(request.clone());
++                    vec!["ok"; request.matches("/dispatch ").count()].join("\n\n\n")
++                }
++            };
++            stream.write_all(reply.as_bytes()).unwrap();
++        }
++    });
++    let daemon = Daemon::new(Hypr::at(dir.clone()), Config::default());
++    Fake { state, daemon, dir }
++}
++
++/// Two monitors, `0xa` on the first and `0xb` on the second.
++pub fn two(name: &str) -> Fake {
++    let f = fake(name);
++    let mut s = f.state.lock().unwrap();
++    s.monitors = 2;
++    s.clients.push(win("0xb", [1300, 200, 400, 300], 2));
++    drop(s);
++    f
++}
++
++impl Fake {
++    pub fn run(&mut self, cmd: &str) -> String {
++        self.daemon.handle(parse(cmd).unwrap()).unwrap()
++    }
++    /// Everything dispatched since the last call.
++    pub fn sent(&self) -> String {
++        std::mem::take(&mut self.state.lock().unwrap().batches).join("\n")
++    }
++    pub fn put(&self, rect: [i32; 4], full: i32) {
++        let c = &mut self.state.lock().unwrap().clients[0];
++        (c.rect, c.full) = (rect, full);
++    }
++    /// Moves the mouse's focus to a monitor and its window.
++    pub fn focus(&self, ws: i64, addr: &str) {
++        let mut s = self.state.lock().unwrap();
++        (s.focused, s.active) = (ws, addr.into());
++    }
++}
++
++pub fn order(text: &str, parts: &[&str]) {
++    let mut from = 0;
++    for p in parts {
++        let at = text[from..].find(p).unwrap_or_else(|| panic!("missing or out of order: {p}\nin: {text}"));
++        from += at + p.len();
++    }
++}
+diff --git a/tests/fullscreen_ipc.rs b/tests/fullscreen_ipc.rs
+index c0e70ee..ea1e1fc 100644
+--- a/tests/fullscreen_ipc.rs
++++ b/tests/fullscreen_ipc.rs
+@@ -1,76 +1,8 @@
+ //! `fullscreen near|full` against a fake Hyprland that records every dispatch.
+ 
+-use hypr_canvas::{config::Config, control::parse, daemon::Daemon, ipc::Hypr};
+-use std::io::{Read, Write};
+-use std::os::unix::net::UnixListener;
+-use std::sync::{Arc, Mutex};
+-
+-#[derive(Default)]
+-struct State {
+-    clients: Vec<(String, [i32; 4], i32)>, // address, x y w h, fullscreen
+-    active: String,
+-    batches: Vec<String>,
+-}
+-
+-struct Fake {
+-    state: Arc<Mutex<State>>,
+-    daemon: Daemon,
+-    dir: std::path::PathBuf,
+-}
+-
+-impl Drop for Fake {
+-    fn drop(&mut self) {
+-        let _ = std::fs::remove_dir_all(&self.dir);
+-    }
+-}
++mod common;
+ 
+-fn client(c: &(String, [i32; 4], i32)) -> String {
+-    let (a, [x, y, w, h], f) = c;
+-    format!(r#"{{"address":"{a}","mapped":true,"floating":true,"workspace":{{"id":1}},"at":[{x},{y}],"size":[{w},{h}],"fullscreen":{f}}}"#)
+-}
+-
+-fn fake(name: &str) -> Fake {
+-    let dir = std::env::temp_dir().join(format!("hc-full-{}-{name}", std::process::id()));
+-    std::fs::create_dir(&dir).unwrap();
+-    let socket = UnixListener::bind(dir.join(".socket.sock")).unwrap();
+-    let state = Arc::new(Mutex::new(State { clients: vec![("0xa".into(), [200, 200, 400, 300], 0)], active: "0xa".into(), batches: vec![] }));
+-    let shared = state.clone();
+-    std::thread::spawn(move || {
+-        for stream in socket.incoming() {
+-            let mut stream = stream.unwrap();
+-            let mut buf = [0u8; 8192];
+-            let n = stream.read(&mut buf).unwrap();
+-            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+-            let mut s = shared.lock().unwrap();
+-            let reply = match request.as_str() {
+-                "j/monitors" => r#"[{"x":0,"y":0,"width":1000,"height":800,"reserved":[0,40,0,0],"activeWorkspace":{"id":1}}]"#.to_string(),
+-                "j/clients" => format!("[{}]", s.clients.iter().map(client).collect::<Vec<_>>().join(",")),
+-                "j/activewindow" => s.clients.iter().find(|c| c.0 == s.active).map_or("{}".into(), client),
+-                _ => {
+-                    s.batches.push(request.clone());
+-                    vec!["ok"; request.matches("/dispatch ").count()].join("\n\n\n")
+-                }
+-            };
+-            stream.write_all(reply.as_bytes()).unwrap();
+-        }
+-    });
+-    let daemon = Daemon::new(Hypr::at(dir.clone()), Config::default());
+-    Fake { state, daemon, dir }
+-}
+-
+-impl Fake {
+-    fn run(&mut self, cmd: &str) -> String {
+-        self.daemon.handle(parse(cmd).unwrap()).unwrap()
+-    }
+-    /// Everything dispatched since the last call.
+-    fn sent(&self) -> String {
+-        std::mem::take(&mut self.state.lock().unwrap().batches).join("\n")
+-    }
+-    fn put(&self, rect: [i32; 4], fullscreen: i32) {
+-        let c = &mut self.state.lock().unwrap().clients[0];
+-        (c.1, c.2) = (rect, fullscreen);
+-    }
+-}
++use common::{fake, order, two};
+ 
+ const BIG_SIZE: &str = r#"resize({ window = "address:0xa", x = 948, y = 708, relative = false })"#;
+ const BIG_POS: &str = r#"move({ window = "address:0xa", x = 26, y = 66, relative = false })"#;
+@@ -80,16 +12,10 @@ const ANIM_ON: &str = r#"leaf = "windowsMove", enabled = true"#;
+ const ANIM_OFF: &str = r#"leaf = "windowsMove", enabled = false"#;
+ const FULL_ON: &str = r#"fullscreen({ window = "address:0xa", mode = "fullscreen", action = "set" })"#;
+ const FULL_OFF: &str = r#"fullscreen({ window = "address:0xa", action = "unset" })"#;
++const UNZOOM_ON: &str = r#"unzoom("0xa", true)"#;
++const UNZOOM_OFF: &str = r#"unzoom("0xa", false)"#;
+ const BIG: [i32; 4] = [26, 66, 948, 708];
+ 
+-fn order(text: &str, parts: &[&str]) {
+-    let mut from = 0;
+-    for p in parts {
+-        let at = text[from..].find(p).unwrap_or_else(|| panic!("missing or out of order: {p}\nin: {text}"));
+-        from += at + p.len();
+-    }
+-}
+-
+ #[test]
+ fn near_grows_to_the_usable_area_less_a_gap_and_either_key_shrinks_it_back() {
+     for second in ["fullscreen near", "fullscreen full"] {
+@@ -145,16 +71,20 @@ fn nothing_focused_does_nothing() {
+ }
+ 
+ #[test]
+-fn zoom_goes_to_one_while_big_and_comes_back() {
++fn the_zoom_stays_and_only_the_big_window_is_drawn_at_one() {
+     let mut f = fake("zoom");
+     f.run("zoom set 0.5");
+     f.sent();
+     f.run("fullscreen near");
+-    order(&f.sent(), &["canvas.zoom(1,", BIG_SIZE]);
++    let sent = f.sent();
++    order(&sent, &[UNZOOM_ON, BIG_SIZE, BIG_POS]);
++    assert!(!sent.contains("canvas.zoom("), "{sent}");
+     f.put(BIG, 0);
+     f.run("fullscreen near");
+-    order(&f.sent(), &[OLD_SIZE, "canvas.zoom(0.5,"]);
+-    assert!(f.run("status").ends_with("zoom=0.5"));
++    let sent = f.sent();
++    order(&sent, &[UNZOOM_OFF, OLD_SIZE, OLD_POS]);
++    assert!(!sent.contains("canvas.zoom("), "{sent}");
++    assert!(f.run("status").contains("zoom=0.5"));
+ }
+ 
+ #[test]
+@@ -168,7 +98,7 @@ fn panning_shrinks_first_then_pans_without_animation() {
+     let restore = std::thread::spawn(move || loop {
+         let mut s = state.lock().unwrap();
+         if s.batches.iter().any(|b| b.contains(OLD_POS)) {
+-            s.clients[0].1 = [200, 200, 400, 300];
++            s.clients[0].rect = [200, 200, 400, 300];
+             break;
+         }
+         drop(s);
+@@ -186,6 +116,7 @@ fn a_new_window_and_the_switcher_panels_shrink_it_first() {
+         f.run("fullscreen near");
+         f.put(BIG, 0);
+         f.sent();
++        f.state.lock().unwrap().clients.push(common::win("0xb", [100, 100, 100, 100], 1));
+         f.daemon.on_event(event).unwrap();
+         order(&f.sent(), &[OLD_SIZE, OLD_POS, ANIM_OFF]);
+     }
+@@ -202,15 +133,45 @@ fn other_panels_leave_it_big() {
+ }
+ 
+ #[test]
+-fn closing_the_big_window_only_gives_the_zoom_back() {
++fn a_closed_big_window_is_forgotten() {
+     let mut f = fake("close");
+-    f.run("zoom set 0.5");
+     f.run("fullscreen near");
+     f.sent();
+     f.state.lock().unwrap().clients.clear();
+     f.daemon.on_event("closewindow>>a").unwrap();
++    f.daemon.on_event("openlayer>>hc-overview").unwrap();
++    assert!(!f.sent().contains("resize("));
++}
++
++#[test]
++fn work_on_the_other_monitor_leaves_it_big() {
++    let mut f = two("other");
++    f.run("fullscreen near");
++    f.sent();
++    f.focus(2, "0xb");
++    f.run("pan right 100");
++    f.run("zoom set 0.5");
++    f.state.lock().unwrap().clients.push(common::win("0xc", [1100, 100, 100, 100], 2));
++    f.daemon.on_event("openwindow>>c,2,kitty,kitty").unwrap();
+     let sent = f.sent();
+-    assert!(sent.contains("canvas.zoom(0.5,") && !sent.contains("resize("), "{sent}");
++    assert!(!sent.contains(r#"resize({ window = "address:0xa""#), "{sent}");
++}
++
++#[test]
++fn each_monitor_has_its_own_big_window() {
++    let mut f = two("both");
++    f.run("fullscreen near");
++    f.put(BIG, 0);
++    f.sent();
++    f.focus(2, "0xb");
++    f.run("fullscreen near");
++    let sent = f.sent();
++    assert!(sent.contains(r#"resize({ window = "address:0xb", x = 948, y = 708"#), "{sent}");
++    assert!(sent.contains(r#"move({ window = "address:0xb", x = 1026, y = 66"#), "{sent}");
++    assert!(!sent.contains("0xa"), "{sent}");
++    f.focus(1, "0xa");
++    f.run("fullscreen near");
++    order(&f.sent(), &[OLD_SIZE, OLD_POS]);
+ }
+ 
+ #[test]
+diff --git a/tests/split_ipc.rs b/tests/split_ipc.rs
+new file mode 100644
+index 0000000..bd2c1a1
+--- /dev/null
++++ b/tests/split_ipc.rs
+@@ -0,0 +1,67 @@
++//! Each monitor has its own camera: panning and zooming touch one monitor only.
++
++mod common;
++
++use common::{two, win};
++
++#[test]
++fn panning_moves_only_the_focused_monitors_windows_and_never_hands_them_over() {
++    let mut f = two("pan");
++    f.run("pan right 600"); // 0xa slides toward monitor 2
++    let sent = f.sent();
++    assert!(sent.contains(r#"move({ window = "address:0xa", x = -400, y = 200"#), "{sent}");
++    assert!(!sent.contains("0xb") && !sent.contains("workspace ="), "{sent}");
++    f.focus(2, "0xb");
++    assert!(f.run("status").contains("offset=0,0"));
++    f.run("pan left 900"); // 0xb would land on monitor 1's area: still monitor 2's
++    let sent = f.sent();
++    assert!(!sent.contains("workspace ="), "{sent}");
++}
++
++#[test]
++fn zoom_is_per_monitor_around_that_monitors_middle() {
++    let mut f = two("zoom");
++    f.focus(2, "0xb");
++    f.run("zoom set 0.5");
++    let sent = f.sent();
++    assert!(sent.contains("canvas.zoom(0.5, 1500, 400)") && !sent.contains("zoom_all"), "{sent}");
++    f.focus(1, "0xa");
++    assert!(f.run("status").contains("zoom=1"));
++    f.daemon.on_event("focusedmon>>HEADLESS-2,2").unwrap();
++    assert_eq!(f.sent(), "", "switching monitors changes nothing");
++}
++
++#[test]
++fn home_and_back_stay_on_their_monitor() {
++    let mut f = two("home");
++    f.run("pan right 100");
++    f.focus(2, "0xb");
++    f.run("pan right 50");
++    f.sent();
++    f.run("home");
++    let sent = f.sent();
++    assert!(sent.contains("0xb") && !sent.contains("0xa"), "{sent}");
++    f.run("back");
++    assert!(f.run("status").contains("offset=50,0"));
++    f.focus(1, "0xa");
++    assert!(f.run("status").contains("offset=100,0"));
++}
++
++#[test]
++fn arrows_jump_only_between_windows_of_the_focused_monitor() {
++    let mut f = two("look");
++    assert_eq!(f.run("look right"), "none");
++    f.state.lock().unwrap().clients.push(win("0xc", [1500, 200, 100, 100], 1));
++    f.run("look right");
++    assert!(f.sent().contains(r#"focus({ window = "address:0xc""#));
++}
++
++#[test]
++fn focusing_an_off_screen_window_pans_its_own_monitor() {
++    let mut f = two("follow");
++    f.state.lock().unwrap().clients[1].rect = [4000, 200, 400, 300];
++    f.daemon.on_event("activewindowv2>>b").unwrap();
++    let sent = f.sent();
++    assert!(sent.contains(r#"move({ window = "address:0xb", x = 1300, y = 250"#), "{sent}");
++    assert!(!sent.contains("0xa"), "{sent}");
++}
+diff --git a/tests/zoom_ipc.rs b/tests/zoom_ipc.rs
+index e0baaad..ba210ef 100644
+--- a/tests/zoom_ipc.rs
++++ b/tests/zoom_ipc.rs
+@@ -9,7 +9,6 @@ fn parked_window_moves_before_zoom_dispatch_and_missing_plugin_does_not_break_pa
+     std::fs::create_dir(&dir).unwrap();
+     let socket = UnixListener::bind(dir.join(".socket.sock")).unwrap();
+     let monitor = r#"[{"x":100,"y":0,"width":1000,"height":800,"reserved":[0,40,0,0],"activeWorkspace":{"id":1}}]"#;
+-    let other = monitor.replace("\"id\":1", "\"id\":2");
+     let client = r#"[{"address":"0xa","mapped":true,"floating":true,"workspace":{"id":1},"at":[1500,100],"size":[50,50]}]"#;
+     let placed = client.replace("1500", "1400");
+     let server = std::thread::spawn(move || {
+@@ -37,18 +36,6 @@ fn parked_window_moves_before_zoom_dispatch_and_missing_plugin_does_not_break_pa
+             r#"/dispatch hl.dsp.window.move({ window = "address:0xa", x = 1400, y = 100, relative = false });/dispatch function() hl.plugin.canvas.zoom(0.5, 600, 400) end"#,
+             "ok\n\n\nok",
+         );
+-        frame(
+-            &other,
+-            placed.as_str(),
+-            "/dispatch function() hl.plugin.canvas.zoom(1, 600, 400) end",
+-            "ok",
+-        );
+-        frame(
+-            monitor,
+-            &placed,
+-            "/dispatch function() hl.plugin.canvas.zoom(0.5, 600, 400) end",
+-            "ok",
+-        );
+         frame(
+             monitor,
+             &placed,
+@@ -67,8 +54,6 @@ fn parked_window_moves_before_zoom_dispatch_and_missing_plugin_does_not_break_pa
+     let run = |d: &mut Daemon, cmd| d.handle(parse(cmd).unwrap());
+     run(&mut daemon, "pan right 100").unwrap();
+     run(&mut daemon, "zoom set 0.5").unwrap();
+-    daemon.on_event("workspacev2>>2,2").unwrap();
+-    daemon.on_event("workspacev2>>1,1").unwrap();
+     assert_eq!(
+         run(&mut daemon, "zoom reset").unwrap_err().to_string(),
+         "zoom: plugin canvas not loaded"
+-- 
+2.56.1
+

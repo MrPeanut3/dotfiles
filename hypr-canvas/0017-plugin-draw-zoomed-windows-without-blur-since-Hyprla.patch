@@ -1,0 +1,159 @@
+From 110b2a9e861355af27e47074570e48c65154ada9 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 18:25:39 +0100
+Subject: [PATCH] plugin: draw zoomed windows without blur, since Hyprland drew
+ the blurred wallpaper through the zoom scale (shifted copy, black bars, seams
+ behind see-through windows). Test: tests/plugin/blur.sh
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugin/main.cpp      |  10 ++++
+ tests/plugin/blur.sh | 114 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 124 insertions(+)
+ create mode 100755 tests/plugin/blur.sh
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 979941e..7b2030f 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -283,7 +283,17 @@ static void hkDrawSurface(void* thisptr, Render::CRenderContext& ctx, WP<CSurfac
+     const CRegion saved = ctx.m_data.damage;
+     const auto    c     = localCenter(*z, ctx);
+     ctx.m_data.damage.translate(-c).scale(1.0f / z->factor).translate(c);
++    // Hyprland draws the blurred wallpaper behind a see-through window through the same render scale, so a
++    // zoomed window showed a shrunk/grown, shifted copy of the wallpaper with black bars and seams (Lukas's
++    // recording, 2026-11-30; tests/plugin/blur.sh). Zoom only lasts while Super is held: draw zoomed windows
++    // without blur, so what shows through is the real wallpaper behind them.
++    auto*      e       = element.get(); // not lock(): pass elements are unique pointers, locking one aborts
++    const bool hadBlur = e && e->m_data.blur;
++    if (hadBlur)
++        e->m_data.blur = false;
+     orig(thisptr, ctx, element, damage);
++    if (hadBlur)
++        e->m_data.blur = true;
+     ctx.m_data.damage = saved;
+ }
+ 
+diff --git a/tests/plugin/blur.sh b/tests/plugin/blur.sh
+new file mode 100755
+index 0000000..a5c946f
+--- /dev/null
++++ b/tests/plugin/blur.sh
+@@ -0,0 +1,114 @@
++#!/usr/bin/env bash
++# Blur behind a zoomed, see-through window must show the wallpaper that is really behind it.
++# Wallpaper: black for x < 200, white elsewhere (a Quickshell background layer). An unfocused window at
++# x 20..380 with a black background at 50 % opacity. Zoomed to 0.5 it is drawn small, all over white, so every
++# pixel inside it should be mid grey. The bug (2026-11-30, seen in
++# Lukas's recording): Hyprland draws the blurred wallpaper through the plugin's scale too, so its black edge
++# lands in the wrong place and a black bar or seam shows inside the window.
++#   SO=<plugin.so> tests/plugin/blur.sh      (default: the freshly built plugin)
++#   SHOTS=<dir> keeps the screenshots
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg" "$TMP/qs"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/qs/shell.qml" <<'QML'
++import QtQuick
++import Quickshell
++import Quickshell.Wayland
++ShellRoot {
++    PanelWindow {
++        WlrLayershell.layer: WlrLayer.Background
++        WlrLayershell.namespace: "test-wallpaper"
++        exclusionMode: ExclusionMode.Ignore
++        anchors { top: true; bottom: true; left: true; right: true }
++        color: "white"
++        Rectangle { width: 200; height: parent.height; color: "black" }
++    }
++}
++QML
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "", mode = "800x600@60", position = "0x0", scale = 1 })
++hl.config({
++    general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
++    decoration = { rounding = 0, shadow = { enabled = false }, active_opacity = 1.0, inactive_opacity = 0.5,
++                   blur = { enabled = true, size = 4, passes = 1, noise = 0, vibrancy = 0, contrast = 1, brightness = 1 } },
++    animations = { enabled = false },
++    misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = 0xff808080 },
++})
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++PIDS=""
++cleanup() { [ -n "${SHOTS:-}" ] && cp "$TMP/hl.log" "$SHOTS/hl.log"; for p in $PIDS; do kill "$p" 2>/dev/null; done; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc plugin load "$SO" >/dev/null
++WAYLAND_DISPLAY=$ND HYPRLAND_INSTANCE_SIGNATURE=$SIG qs -p "$TMP/qs" >"$TMP/qs.log" 2>&1 & PIDS="$PIDS $!"
++win() { # class x y w h: a kitty with a black background, no text, at that spot
++    WAYLAND_DISPLAY=$ND kitty --class "$1" -o background=#000000 -o foreground=#000000 -o cursor=#000000 \
++        -o cursor_blink_interval=0 -o confirm_os_window_close=0 -o window_padding_width=0 sh -c 'sleep 600' >/dev/null 2>&1 & PIDS="$PIDS $!"
++    local a=""
++    for _ in $(seq 40); do a=$(hc clients -j | jq -r --arg c "$1" '.[] | select(.class==$c) | .address'); [ -n "$a" ] && break; sleep 0.25; done
++    hc dispatch "hl.dsp.window.resize({ window = \"address:$a\", x = $4, y = $5, relative = false })" >/dev/null
++    hc dispatch "hl.dsp.window.move({ window = \"address:$a\", x = $2, y = $3, relative = false })" >/dev/null
++    echo "$a"
++}
++A=$(win tBlur 20 100 360 200)
++B=$(win tFocus 560 420 200 150)     # takes focus, so tBlur is the see-through one
++hc dispatch "hl.dsp.focus({ window = \"address:$B\" })" >/dev/null
++sleep 1
++cv daemon >"$TMP/daemon.log" 2>&1 & PIDS="$PIDS $!"
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++hc dispatch 'hl.dsp.cursor.move({ x = 790, y = 590 })' >/dev/null   # zoom centre; out of the measured area
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++# The see-through window is the only grey on screen: take the box around its grey pixels (rows below the
++# warning banner) and count what is inside it, over the white part of the wallpaper only. "dark=<pixels under 40> mid=<pixels 60..200> box=WxH+X+Y"
++box() { WAYLAND_DISPLAY=$ND grim -t ppm "$TMP/s.ppm"; [ -n "${SHOTS:-}" ] && cp "$TMP/s.ppm" "$SHOTS/$1.ppm"
++    python3 - "$TMP/s.ppm" <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read(); parts = d.split(b"\n", 3); w, h = map(int, parts[1].split()); px = parts[3]
++v = lambda x, y: sum(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) // 3
++mids = [(x, y) for y in range(60, h - 40, 2) for x in range(0, w - 40, 2) if 60 <= v(x, y) <= 200]  # not the cursor's corner
++if not mids: print("dark=0 mid=0 box=none"); sys.exit()
++x0, x1 = min(p[0] for p in mids) + 4, max(p[0] for p in mids) - 4
++y0, y1 = min(p[1] for p in mids) + 4, max(p[1] for p in mids) - 4
++vals = [v(x, y) for y in range(y0, y1) for x in range(max(x0, 212), x1)]  # only over the white part (blur softens the edge at 200)
++print(f"dark={sum(1 for a in vals if a < 40)} mid={sum(1 for a in vals if 60 <= a <= 200)} box={x1-x0}x{y1-y0}+{x0}+{y0}")
++PY
++}
++good() { echo "$1" | awk '{split($1,d,"="); split($2,m,"="); print (d[2]==0 && m[2]>2000) ? "ok" : $0}'; }
++# 1x: the part of the window over white is grey (its part over the black wallpaper is black: not counted)
++r=$(box one); echo "1x: $r"
++assert "1x: see-through window over white is grey" "$(good "$r")"
++# zoom out and back in, checking frames while the zoom eases (the glitch showed mid-ease) and after it settles
++worst=""
++for z in 0.5 0.8 0.35 1.6 0.6; do
++    cv zoom set $z >/dev/null
++    for f in 1 2 3 4; do r=$(box "z$z-$f"); good "$r" | grep -q ok || worst="zoom $z frame $f: $r"; done
++    sleep 0.6; r=$(box "z$z-end"); good "$r" | grep -q ok || worst="zoom $z settled: $r"
++done
++echo "zoomed frames: ${worst:-all clean}"
++kill -0 $HPID 2>/dev/null || { echo "FAIL Hyprland crashed while zoomed"; tail -15 "$TMP/hl.log"; exit 1; }
++assert "zoomed: nothing dark shows through the window (the wallpaper behind it is white)" "${worst:-ok}"
++cv zoom set 1 >/dev/null; sleep 0.5
++r=$(box back); echo "back at 1x: $r"
++assert "back at 1x: same as before zooming" "$(good "$r")"
++exit $fail
+-- 
+2.56.1
+

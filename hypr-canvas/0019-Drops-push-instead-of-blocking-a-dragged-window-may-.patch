@@ -1,0 +1,321 @@
+From 195f2e7c65016819994207ea6729152ebdf4bf68 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 21:23:20 +0100
+Subject: [PATCH] Drops push instead of blocking: a dragged window may go over
+ others while held; let go over (or within the gap of) one, it glides to the
+ nearest free spot, inside the usable screen when there is room. Snapping
+ while dragging stays; corner resizes, grow and keyboard moves still stop at
+ neighbours. Tests: make test-room (freed), tests/plugin/room.sh
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugin/main.cpp      | 80 ++++++++++++++++++++++++++++++++++++++++----
+ plugin/room.hpp      | 37 ++++++++++++++++++++
+ tests/plugin/room.sh | 30 +++++++++++------
+ tests/room_test.cpp  | 42 +++++++++++++++++++++++
+ 4 files changed, 172 insertions(+), 17 deletions(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index a8cd0b8..04b5e00 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -22,6 +22,7 @@
+ #include <hyprland/src/workspace/HLWorkspace.hpp>
+ #include <hyprland/src/managers/input/InputManager.hpp>
+ #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
++#include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
+ #include <hyprland/src/layout/LayoutManager.hpp>
+ #include <hyprland/src/desktop/state/ViewState.hpp>
+ #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+@@ -446,14 +447,20 @@ static room::Box boxOf(const CBox& b) {
+ 
+ // The windows `me` must keep clear of: the others on its desktop that can be seen (the monitor's area at its
+ // zoom). Windows the daemon parked off screen sit at stale spots, so they are left out.
++// What a monitor shows of the canvas at its zoom: all of it, or (`usable`) without the bar's reserved strip.
++static CBox viewOf(const PHLMONITOR& mon, bool usable = false) {
++    CBox view = usable ? mon->logicalBoxMinusReserved() : CBox{mon->m_position, mon->m_size};
++    if (auto z = zoomOf(mon->m_activeWorkspace))
++        view = {z->center + (view.pos() - z->center) / z->factor, view.size() / z->factor};
++    return view;
++}
++
+ static std::vector<room::Box> obstacles(const PHLWINDOW& me) {
+     std::vector<room::Box> out;
+     const auto             mon = monitorOf(me);
+     if (!mon || !me->m_workspace || isBig(me))
+         return out;
+-    CBox view = {mon->m_position, mon->m_size};
+-    if (auto z = zoomOf(mon->m_activeWorkspace))
+-        view = {z->center + (view.pos() - z->center) / z->factor, view.size() / z->factor};
++    const CBox view = viewOf(mon);
+     for (auto const& w : Desktop::windowState()->windows()) {
+         if (!w || w == me || !w->mapped() || !w->isFloating() || w->m_workspace != me->m_workspace || isBig(w))
+             continue;
+@@ -474,15 +481,51 @@ static double snapFor(const PHLWINDOW& w) {
+ }
+ 
+ // Where a dragged window's corner goes when the cursor asks for `corner`: snapped onto a neighbour if one is
+-// close, and never through or over one (it stops at the gap, and slides along it on the free axis).
++// close. While dragging it may go over the others; `pushClear` moves it off them when it is let go.
+ static Vector2D roomyCorner(const PHLWINDOW& w, const SP<Layout::ITarget>& t, const Vector2D& corner) {
+     const auto obs = obstacles(w);
+     if (obs.empty())
+         return corner;
+     const room::Box now  = boxOf(t->position());
+     const room::Box want = room::snapped({corner.x, corner.y, now.w, now.h}, obs, g_gap, snapFor(w));
+-    const room::Box got  = room::moved(now, want.x - now.x, want.y - now.y, obs, g_gap);
+-    return Vector2D{got.x, got.y}.round();
++    return Vector2D{want.x, want.y}.round();
++}
++
++// The move animation on for a short glide while a dropped window is pushed off another, then off again
++// (it is off normally so panning snaps; the daemon switches it the same way for its own glides).
++static constexpr double    PUSH_SPEED = 2.4; // Hyprland's speed: 1 = 100 ms
++static SP<CEventLoopTimer> g_pushTimer;
++
++static void glideMoves(bool on) {
++    HyprlandAPI::invokeHyprctlCommand("dispatch",
++                                      on ? std::format(R"(function() hl.curve("hc-glide", {{ type = "bezier", points = {{ {{0.22, 1}}, {{0.36, 1}} }} }}) )"
++                                                       R"(hl.animation({{ leaf = "windowsMove", enabled = true, speed = {}, bezier = "hc-glide" }}) end)",
++                                                       PUSH_SPEED) :
++                                           R"(function() hl.animation({ leaf = "windowsMove", enabled = false }) end)");
++}
++
++// A window let go over (or within `gap` of) another: it glides to the nearest spot clear of all of them,
++// inside the usable part of the screen when there is room there.
++static void pushClear(const PHLWINDOW& w, const SP<Layout::ITarget>& t) {
++    const auto mon = monitorOf(w);
++    const auto obs = obstacles(w);
++    if (!mon || obs.empty())
++        return;
++    const CBox      now  = t->position();
++    const room::Box to   = room::freed(boxOf(now), obs, g_gap, boxOf(viewOf(mon, true)));
++    CBox            dest = {to.x, to.y, now.w, now.h};
++    dest.round();
++    if (dest == now)
++        return;
++    glideMoves(true);
++    t->setPositionGlobal(dest);
++    if (g_pHyprRenderer)
++        g_pHyprRenderer->damageWindow(w, true);
++    if (!g_pushTimer) {
++        g_pushTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { glideMoves(false); }, nullptr);
++        g_pEventLoopManager->addTimer(g_pushTimer);
++    }
++    g_pushTimer->updateTimeout(std::chrono::milliseconds((int)(PUSH_SPEED * 100 + 80)));
+ }
+ 
+ // After Hyprland resized a window from `before`: moving edges snap onto neighbours, and none goes over one.
+@@ -586,6 +629,22 @@ static void hkDragMove(void* thisptr, const Vector2D& mousePos) {
+         roomyResize(w, t, before);
+ }
+ 
++using FDragEnd = bool (*)(void* thisptr);
++static CFunctionHook* g_hookDragEnd = nullptr;
++
++// A move drag ends: Hyprland finishes it, then the window is pushed off any window it was dropped on.
++static bool hkDragEnd(void* thisptr) {
++    auto&      drag = *(Layout::Supplementary::CDragStateController*)thisptr;
++    const auto t    = drag.target();
++    const bool move = drag.mode() == MBIND_MOVE;
++    const bool out  = ((FDragEnd)g_hookDragEnd->m_original)(thisptr);
++    if (move && t) {
++        if (auto w = t->window(); w && w->mapped() && w->isFloating())
++            pushClear(w, t);
++    }
++    return out;
++}
++
+ using FMouseDown = void (*)(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer);
+ static CFunctionHook* g_hookMouseDown = nullptr;
+ static bool           g_zoomResize    = false;
+@@ -859,6 +918,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_hookRenderMonitor = hookSymbol("_ZN6Render13IHyprRenderer13renderMonitorEN9Hyprutils6Memory14CSharedPointerIN7Monitor8CMonitorEEEb", (void*)&hkRenderMonitor);
+ 
+     g_hookDragMove = hookSymbol("_ZN6Layout13Supplementary20CDragStateController9mouseMoveERKN9Hyprutils4Math8Vector2DE", (void*)&hkDragMove);
++    g_hookDragEnd  = hookSymbol("_ZN6Layout13Supplementary20CDragStateController7dragEndEv", (void*)&hkDragEnd);
+     g_hookMouseMove = hookSymbol("_ZN13CInputManager16mouseMoveUnifiedEjbbSt8optionalIN9Hyprutils4Math8Vector2DEEb", (void*)&hkMouseMove);
+     g_hookMouseDown = hookSymbol("_ZN13CInputManager22processMouseDownNormalERKN8IPointer12SButtonEventEN9Hyprutils6Memory14CSharedPointerIS0_EE", (void*)&hkMouseDown);
+ 
+@@ -875,7 +935,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+         g_hookWindowSurfaceAt = nullptr;
+     }
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+-                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
++                       &g_hookDamageSurface, &g_hookDragMove, &g_hookDragEnd, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
+                        &g_hookShouldRender, &g_hookShouldRenderInScene}) {
+         if (*hook) {
+             (*hook)->unhook();
+@@ -885,6 +945,12 @@ APICALL EXPORT void PLUGIN_EXIT() {
+     g_renderStageListener.reset();
+     g_keyListener.reset();
+     g_closeListener.reset();
++    if (g_pushTimer) {
++        if (g_pushTimer->armed())
++            glideMoves(false);
++        g_pEventLoopManager->removeTimer(g_pushTimer);
++        g_pushTimer.reset();
++    }
+     g_zooms.clear();
+     g_exempt.clear();
+ }
+diff --git a/plugin/room.hpp b/plugin/room.hpp
+index 7ecbbd1..3ad4ea7 100644
+--- a/plugin/room.hpp
++++ b/plugin/room.hpp
+@@ -67,6 +67,43 @@ namespace room {
+         return off(p) <= off(q) ? p : q;
+     }
+ 
++    // The spot nearest to `a` where it keeps `gap` clear of every window: where a dropped window that covers
++    // another is pushed to. Each coordinate either stays or lands on a gap line next to some window, so trying
++    // every pair of those finds the nearest one. Spots fully inside `view` win over ones that stick out of it
++    // (when `a` fits in it); without one in view, the nearest anywhere.
++    inline Box freed(const Box& a, const std::vector<Box>& obs, double gap, const Box& view) {
++        auto clear = [&](const Box& b) { return std::ranges::none_of(obs, [&](const Box& o) { return hits(b, o, gap); }); };
++        if (clear(a))
++            return a;
++        std::vector<double> xs{a.x}, ys{a.y};
++        for (auto const& o : obs) {
++            xs.push_back(o.r() + gap);
++            xs.push_back(o.x - gap - a.w);
++            ys.push_back(o.b() + gap);
++            ys.push_back(o.y - gap - a.h);
++        }
++        const bool fits   = view.w >= a.w && view.h >= a.h;
++        auto       inView = [&](const Box& b) { return b.x >= view.x - EPS && b.y >= view.y - EPS && b.r() <= view.r() + EPS && b.b() <= view.b() + EPS; };
++        Box        best = a, bestIn = a;
++        double     d = INFINITY, dIn = INFINITY;
++        for (double x : xs)
++            for (double y : ys) {
++                const Box b{x, y, a.w, a.h};
++                if (!clear(b))
++                    continue;
++                const double dist = std::hypot(x - a.x, y - a.y);
++                if (dist < d) {
++                    d    = dist;
++                    best = b;
++                }
++                if (fits && dist < dIn && inView(b)) {
++                    dIn    = dist;
++                    bestIn = b;
++                }
++            }
++        return dIn < INFINITY ? bestIn : best;
++    }
++
+     // Distance between two ranges, 0 or less when they overlap.
+     inline double apart(double lo1, double hi1, double lo2, double hi2) {
+         return std::max(lo2 - hi1, lo1 - hi2);
+diff --git a/tests/plugin/room.sh b/tests/plugin/room.sh
+index 56c6939..bec6d51 100755
+--- a/tests/plugin/room.sh
++++ b/tests/plugin/room.sh
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env bash
+-# Room between windows, in a nested Hyprland with the plugin and the daemon: a dragged window stops `gap` short of
+-# another (never jumps over it), slides along it, snaps next to it; a corner resize stops at it; grow stops at it;
++# Room between windows, in a nested Hyprland with the plugin and the daemon: a dragged window may go over another
++# while held, and when let go there it is pushed to the nearest free spot (`gap` clear); it snaps next to it;
++# a corner resize stops at it; grow stops at it;
+ # a closing window's size is remembered for its app on its monitor and the next one opens at that size.
+ set -u
+ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+@@ -73,6 +74,16 @@ drag() {
+     sleep $(awk "BEGIN { print (60 + 60 + $n * 16 + 60 + 200) / 1000 + 0.4 }") # vptr sleeps on its own queue: wait them out
+ }
+ 
++# press at (x, y) and move by (dx, dy) in n steps, still held; let_go releases
++hold() {
++    local x=$1 y=$2 dx=$3 dy=$4 n=${5:-20}
++    ptr abs "$x" "$y" 1600 900; ptr sleep 60; ptr down; ptr sleep 60
++    for _ in $(seq "$n"); do ptr rel $((dx / n)) $((dy / n)); ptr sleep 16; done
++    ptr sleep 100
++    sleep $(awk "BEGIN { print (60 + 60 + $n * 16 + 100) / 1000 + 0.4 }")
++}
++let_go() { ptr up; ptr sleep 200; sleep 0.6; }
++
+ fail=0
+ assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
+ is() { [ "$1" = "$2" ] && echo ok || echo "got '$1', want '$2'"; }
+@@ -80,17 +91,16 @@ is() { [ "$1" = "$2" ] && echo ok || echo "got '$1', want '$2'"; }
+ # B stays at 800,100 400x300 (its gap line on the left is x = 784)
+ reset() { put tRb 800 100 400 300; put tRa "$1" "$2" 400 300; }
+ 
++# held over it: no blocking while dragging
+ reset 100 100
+-drag 300 250 1000 0
+-assert "drag into a window: stops at the gap" "$(is "$(geo tRa)" "384 100 400 300")"
+-
+-reset 100 100
+-drag 300 250 1000 0 2
+-assert "a fast drag never jumps over it" "$(is "$(geo tRa)" "384 100 400 300")"
++hold 300 250 500 0
++assert "while held it may go over the other" "$(is "$(geo tRa)" "600 100 400 300")"
++let_go
++assert "let go over it: pushed to the nearest free spot (left)" "$(is "$(geo tRa)" "384 100 400 300")"
+ 
+ reset 100 100
+-drag 300 250 1000 60
+-assert "diagonal: slides along its side" "$(is "$(geo tRa)" "384 160 400 300")"
++drag 300 250 700 0 2
++assert "dropped right on it: pushed below (right is off screen)" "$(is "$(geo tRa)" "800 416 400 300")"
+ 
+ reset 100 110
+ drag 300 250 260 0
+diff --git a/tests/room_test.cpp b/tests/room_test.cpp
+index 02ca47a..3d9c3a4 100644
+--- a/tests/room_test.cpp
++++ b/tests/room_test.cpp
+@@ -109,6 +109,48 @@ int main() {
+         CHECK(s.b() == 300); // bottom lines up with the window beside it
+     }
+ 
++    // a drop that is clear stays where it is
++    const Box VIEW{0, 0, 1920, 1080};
++    {
++        Box a{100, 100, 200, 200};
++        CHECK(same(room::freed(a, obs, GAP, VIEW), a));
++    }
++    // dropped mostly left of the other: pushed out to its left, y kept
++    {
++        Box a{400, 150, 200, 200};
++        CHECK(same(room::freed(a, obs, GAP, VIEW), Box{284, 150, 200, 200}));
++    }
++    // dropped mostly below: pushed down
++    {
++        Box a{520, 250, 200, 200};
++        CHECK(same(room::freed(a, obs, GAP, VIEW), Box{520, 316, 200, 200}));
++    }
++    // the nearest spot would stick out of the view: the nearest one inside wins
++    {
++        const std::vector<Box> wide{Box{500, 200, 400, 200}};
++        Box                    a{600, 100, 200, 150};
++        CHECK(same(room::freed(a, wide, GAP, VIEW), Box{600, 34, 200, 150})); // up is nearest
++        const Box low{0, 100, 1920, 980};                                     // a view that starts below that spot
++        Box       f = room::freed(a, wide, GAP, low);
++        CHECK(f.y >= 100 && !room::hits(f, wide[0], GAP));
++        CHECK(std::hypot(f.x - a.x, f.y - a.y) < 317);
++    }
++    // between two windows: lands in the free slot, clear of both
++    {
++        const std::vector<Box> two{Box{0, 100, 300, 300}, Box{600, 100, 300, 300}};
++        Box                    a{250, 150, 200, 200};
++        Box                    f = room::freed(a, two, GAP, VIEW);
++        CHECK(!room::hits(f, two[0], GAP) && !room::hits(f, two[1], GAP));
++        CHECK(same(f, Box{316, 150, 200, 200}));
++    }
++    // a slot too narrow: goes past it instead of overlapping
++    {
++        const std::vector<Box> two{Box{0, 100, 300, 300}, Box{450, 100, 300, 300}};
++        Box                    a{250, 150, 200, 200};
++        Box                    f = room::freed(a, two, GAP, VIEW);
++        CHECK(!room::hits(f, two[0], GAP) && !room::hits(f, two[1], GAP));
++    }
++
+     if (failed) {
+         std::printf("%d failed\n", failed);
+         return 1;
+-- 
+2.56.1
+

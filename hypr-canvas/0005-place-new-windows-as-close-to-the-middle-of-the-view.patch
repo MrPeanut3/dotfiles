@@ -1,0 +1,197 @@
+From aa7dc88a34aeea3f156d8cdeb140670e9d459e9d Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:47:35 +0100
+Subject: [PATCH 5/8] place new windows as close to the middle of the view as
+ they fit without overlapping (place, gap)
+
+---
+ src/config.rs |  6 ++++-
+ src/daemon.rs | 35 ++++++++++++++++++++++++
+ src/lib.rs    |  1 +
+ src/place.rs  | 75 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 116 insertions(+), 1 deletion(-)
+ create mode 100644 src/place.rs
+
+diff --git a/src/config.rs b/src/config.rs
+index 561d53c..f02c353 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -10,11 +10,13 @@ pub struct Config {
+     pub zoom_min: f64,
+     pub zoom_max: f64,
+     pub invert: bool,
++    pub place: bool, // open new windows as close to the middle of the view as possible without overlapping
++    pub gap: i32,    // px kept between a new window and the others
+ }
+ 
+ impl Default for Config {
+     fn default() -> Self {
+-        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0 }
++        Self { step: 400, margin: 240, follow: true, edge: 10, speed: 1.6, invert: false, zoom_step: 1.25, zoom_min: 0.25, zoom_max: 2.0, place: true, gap: 4 }
+     }
+ }
+ 
+@@ -41,6 +43,8 @@ impl Config {
+                     }
+                 }
+                 "invert" => c.invert = value.parse().unwrap_or(c.invert),
++                "place" => c.place = value.parse().unwrap_or(c.place),
++                "gap" => c.gap = value.parse().unwrap_or(c.gap).max(0),
+                 _ => {}
+             }
+         }
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 932d846..0935e60 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -9,6 +9,7 @@ use crate::control::{Cmd, DragMode};
+ use crate::ipc::{focus_direction_expr, focus_expr, move_expr, move_to_workspace_expr, zoom_all_expr, zoom_expr, Hypr};
+ use crate::model::{bounds, parse_clients, parse_views, Client, Rect, View};
+ use crate::nav::find_target;
++use crate::place::nearest_free;
+ pub use crate::server::run;
+ use crate::zoom::Zoom;
+ use std::collections::HashMap;
+@@ -345,6 +346,9 @@ impl Daemon {
+             let targets = self.linked(&s, self.canvas.offset(s.focus().ws));
+             return self.place(&s, targets, vec![], None, None);
+         }
++        if let Some(rest) = line.strip_prefix("openwindow>>") {
++            return if self.cfg.place && self.drag.is_none() { self.open(rest.split(',').next().unwrap_or("")) } else { Ok(()) };
++        }
+         let Some(addr) = line.strip_prefix("activewindowv2>>").filter(|a| !a.is_empty()) else { return Ok(()) };
+         if !self.cfg.follow || self.drag.is_some() {
+             return Ok(());
+@@ -362,6 +366,37 @@ impl Daemon {
+         self.glide(&s, to, vec![], None)
+     }
+ 
++    /// A new window: put it as close to the middle of the focused monitor's view as it fits without
++    /// overlapping a window on any visible workspace; if that is off screen, the view follows it.
++    fn open(&mut self, addr: &str) -> io::Result<()> {
++        if addr.is_empty() {
++            return Ok(());
++        }
++        let addr = format!("0x{addr}");
++        let s = self.refresh()?;
++        let Some(me) = self.canvas.screen_rect(&addr) else { return Ok(()) }; // not floating, or fullscreen
++        let zoom = self.zoom(&s);
++        let a = s.anchor();
++        let c = s.focus().rect.center();
++        let mid = zoom.to_world((c.0 as f64, c.1 as f64), a, a);
++        let mid = (mid.0.round() as i32, mid.1.round() as i32);
++        let taken: Vec<Rect> = self.placed(&s).into_iter().filter(|(w, _)| *w != addr).map(|(_, r)| r).collect();
++        let (x, y) = nearest_free(mid, (me.w, me.h), &taken, self.cfg.gap);
++        if (x, y) != (me.x, me.y) {
++            self.hypr.batch(&[move_expr(&addr, x, y)])?;
++        }
++        let s = self.refresh()?;
++        let Some(screen) = self.canvas.screen_rect(&addr) else { return Ok(()) };
++        let shown: i64 = s.viewports(self.zoom(&s)).iter().map(|v| screen.overlap_area(v)).sum();
++        if shown * 2 >= screen.area() {
++            return Ok(());
++        }
++        let Some(rect) = self.placed(&s).into_iter().find(|(w, _)| *w == addr).map(|(_, r)| r) else { return Ok(()) };
++        let to = self.offset_to_center(&s, &rect);
++        self.remember(&s);
++        self.glide(&s, to, vec![], None)
++    }
++
+     /// One drag frame. A failure ends the drag so a broken socket cannot spam errors at 60 Hz.
+     pub fn tick(&mut self) -> io::Result<()> {
+         let Some(mut d) = self.drag.take() else { return Ok(()) };
+diff --git a/src/lib.rs b/src/lib.rs
+index 3ffa36b..192be25 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,5 +6,6 @@ pub mod ipc;
+ pub mod json;
+ pub mod model;
+ pub mod nav;
++pub mod place;
+ mod server;
+ pub mod zoom;
+diff --git a/src/place.rs b/src/place.rs
+new file mode 100644
+index 0000000..02f407b
+--- /dev/null
++++ b/src/place.rs
+@@ -0,0 +1,75 @@
++//! Where a new window opens: as close to the middle of the view as it can get without overlapping another window.
++
++use crate::model::Rect;
++
++/// Top-left corner for a window of `size` whose middle wants to be at `center`. Other windows (`taken`) are
++/// kept `gap` px away. The nearest free spot either is the wanted one or touches a taken window's side with
++/// one or both edges, so every combination of those x and y values is tried and the closest free one wins.
++pub fn nearest_free(center: (i32, i32), size: (i32, i32), taken: &[Rect], gap: i32) -> (i32, i32) {
++    let (w, h) = size;
++    let want = (center.0 - w / 2, center.1 - h / 2);
++    let grown: Vec<Rect> = taken.iter().map(|r| Rect::new(r.x - gap, r.y - gap, r.w + 2 * gap, r.h + 2 * gap)).collect();
++    let free = |x: i32, y: i32| !grown.iter().any(|r| x < r.right() && x + w > r.x && y < r.bottom() && y + h > r.y);
++    if free(want.0, want.1) {
++        return want;
++    }
++    let mut xs = vec![want.0];
++    let mut ys = vec![want.1];
++    for r in &grown {
++        xs.extend([r.right(), r.x - w]);
++        ys.extend([r.bottom(), r.y - h]);
++    }
++    let dist = |x: i32, y: i32| {
++        let (dx, dy) = ((x - want.0) as i64, (y - want.1) as i64);
++        dx * dx + dy * dy
++    };
++    let mut best: Option<(i64, (i32, i32))> = None;
++    for &x in &xs {
++        for &y in &ys {
++            let d = dist(x, y);
++            if best.is_some_and(|(b, _)| d >= b) || !free(x, y) {
++                continue;
++            }
++            best = Some((d, (x, y)));
++        }
++    }
++    best.map_or(want, |(_, p)| p)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn empty_desktop_uses_the_middle() {
++        assert_eq!(nearest_free((960, 540), (800, 600), &[], 4), (560, 240));
++    }
++
++    #[test]
++    fn taken_middle_moves_to_the_closest_free_side() {
++        // a wide window fills the middle row; above or below it is much closer than past its ends
++        let taken = [Rect::new(360, 390, 1200, 300)];
++        let (x, y) = nearest_free((960, 540), (400, 300), &taken, 4);
++        assert_eq!(x, 760);
++        assert!(y == 390 - 4 - 300 || y == 390 + 300 + 4, "y = {y}");
++    }
++
++    #[test]
++    fn a_wide_window_goes_above_or_below() {
++        // a tall narrow free column is far from the middle; going below the taken window is closer
++        let taken = [Rect::new(0, 400, 1920, 200)];
++        let (x, y) = nearest_free((960, 500), (1600, 300), &taken, 4);
++        assert_eq!(x, 160);
++        assert!(y == 604 || y == 400 - 4 - 300, "y = {y}");
++    }
++
++    #[test]
++    fn never_overlaps() {
++        let taken = [Rect::new(500, 200, 900, 700), Rect::new(1404, 200, 400, 700), Rect::new(100, 200, 396, 700)];
++        let (x, y) = nearest_free((960, 540), (600, 400), &taken, 4);
++        let me = Rect::new(x, y, 600, 400);
++        for t in &taken {
++            assert!(!me.intersects(&Rect::new(t.x - 4, t.y - 4, t.w + 8, t.h + 8)), "{me:?} overlaps {t:?}");
++        }
++    }
++}
+-- 
+2.56.1
+

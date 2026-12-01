@@ -1,0 +1,74 @@
+# Arch packages for hyprland-config (setup.sh installs these). One per line.
+
+# desktop
+hyprland
+xdg-desktop-portal-hyprland
+xdg-desktop-portal-gtk
+quickshell
+qt6-wayland
+qt5-wayland
+qt6-svg
+qt6-imageformats
+polkit
+
+# what the shell runs
+grim
+slurp
+wl-clipboard
+cliphist
+satty
+gpu-screen-recorder
+hyprsunset
+libqalculate
+jq
+python
+python-pillow
+imagemagick
+libnotify
+xdg-utils
+util-linux
+
+# sound, bluetooth, network, laptop keys
+pipewire
+pipewire-alsa
+pipewire-pulse
+pipewire-jack
+wireplumber
+libpulse
+playerctl
+brightnessctl
+bluez
+bluez-utils
+blueman
+nm-connection-editor
+
+# apps
+kitty
+firefox
+nautilus
+gvfs
+btop
+nvtop
+mission-center
+
+# terminal
+fish
+fzf
+eza
+fastfetch
+zoxide
+rsync
+git
+lazygit
+
+# looks
+adw-gtk-theme
+papirus-icon-theme
+ttf-jetbrains-mono-nerd
+noto-fonts
+noto-fonts-cjk
+noto-fonts-emoji
+
+# building hypr-canvas
+base-devel
+rust

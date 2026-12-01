@@ -1,0 +1,92 @@
+From 9d8b20a50096f601bd5d68ea67506040af1b57d9 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:35:30 +0100
+Subject: [PATCH 3/8] plugin: resize by dragging the visible edge of a zoomed
+ window
+
+---
+ plugin/main.cpp | 47 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 1d65852..0d34242 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -19,6 +19,10 @@
+ #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+ #include <hyprland/src/output/Monitor.hpp>
+ #include <hyprland/src/workspace/HLWorkspace.hpp>
++#include <hyprland/src/managers/input/InputManager.hpp>
++#include <hyprland/src/layout/LayoutManager.hpp>
++#include <hyprland/src/desktop/state/ViewState.hpp>
++#include <linux/input-event-codes.h>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -253,6 +257,46 @@ static void hkDragMove(void* thisptr, const Vector2D& mousePos) {
+     orig(thisptr, mousePos);
+ }
+ 
++using FMouseDown = void (*)(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer);
++static CFunctionHook* g_hookMouseDown = nullptr;
++static bool           g_zoomResize    = false;
++
++// resize_on_border tests the cursor against the unscaled window box, so on a zoomed workspace the edge you see
++// is not the edge Hyprland grabs. Find the window whose border (+ grab area) is under the cursor in canvas space
++// and start the same resize Hyprland would; the mouseMove hook then scales the motion.
++static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer) {
++    auto orig = (FMouseDown)g_hookMouseDown->m_original;
++    if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_RELEASED && g_zoomResize) {
++        g_zoomResize = false;
++        g_layoutManager->endDragTarget();
++        return;
++    }
++    if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_PRESSED && g_pInputManager) {
++        if (auto z = focusedZoom()) {
++            const Vector2D mouse = g_pInputManager->getMouseCoordsInternal();
++            const Vector2D inv   = z->center + (mouse - z->center) / z->factor;
++            auto           w     = Desktop::viewState()->hitTest().windowAt(
++                mouse, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
++            if (w && w->isFloating() && zoomOf(w)) {
++                const CBox box = w->getWindowMainSurfaceBox();
++                if (!box.containsPoint(inv)) {
++                    uint8_t corner = Layout::CORNER_NONE;
++                    if (inv.x < box.x) corner |= Layout::CORNER_LEFT;
++                    else if (inv.x > box.x + box.w) corner |= Layout::CORNER_RIGHT;
++                    if (inv.y < box.y) corner |= Layout::CORNER_TOP;
++                    else if (inv.y > box.y + box.h) corner |= Layout::CORNER_BOTTOM;
++                    if (corner != Layout::CORNER_NONE) {
++                        g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_RESIZE, (Layout::eRectCorner)corner);
++                        g_zoomResize = true;
++                        return;
++                    }
++                }
++            }
++        }
++    }
++    orig(thisptr, e, pointer);
++}
++
+ static CFunctionHook* hookSymbol(const char* symbol, void* hook) {
+     void* fn = dlsym(RTLD_DEFAULT, symbol);
+     auto  h  = fn ? HyprlandAPI::createFunctionHook(PHANDLE, fn, hook) : nullptr;
+@@ -399,6 +443,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_hookRenderMonitor = hookSymbol("_ZN6Render13IHyprRenderer13renderMonitorEN9Hyprutils6Memory14CSharedPointerIN7Monitor8CMonitorEEEb", (void*)&hkRenderMonitor);
+ 
+     g_hookDragMove = hookSymbol("_ZN6Layout13Supplementary20CDragStateController9mouseMoveERKN9Hyprutils4Math8Vector2DE", (void*)&hkDragMove);
++    g_hookMouseDown = hookSymbol("_ZN13CInputManager22processMouseDownNormalERKN8IPointer12SButtonEventEN9Hyprutils6Memory14CSharedPointerIS0_EE", (void*)&hkMouseDown);
+ 
+     return {"hypr-canvas-plugin", "Canvas zoom rendering and hit-testing plugin for hypr-canvas", "hypr-canvas", "1.0.0"};
+ }
+@@ -413,7 +458,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+         g_hookWindowSurfaceAt = nullptr;
+     }
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+-                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor}) {
++                       &g_hookDamageSurface, &g_hookDragMove, &g_hookRenderMonitor, &g_hookMouseDown}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+-- 
+2.56.1
+

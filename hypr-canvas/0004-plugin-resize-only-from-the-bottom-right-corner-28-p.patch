@@ -1,0 +1,92 @@
+From 2069842b0b5261b513384db4d191fb5ab33fad0d Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 15:43:11 +0100
+Subject: [PATCH 4/8] plugin: resize only from the bottom-right corner (28 px
+ out, 14 px in, any zoom)
+
+---
+ plugin/main.cpp | 61 ++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 38 insertions(+), 23 deletions(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 0d34242..43a46ec 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -261,9 +261,29 @@ using FMouseDown = void (*)(void* thisptr, const IPointer::SButtonEvent& e, SP<I
+ static CFunctionHook* g_hookMouseDown = nullptr;
+ static bool           g_zoomResize    = false;
+ 
+-// resize_on_border tests the cursor against the unscaled window box, so on a zoomed workspace the edge you see
+-// is not the edge Hyprland grabs. Find the window whose border (+ grab area) is under the cursor in canvas space
+-// and start the same resize Hyprland would; the mouseMove hook then scales the motion.
++// Windows resize only from their bottom-right corner: a square that reaches CORNER_OUT px outside the corner and
++// CORNER_IN px inside it, measured on screen, so it is the same size at any zoom. (Hyprland's resize_on_border is
++// off: it grabs every edge, and on a zoomed workspace it tests the unzoomed box.) The mouseMove hook scales the motion.
++static constexpr double CORNER_OUT = 28.0;
++static constexpr double CORNER_IN  = 14.0;
++
++static CBox screenBox(const PHLWINDOW& w) {
++    CBox b = w->getWindowMainSurfaceBox();
++    if (auto z = zoomOf(w)) {
++        b.x = z->center.x + (b.x - z->center.x) * z->factor;
++        b.y = z->center.y + (b.y - z->center.y) * z->factor;
++        b.w *= z->factor;
++        b.h *= z->factor;
++    }
++    return b;
++}
++
++static bool inCorner(const PHLWINDOW& w, const Vector2D& m) {
++    const CBox   b  = screenBox(w);
++    const double cx = b.x + b.w, cy = b.y + b.h;
++    return m.x >= cx - CORNER_IN && m.x <= cx + CORNER_OUT && m.y >= cy - CORNER_IN && m.y <= cy + CORNER_OUT;
++}
++
+ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPointer> pointer) {
+     auto orig = (FMouseDown)g_hookMouseDown->m_original;
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_RELEASED && g_zoomResize) {
+@@ -272,26 +292,21 @@ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPoin
+         return;
+     }
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_PRESSED && g_pInputManager) {
+-        if (auto z = focusedZoom()) {
+-            const Vector2D mouse = g_pInputManager->getMouseCoordsInternal();
+-            const Vector2D inv   = z->center + (mouse - z->center) / z->factor;
+-            auto           w     = Desktop::viewState()->hitTest().windowAt(
+-                mouse, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
+-            if (w && w->isFloating() && zoomOf(w)) {
+-                const CBox box = w->getWindowMainSurfaceBox();
+-                if (!box.containsPoint(inv)) {
+-                    uint8_t corner = Layout::CORNER_NONE;
+-                    if (inv.x < box.x) corner |= Layout::CORNER_LEFT;
+-                    else if (inv.x > box.x + box.w) corner |= Layout::CORNER_RIGHT;
+-                    if (inv.y < box.y) corner |= Layout::CORNER_TOP;
+-                    else if (inv.y > box.y + box.h) corner |= Layout::CORNER_BOTTOM;
+-                    if (corner != Layout::CORNER_NONE) {
+-                        g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_RESIZE, (Layout::eRectCorner)corner);
+-                        g_zoomResize = true;
+-                        return;
+-                    }
+-                }
+-            }
++        const Vector2D mouse = g_pInputManager->getMouseCoordsInternal();
++        // the window whose content is under the cursor keeps the click, unless it is in that window's own corner
++        auto      top = Desktop::viewState()->hitTest().windowAt(mouse, Desktop::View::ALLOW_FLOATING);
++        PHLWINDOW pick;
++        if (top && top->isFloating() && inCorner(top, mouse))
++            pick = top;
++        else if (!top || !screenBox(top).containsPoint(mouse)) {
++            for (auto const& w : Desktop::windowState()->windows())
++                if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && inCorner(w, mouse))
++                    pick = w; // later in the list = drawn on top
++        }
++        if (pick) {
++            g_layoutManager->beginDragTarget(pick->layoutTarget(), MBIND_RESIZE, Layout::CORNER_BOTTOMRIGHT);
++            g_zoomResize = true;
++            return;
+         }
+     }
+     orig(thisptr, e, pointer);
+-- 
+2.56.1
+

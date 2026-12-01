@@ -1,0 +1,402 @@
+From 345e1ca82e5a662493c4e5629e3d3d7bac64fa12 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Sun, 29 Nov 2026 22:22:48 +0100
+Subject: [PATCH] zoom only while Super is held: letting go puts every zoomed
+ monitor back to 1x, keeping what is under the cursor
+
+The plugin watches key releases and, once Super is no longer held while a monitor is zoomed, runs
+`hypr-canvas release` (HYPR_CANVAS overrides the command). The zoom call names its workspace, so a
+monitor the cursor is not on can be reset too. Test: tests/plugin/release.sh.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugin/main.cpp         | 43 +++++++++++++++++++++++++++---
+ src/control.rs          |  4 +++
+ src/daemon.rs           | 17 +++++++++++-
+ src/ipc.rs              |  7 ++---
+ src/main.rs             |  2 +-
+ src/zoom.rs             | 23 ++++++++++++++++
+ tests/common/mod.rs     |  2 ++
+ tests/plugin/release.sh | 59 +++++++++++++++++++++++++++++++++++++++++
+ tests/split_ipc.rs      | 23 +++++++++++++++-
+ tests/zoom_ipc.rs       |  4 +--
+ 10 files changed, 173 insertions(+), 11 deletions(-)
+ create mode 100755 tests/plugin/release.sh
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 13e0a55..1b81148 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -21,6 +21,7 @@
+ #include <hyprland/src/output/Monitor.hpp>
+ #include <hyprland/src/workspace/HLWorkspace.hpp>
+ #include <hyprland/src/managers/input/InputManager.hpp>
++#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
+ #include <hyprland/src/layout/LayoutManager.hpp>
+ #include <hyprland/src/desktop/state/ViewState.hpp>
+ #include <linux/input-event-codes.h>
+@@ -178,6 +179,7 @@ static void setZoom(const PHLWORKSPACE& ws, float factor, const Vector2D& center
+ }
+ 
+ static CHyprSignalListener g_renderStageListener;
++static CHyprSignalListener g_keyListener;
+ static CFunctionHook* g_hookWindowAt = nullptr;
+ static CFunctionHook* g_hookWindowSurfaceAt = nullptr;
+ static CFunctionHook* g_hookSurfaceBox = nullptr;
+@@ -499,6 +501,19 @@ static void damageAllMonitors() {
+     }
+ }
+ 
++// Super is up and a monitor is zoomed: tell the daemon (`hypr-canvas release`), which owns the zoom.
++static void releaseIfSuperUp() {
++    if (!g_pInputManager || (g_pInputManager->getModsFromAllKBs() & Input::HL_MODIFIER_META))
++        return;
++    if (std::ranges::none_of(g_zooms, [](const SZoom& z) { return z.ws && z.to != 1.0f; }))
++        return;
++    // HYPR_CANVAS overrides the command (tests run their own daemon); it is a shell command line
++    const char* bin  = getenv("HYPR_CANVAS");
++    const char* home = getenv("HOME");
++    const auto  cmd  = bin ? std::string(bin) : std::format("{}/.local/bin/hypr-canvas", home ? home : "");
++    HyprlandAPI::invokeHyprctlCommand("dispatch", std::format("hl.dsp.exec_cmd([[{} release]])", cmd));
++}
++
+ APICALL EXPORT std::string PLUGIN_API_VERSION() {
+     return HYPRLAND_API_VERSION;
+ }
+@@ -519,9 +534,17 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     HyprlandAPI::addLuaFunction(PHANDLE, "canvas", "zoom", [](lua_State* L) -> int {
+         const double factor = luaL_checknumber(L, 1);
+         const Vector2D center = {luaL_checknumber(L, 2), luaL_checknumber(L, 3)};
+-        auto mon = Desktop::focusState()->monitor();
+-        if (mon)
+-            setZoom(mon->m_activeWorkspace, factor > 0.001 ? (float)factor : 1.0f, center);
++        // optional 4th argument: the workspace to zoom (a monitor the cursor is not on); else the focused monitor's
++        PHLWORKSPACE ws;
++        if (lua_gettop(L) >= 4 && lua_isnumber(L, 4)) {
++            const auto id = (Workspace::WorkspaceIDContainer)lua_tointeger(L, 4);
++            for (auto const& m : State::monitorState()->monitors())
++                if (m && m->m_activeWorkspace && m->m_activeWorkspace->numberedID() == id)
++                    ws = m->m_activeWorkspace;
++        } else if (auto mon = Desktop::focusState()->monitor())
++            ws = mon->m_activeWorkspace;
++        if (ws)
++            setZoom(ws, factor > 0.001 ? (float)factor : 1.0f, center);
+         damageAllMonitors();
+         return 0;
+     });
+@@ -538,6 +561,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+         return 0;
+     });
+ 
++    // The zoom only lasts while Super is held: letting go of it while any monitor is zoomed tells the daemon,
++    // which puts every monitor back to 1x and keeps what is under the cursor under it. (A release bind on a
++    // modifier did not fire on the real keyboard for Alt, so this watches the keys and the modifier state.)
++    g_keyListener = Event::bus()->m_events.input.keyboard.key.listen([](IKeyboard::SKeyEvent e, Event::SCallbackInfo&) {
++        // Any key going up, then (once Hyprland has updated the modifiers) is Super still held? Checking the
++        // modifier instead of the keycode also covers a key remapped to Super.
++        if (e.state != WL_KEYBOARD_KEY_STATE_RELEASED || !g_pEventLoopManager)
++            return;
++        if (std::ranges::none_of(g_zooms, [](const SZoom& z) { return z.ws && z.to != 1.0f; }))
++            return;
++        g_pEventLoopManager->doLater([] { releaseIfSuperUp(); });
++    });
++
+     HyprlandAPI::addLuaFunction(PHANDLE, "canvas", "version", [](lua_State* L) -> int {
+         lua_pushstring(L, "hypr-canvas-plugin 1.0.0 (" GIT_COMMIT_HASH ")");
+         return 1;
+@@ -652,6 +688,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+         }
+     }
+     g_renderStageListener.reset();
++    g_keyListener.reset();
+     g_zooms.clear();
+     g_exempt.clear();
+ }
+diff --git a/src/control.rs b/src/control.rs
+index 8f39854..2ed7306 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -28,6 +28,8 @@ pub enum Cmd {
+     Center,
+     Home,
+     Zoom(Action),
++    /// Super was let go: every zoomed monitor back to 1x, what is under the cursor stays under it.
++    Release,
+     Back,
+     DragStart(DragMode),
+     DragEnd,
+@@ -60,6 +62,7 @@ pub fn parse(line: &str) -> Result<Cmd, String> {
+             Some("full") => Ok(Cmd::Fullscreen(FullMode::Full)),
+             _ => Err("fullscreen needs near|full".into()),
+         },
++        "release" => Ok(Cmd::Release),
+         "home" => Ok(Cmd::Home),
+         "back" => Ok(Cmd::Back),
+         "drag-start" => match arg {
+@@ -113,6 +116,7 @@ mod tests {
+         assert!(parse("pan sideways").is_err());
+         assert!(parse("").is_err());
+         assert!(parse("explode").is_err());
++        assert_eq!(parse("release"), Ok(Cmd::Release));
+         assert_eq!(parse("zoom set 0.5"), Ok(Cmd::Zoom(Action::Set(0.5))));
+         for invalid in ["zoom", "zoom reset extra", "zoom set NaN", "zoom set inf", "zoom set"] {
+             assert!(parse(invalid).is_err());
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 7e03746..226535a 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -133,7 +133,7 @@ impl Daemon {
+         if requested.is_none() {
+             return self.hypr.batch(&exprs);
+         }
+-        exprs.push(zoom_expr(zoom.0, anchor.0, anchor.1));
++        exprs.push(zoom_expr(zoom.0, anchor.0, anchor.1, ws));
+         let result = self.hypr.batch(&exprs);
+         if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Unsupported) {
+             self.canvas.clear_zoom();
+@@ -177,6 +177,21 @@ impl Daemon {
+                 self.place(&s, off, vec![], None, Some(zoom))?;
+                 ok()
+             }
++            (Cmd::Release, Some(s)) => {
++                let cursor = self.cursor()?;
++                for v in s.views.clone() {
++                    let zoom = self.canvas.zoom(v.ws);
++                    if zoom.0 == 1.0 {
++                        continue;
++                    }
++                    let r = v.rect;
++                    let under = cursor.0 >= r.x && cursor.0 < r.right() && cursor.1 >= r.y && cursor.1 < r.bottom();
++                    let d = if under { zoom.release_shift(cursor, v.center) } else { (0, 0) };
++                    let off = self.canvas.offset(v.ws);
++                    self.place(&s.on(v.ws), (off.0 + d.0, off.1 + d.1), vec![], None, Some(Zoom::default()))?;
++                }
++                ok()
++            }
+             (Cmd::Pan(dir, px), Some(s)) => {
+                 let (vx, vy) = dir.vector();
+                 let step = self.zoom(&s).distance(px.unwrap_or(self.cfg.step));
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 69b3cab..2fb8302 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -90,8 +90,9 @@ pub fn move_expr(addr: &str, x: i32, y: i32) -> String {
+ }
+ 
+ /// Plugin functions live under hl.plugin; /dispatch only accepts a dispatcher or a Lua function.
+-pub fn zoom_expr(factor: f64, cx: i32, cy: i32) -> String {
+-    format!("function() {ZOOM_CALL}({factor}, {cx}, {cy}) end")
++/// `ws` names the workspace to zoom (a plugin without that argument zooms the focused monitor).
++pub fn zoom_expr(factor: f64, cx: i32, cy: i32, ws: i64) -> String {
++    format!("function() {ZOOM_CALL}({factor}, {cx}, {cy}, {ws}) end")
+ }
+ 
+ /// Draws one window at 1x whatever its monitor's zoom is (or ends that). Nothing without a plugin that can.
+@@ -128,7 +129,7 @@ mod tests {
+ 
+     #[test]
+     fn zoom_failure_is_attributed_to_its_own_batch_entry() {
+-        let batch = [move_expr("0x1", 0, 0), zoom_expr(1.0, 100, 100)];
++        let batch = [move_expr("0x1", 0, 0), zoom_expr(1.0, 100, 100, 1)];
+         assert_eq!(check_batch(&batch, "ok\n\n\nattempt to index a nil value (field 'canvas')").unwrap_err().to_string(), "zoom: plugin canvas not loaded");
+         assert_eq!(check_batch(&batch, "attempt to index a nil value\n\n\nok").unwrap_err().to_string(), "attempt to index a nil value");
+         assert!(check_batch(&batch, "ok").is_err());
+diff --git a/src/main.rs b/src/main.rs
+index 18f72c2..2a8e8f6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,6 +1,6 @@
+ use hypr_canvas::{control, daemon};
+ 
+-const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full\n       hypr-canvas drag-start pan|edge | drag-end";
++const USAGE: &str = "usage: hypr-canvas daemon\n       hypr-canvas pan|look|move left|right|up|down [px]\n       hypr-canvas zoom in|out|set <factor>|reset | release\n       hypr-canvas center|home|back|status|windows|quit\n       hypr-canvas fullscreen near|full\n       hypr-canvas drag-start pan|edge | drag-end";
+ 
+ fn main() {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+diff --git a/src/zoom.rs b/src/zoom.rs
+index a9d46ed..56b19cf 100644
+--- a/src/zoom.rs
++++ b/src/zoom.rs
+@@ -34,6 +34,13 @@ impl Zoom {
+         Self(factor.clamp(cfg.zoom_min, cfg.zoom_max))
+     }
+ 
++    /// How far the camera moves when this zoom (anchored at `center`) goes back to 1x, so the point under
++    /// `cursor` stays under it.
++    pub fn release_shift(self, cursor: (i32, i32), center: (i32, i32)) -> (i32, i32) {
++        let k = 1.0 / self.0 - 1.0;
++        (((cursor.0 - center.0) as f64 * k).round() as i32, ((cursor.1 - center.1) as f64 * k).round() as i32)
++    }
++
+     pub fn distance(self, pixels: i32) -> i32 {
+         (pixels as f64 / self.0).round() as i32
+     }
+@@ -104,6 +111,22 @@ mod tests {
+         assert_eq!((z.distance(400), z.distance(240)), (320, 192));
+     }
+ 
++    // Letting go of Super returns to 1x; the camera moves by this so what is under the cursor stays there.
++    #[test]
++    fn release_keeps_the_point_under_the_cursor() {
++        let c = (960, 540);
++        assert_eq!(Zoom(1.0).release_shift((100, 100), c), (0, 0));
++        assert_eq!(Zoom(2.0).release_shift(c, c), (0, 0));
++        // at 0.5 the cursor 200 px right of the middle points at what sits 400 px right of it at 1x
++        for z in [0.5, 0.8, 1.25, 2.0] {
++            let (cursor, camera) = ((1160, 340), (100, 60));
++            let world = Zoom(z).to_world((cursor.0 as f64, cursor.1 as f64), camera, c);
++            let d = Zoom(z).release_shift(cursor, c);
++            let after = Zoom(1.0).to_screen(world, (camera.0 + d.0, camera.1 + d.1), c);
++            assert!((after.0 - cursor.0 as f64).abs() <= 0.5 && (after.1 - cursor.1 as f64).abs() <= 0.5, "{z}: {after:?}");
++        }
++    }
++
+     // Zooming out past the 0.25 limit clamps the factor off the step grid; zooming back in must still land on
+     // exactly 1x (0.95 or 1.19 resamples every window and makes the whole screen look soft).
+     #[test]
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+index 538f4b6..f001b29 100644
+--- a/tests/common/mod.rs
++++ b/tests/common/mod.rs
+@@ -26,6 +26,7 @@ pub struct State {
+     pub focused: i64,
+     pub monitors: i64,
+     pub batches: Vec<String>,
++    pub cursor: (i32, i32),
+ }
+ 
+ pub struct Fake {
+@@ -68,6 +69,7 @@ pub fn fake(name: &str) -> Fake {
+             let reply = match request.as_str() {
+                 "j/monitors" => monitors(&s),
+                 "j/clients" => format!("[{}]", s.clients.iter().map(client).collect::<Vec<_>>().join(",")),
++                "j/cursorpos" => format!(r#"{{"x":{},"y":{}}}"#, s.cursor.0, s.cursor.1),
+                 "j/activewindow" => s.clients.iter().find(|c| c.addr == s.active).map_or("{}".into(), client),
+                 _ => {
+                     s.batches.push(request.clone());
+diff --git a/tests/plugin/release.sh b/tests/plugin/release.sh
+new file mode 100755
+index 0000000..a252353
+--- /dev/null
++++ b/tests/plugin/release.sh
+@@ -0,0 +1,59 @@
++#!/usr/bin/env bash
++# Super release ends the zoom: in a nested Hyprland, zoom out with the real daemon, let go of Super (wtype),
++# and check the daemon is back at 1x with the window under the cursor where it was.
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "", mode = "1600x900@60", position = "0x0", scale = 1 })
++hl.config({ animations = { enabled = false }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true } })
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++cleanup() { [ -n "${DPID:-}" ] && kill $DPID 2>/dev/null; pkill -f "kitty --class tR" 2>/dev/null; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc plugin load "$SO" >/dev/null
++WAYLAND_DISPLAY=$ND kitty --class tR -o confirm_os_window_close=0 >/dev/null 2>&1 &
++for _ in $(seq 40); do hc clients -j | grep -q '"tR"' && break; sleep 0.25; done
++cv daemon >"$TMP/daemon.log" 2>&1 & DPID=$!
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++
++WAYLAND_DISPLAY=$ND wtype -P Super_L -p Super_L; sleep 0.5
++assert "Super release at 1x changes nothing" "$(cv status | grep -q 'offset=0,0.*zoom=1' && echo ok || cv status)"
++cv zoom set 0.5 >/dev/null; sleep 0.3
++# another key let go while Super is still held keeps the zoom; letting go of Super then ends it
++hc dispatch 'hl.dsp.cursor.move({ x = 800, y = 450 })' >/dev/null  # the middle: no shift
++WAYLAND_DISPLAY=$ND wtype -M logo -P Super_L -k a -s 1200 -m logo -p Super_L & WT=$!  # a real Super release: key up and modifier off together
++sleep 0.7
++assert "other key up, Super held: still zoomed" "$(cv status | grep -q 'zoom=0.5' && echo ok || cv status)"
++wait $WT; sleep 0.6
++assert "then Super up: back to 1x" "$(cv status | grep -qE 'zoom=1( |$)' && echo ok || cv status)"
++cv zoom set 0.5 >/dev/null; sleep 0.3
++assert "zoomed out" "$(cv status | grep -q 'zoom=0.5' && echo ok || cv status)"
++hc dispatch 'hl.dsp.cursor.move({ x = 1000, y = 450 })' >/dev/null
++if [ -n "${MANUAL:-}" ]; then hc dispatch "hl.dsp.exec_cmd([[$HYPR_CANVAS release]])"; else WAYLAND_DISPLAY=$ND wtype -M logo -P Super_L -m logo -p Super_L; fi; sleep 0.8
++st=$(cv status)
++# middle 800,450 (no bar); cursor 200 px right of it at 0.5 -> camera moves 200 px right
++assert "Super release: back to 1x" "$(echo "$st" | grep -qE 'zoom=1( |$)' && echo ok || echo "$st")"
++assert "Super release: point under the cursor kept" "$(echo "$st" | grep -q 'offset=200,0' && echo ok || echo "$st")"
++exit $fail
+diff --git a/tests/split_ipc.rs b/tests/split_ipc.rs
+index bd2c1a1..fa06bc7 100644
+--- a/tests/split_ipc.rs
++++ b/tests/split_ipc.rs
+@@ -24,7 +24,7 @@ fn zoom_is_per_monitor_around_that_monitors_middle() {
+     f.focus(2, "0xb");
+     f.run("zoom set 0.5");
+     let sent = f.sent();
+-    assert!(sent.contains("canvas.zoom(0.5, 1500, 400)") && !sent.contains("zoom_all"), "{sent}");
++    assert!(sent.contains("canvas.zoom(0.5, 1500, 400, 2)") && !sent.contains("zoom_all"), "{sent}");
+     f.focus(1, "0xa");
+     assert!(f.run("status").contains("zoom=1"));
+     f.daemon.on_event("focusedmon>>HEADLESS-2,2").unwrap();
+@@ -65,3 +65,24 @@ fn focusing_an_off_screen_window_pans_its_own_monitor() {
+     assert!(sent.contains(r#"move({ window = "address:0xb", x = 1300, y = 250"#), "{sent}");
+     assert!(!sent.contains("0xa"), "{sent}");
+ }
++
++#[test]
++fn letting_go_of_super_puts_every_zoomed_monitor_back_to_1x_keeping_the_point_under_the_cursor() {
++    let mut f = two("release");
++    f.run("zoom set 0.5"); // monitor 1, middle 500,400
++    f.focus(2, "0xb");
++    f.run("zoom set 0.5");
++    f.focus(1, "0xa");
++    f.state.lock().unwrap().cursor = (700, 400); // 200 px right of monitor 1's middle
++    f.sent();
++    f.run("release");
++    let sent = f.sent();
++    // at 0.5 the cursor points 400 px right of the middle; at 1x that point is under the cursor again
++    assert!(sent.contains(r#"move({ window = "address:0xa", x = 0, y = 200"#), "{sent}");
++    assert!(sent.contains("canvas.zoom(1, 500, 400, 1)"), "{sent}");
++    // the other monitor goes back around its middle, its window stays
++    assert!(sent.contains("canvas.zoom(1, 1500, 400, 2)") && !sent.contains("0xb"), "{sent}");
++    assert!(f.run("status").contains("zoom=1"));
++    f.run("release");
++    assert_eq!(f.sent(), "", "nothing zoomed, nothing sent");
++}
+diff --git a/tests/zoom_ipc.rs b/tests/zoom_ipc.rs
+index ba210ef..9eca300 100644
+--- a/tests/zoom_ipc.rs
++++ b/tests/zoom_ipc.rs
+@@ -33,13 +33,13 @@ fn parked_window_moves_before_zoom_dispatch_and_missing_plugin_does_not_break_pa
+         frame(
+             monitor,
+             client,
+-            r#"/dispatch hl.dsp.window.move({ window = "address:0xa", x = 1400, y = 100, relative = false });/dispatch function() hl.plugin.canvas.zoom(0.5, 600, 400) end"#,
++            r#"/dispatch hl.dsp.window.move({ window = "address:0xa", x = 1400, y = 100, relative = false });/dispatch function() hl.plugin.canvas.zoom(0.5, 600, 400, 1) end"#,
+             "ok\n\n\nok",
+         );
+         frame(
+             monitor,
+             &placed,
+-            "/dispatch function() hl.plugin.canvas.zoom(1, 600, 400) end",
++            "/dispatch function() hl.plugin.canvas.zoom(1, 600, 400, 1) end",
+             "attempt to index a nil value (field 'canvas')",
+         );
+         frame(monitor, &placed, "", "");
+-- 
+2.56.1
+

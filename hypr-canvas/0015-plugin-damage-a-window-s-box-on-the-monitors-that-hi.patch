@@ -1,0 +1,82 @@
+From b8bd91cbe8d3d577d179e13174cffde98525ae65 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Mon, 30 Nov 2026 16:58:52 +0100
+Subject: [PATCH] plugin: damage a window's box on the monitors that hide it,
+ so dragging across or panning over the edge leaves no ghost and no flicker
+
+Hyprland's damageWindow only damages monitors where shouldRenderWindow is true, and the plugin answers false on
+every monitor a window does not belong to. The spot a window had just been drawn on was never repainted, and the
+leftover showed as a ghost that flickered as the swapchain buffers alternated. Headless outputs repaint fully,
+so only real monitors showed it (seen in a recording of the Arch PC, 2026-11-30).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ plugin/main.cpp          | 27 +++++++++++++++++++++++++--
+ tests/plugin/monitors.sh |  2 ++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 1b81148..979941e 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -334,10 +334,30 @@ static void damageDrawn(const PHLWINDOW& w) {
+     g_pHyprRenderer->damageBox(CBox{z->center.x + (b.x - z->center.x) * z->factor, z->center.y + (b.y - z->center.y) * z->factor, b.w * z->factor, b.h * z->factor});
+ }
+ 
++// Hyprland damages a window only on monitors where shouldRenderWindow says it is drawn, and hkShouldRender says
++// no on every monitor the window does not belong to. So when a window turns foreign there (dragged across, or
++// panned over the edge) the spot it was drawn on is never repainted: a ghost, flickering as the swapchain's
++// buffers alternate. Damage the window's box on those monitors too; the repaint then draws what is beneath it.
++static void damageForeign(const PHLWINDOW& w) {
++    if (!w->isFloating() || !State::monitorState())
++        return;
++    CBox box = w->getFullWindowBoundingBox();
++    box.translate(w->presentation().floatingOffset());
++    for (auto const& m : State::monitorState()->monitors()) {
++        if (!m || !foreign(w, m))
++            continue;
++        CBox b = {box.x - m->m_position.x, box.y - m->m_position.y, box.width, box.height};
++        b.scale(m->m_scale).round();
++        m->addDamage(b);
++    }
++}
++
+ static void hkDamageWindow(void* thisptr, PHLWINDOW window, bool forceFull) {
+     ((FDamageWindow)g_hookDamageWindow->m_original)(thisptr, window, forceFull);
+-    if (window)
++    if (window) {
+         damageDrawn(window);
++        damageForeign(window);
++    }
+ }
+ 
+ static void hkDamageSurface(void* thisptr, SP<CWLSurfaceResource> surface, double x, double y, double scale) {
+@@ -386,8 +406,11 @@ static void hkDragMove(void* thisptr, const Vector2D& mousePos) {
+             g_grabbed = t;
+         }
+         const auto to = monitorAt(mousePos);
+-        if (to && to->m_activeWorkspace && to != monitorOf(w))
++        if (to && to->m_activeWorkspace && to != monitorOf(w)) {
++            if (g_pHyprRenderer)
++                g_pHyprRenderer->damageWindow(w, true); // the monitor it leaves repaints where it was drawn
+             Desktop::globalWindowController()->moveWindowToWorkspace(w, to->m_activeWorkspace); // placed below
++        }
+         const Vector2D corner = unzoomed(mousePos, to) - *g_grab;
+         return orig(thisptr, drag.m_beginDragXY + (corner - drag.m_beginDragPositionXY));
+     }
+diff --git a/tests/plugin/monitors.sh b/tests/plugin/monitors.sh
+index 34c4120..9345ec9 100755
+--- a/tests/plugin/monitors.sh
++++ b/tests/plugin/monitors.sh
+@@ -125,6 +125,8 @@ print("ok" if not bad else f"border missing {bad}: window {ww}x{hh} at {rx0},{ry
+ # put the window back on monitor 1, focused
+ hc dispatch "hl.dsp.cursor.move({ x = 2000, y = 450 })" >/dev/null
+ for _ in $(seq 1 25); do ptr rel 0 0; done
++W1=$(hc monitors -j | jq -r --arg m "$M1" '.[] | select(.name==$m) | .activeWorkspace.id')
++hc dispatch "hl.dsp.window.move({ window = \"address:$A\", workspace = $W1, follow = false })" >/dev/null; sleep 0.2
+ hc dispatch "hl.dsp.window.move({ window = \"address:$A\", x = 1800, y = 300, relative = false })" >/dev/null
+ hc dispatch "hl.dsp.focus({ window = \"address:$A\" })" >/dev/null; sleep 0.5
+ echo "zoom test window: $(info)"
+-- 
+2.56.1
+
