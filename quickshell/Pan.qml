@@ -12,6 +12,10 @@ Singleton {
     // { "DP-1": { x, y, zoom } }
     property var views: ({})
     function of(name) { return views[name] || { x: 0, y: 0, zoom: 1 }; }
+    // true while updates come faster than every 70 ms: a drag of the desktop (hypr-canvas moves the windows
+    // with a short ease then), as opposed to one pan step that glides
+    property bool streaming: false
+    property double lastAt: 0
 
     function parse(line) {
         const out = {};
@@ -27,8 +31,16 @@ Singleton {
         id: proc
         running: true
         command: Desk.cmd.split(" ").concat(["watch"])
-        stdout: SplitParser { onRead: line => { if (line.indexOf("error") !== 0) root.views = root.parse(line); } }
+        stdout: SplitParser { onRead: line => {
+            if (line.indexOf("error") === 0) return;
+            const now = Date.now();
+            root.streaming = now - root.lastAt < 70;
+            root.lastAt = now;
+            root.views = root.parse(line);
+            quiet.restart();
+        } }
         onRunningChanged: if (!running) retry.start()
     }
+    Timer { id: quiet; interval: 140; onTriggered: root.streaming = false }
     Timer { id: retry; interval: 3000; onTriggered: proc.running = true }
 }

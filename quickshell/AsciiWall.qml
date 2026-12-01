@@ -27,8 +27,14 @@ Item {
     property real panX: view.x
     property real panY: view.y
     property real zoom: view.zoom
-    Behavior on panX { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
-    Behavior on panY { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+    // the same ease as the windows' glide (hc-glide, 0.22 1 0.36 1, 360 ms; 120 ms while dragging the desktop),
+    // so the wallpaper and the windows arrive together
+    readonly property int glide: Pan.streaming ? 120 : 360
+    readonly property var glideCurve: [0.22, 1, 0.36, 1, 1, 1]
+    Behavior on panX { NumberAnimation { duration: root.glide; easing.type: Easing.BezierSpline; easing.bezierCurve: root.glideCurve } }
+    Behavior on panY { NumberAnimation { duration: root.glide; easing.type: Easing.BezierSpline; easing.bezierCurve: root.glideCurve } }
+    // still: whole pixels, so the glyphs stay sharp. Moving: exact, so the slow quarter-speed motion has no 1 px steps
+    readonly property bool still: panX === view.x && panY === view.y
     Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
 
     // animation: frames are stacked down the glyph texture
@@ -68,8 +74,9 @@ Item {
         property vector2d grid: Qt.vector2d(root.meta ? root.meta.cols : 1, root.meta ? root.meta.rows : 1)
         property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
         property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
-        // whole pixels at rest, so the glyphs stay sharp
-        property vector2d offsetPx: Qt.vector2d(Math.round(root.middle(root.canvasW, width, root.panX)), Math.round(root.middle(root.canvasH, height, root.panY)))
+        property vector2d offsetPx: root.still
+            ? Qt.vector2d(Math.round(root.middle(root.canvasW, width, root.panX)), Math.round(root.middle(root.canvasH, height, root.panY)))
+            : Qt.vector2d(root.middle(root.canvasW, width, root.panX), root.middle(root.canvasH, height, root.panY))
         property real scale: root.scale
         property real tiles: root.meta ? root.meta.glyphs : 1
         property real frame: root.frame
