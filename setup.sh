@@ -34,6 +34,8 @@ done
 [ "$EUID" -ne 0 ] || die "Run this as your own user, not with sudo. It asks for sudo when needed."
 command -v pacman >/dev/null || die "This is for Arch Linux (or a distro with pacman and Arch's packages)."
 command -v sudo >/dev/null || die "sudo is missing. As root: pacman -S sudo, then add your user to the wheel group (INSTALL.md)."
+. "$repo/bin/askpass.sh"
+[ -t 0 ] || [ "$yes" = 1 ] || die "No terminal to answer questions in: use --yes with --keyboard, --primary and --ly or --no-ly."
 
 ask() {  # ask <question> <default>  -> the answer, or the default
     local a=""

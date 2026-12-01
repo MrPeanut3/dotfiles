@@ -10,6 +10,7 @@ home="$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)"   # the user's h
 extra="$home/.config/hyprland-config/kmscon.conf"
 before=/etc/ly/display-manager.before-hyprland-config
 wants=/etc/systemd/system/multi-user.target.wants
+. "$here/../bin/askpass.sh"
 
 if [ "${1:-}" = undo ]; then
     sudo systemctl disable ly-kmsconvt@tty2

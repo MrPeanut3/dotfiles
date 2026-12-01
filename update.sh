@@ -13,7 +13,9 @@ main() {   # a function, so the pull can't change this script while it runs
         exit 1
     }
     [ -e /etc/systemd/system/multi-user.target.wants/ly-kmsconvt@tty2.service ] && ly=--ly
-    ./setup.sh "$ly"
+    local quiet=()
+    [ -t 0 ] || quiet=(--yes)   # no terminal to ask in (Claude Code): sudo asks through askpass
+    ./setup.sh "$ly" "${quiet[@]}"
     if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
         pkill -f "^qs -c hyprland-config" || true
         sleep 0.5
