@@ -1,0 +1,145 @@
+From 7bfbe076688a4f8453a547b23418db97c3d49592 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Tue, 1 Dec 2026 21:37:26 +0100
+Subject: [PATCH] plugin: resize from all four corners (nw/ne/sw/se cursors);
+ the edges stay dead. Tests: tests/plugin/room.sh
+
+---
+ plugin/main.cpp      | 68 ++++++++++++++++++++++++++++++--------------
+ tests/plugin/room.sh | 14 +++++++++
+ 2 files changed, 61 insertions(+), 21 deletions(-)
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 04b5e00..8e3cf22 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -649,7 +649,7 @@ using FMouseDown = void (*)(void* thisptr, const IPointer::SButtonEvent& e, SP<I
+ static CFunctionHook* g_hookMouseDown = nullptr;
+ static bool           g_zoomResize    = false;
+ 
+-// Windows resize only from their bottom-right corner: a square that reaches CORNER_OUT px outside the corner and
++// Windows resize only from their corners (no edges): a square that reaches CORNER_OUT px outside the corner and
+ // CORNER_IN px inside it, measured on screen, so it is the same size at any zoom. (Hyprland's resize_on_border is
+ // off: it grabs every edge, and on a zoomed workspace it tests the unzoomed box.) The mouseMove hook scales the motion.
+ static constexpr double CORNER_OUT = 28.0;
+@@ -659,24 +659,47 @@ static CBox screenBox(const PHLWINDOW& w) {
+     return drawnBox(w, w->getWindowMainSurfaceBox());
+ }
+ 
+-static bool inCorner(const PHLWINDOW& w, const Vector2D& m) {
+-    const CBox   b  = screenBox(w);
+-    const double cx = b.x + b.w, cy = b.y + b.h;
+-    return m.x >= cx - CORNER_IN && m.x <= cx + CORNER_OUT && m.y >= cy - CORNER_IN && m.y <= cy + CORNER_OUT;
+-}
++// Which corner of `w` the cursor is in (0 = none). Each corner's zone reaches CORNER_OUT px outside it and CORNER_IN
++// px inside it, and the four never meet: a window is at least 2 * CORNER_IN wide, and a smaller one just has
++// overlapping zones, where the first in the list (bottom-right) wins.
++static Layout::eRectCorner cornerOf(const PHLWINDOW& w, const Vector2D& m) {
++    const CBox b = screenBox(w);
++    struct C {
++        double                x, y, sx, sy;
++        Layout::eRectCorner   c;
++    };
++    const C cs[] = {{b.x + b.w, b.y + b.h, 1, 1, Layout::CORNER_BOTTOMRIGHT},
++                    {b.x + b.w, b.y, 1, -1, Layout::CORNER_TOPRIGHT},
++                    {b.x, b.y + b.h, -1, 1, Layout::CORNER_BOTTOMLEFT},
++                    {b.x, b.y, -1, -1, Layout::CORNER_TOPLEFT}};
++    for (const auto& k : cs) {
++        // sx/sy point away from the window: outside is CORNER_OUT that way, inside is CORNER_IN back
++        const double dx = (m.x - k.x) * k.sx, dy = (m.y - k.y) * k.sy;
++        if (dx >= -CORNER_IN && dx <= CORNER_OUT && dy >= -CORNER_IN && dy <= CORNER_OUT)
++            return k.c;
++    }
++    return (Layout::eRectCorner)0;
++}
++
++struct CornerHit {
++    PHLWINDOW           w;
++    Layout::eRectCorner corner = (Layout::eRectCorner)0;
++};
+ 
+-// The window whose bottom-right corner zone is under the cursor. The window whose content is under the cursor
+-// keeps the pointer, unless the cursor is in that window's own corner.
+-static PHLWINDOW cornerWindowAt(const Vector2D& mouse) {
++// The window whose corner zone is under the cursor. The window whose content is under the cursor keeps the pointer,
++// unless the cursor is in that window's own corner.
++static CornerHit cornerWindowAt(const Vector2D& mouse) {
+     auto top = Desktop::viewState()->hitTest().windowAt(mouse, Desktop::View::ALLOW_FLOATING);
+-    if (top && top->isFloating() && inCorner(top, mouse))
+-        return top;
+-    const auto mon = monitorAt(mouse);
+-    PHLWINDOW  pick;
++    if (top && top->isFloating())
++        if (const auto c = cornerOf(top, mouse))
++            return {top, c};
++    CornerHit pick;
+     if (!top || !screenBox(top).containsPoint(mouse)) {
++        const auto m = monitorAt(mouse);
+         for (auto const& w : Desktop::windowState()->windows())
+-            if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && monitorOf(w) == mon && inCorner(w, mouse))
+-                pick = w; // later in the list = drawn on top
++            if (w && w->mapped() && w->isFloating() && w->m_workspace && w->m_workspace->visible() && monitorOf(w) == m)
++                if (const auto c = cornerOf(w, mouse))
++                    pick = {w, c}; // later in the list = drawn on top
+     }
+     return pick;
+ }
+@@ -691,8 +714,8 @@ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPoin
+         return;
+     }
+     if (e.button == BTN_LEFT && e.state == WL_POINTER_BUTTON_STATE_PRESSED && g_pInputManager) {
+-        if (auto pick = cornerWindowAt(g_pInputManager->getMouseCoordsInternal())) {
+-            g_layoutManager->beginDragTarget(pick->layoutTarget(), MBIND_RESIZE, Layout::CORNER_BOTTOMRIGHT);
++        if (const auto pick = cornerWindowAt(g_pInputManager->getMouseCoordsInternal()); pick.w) {
++            g_layoutManager->beginDragTarget(pick.w->layoutTarget(), MBIND_RESIZE, pick.corner);
+             g_zoomResize = true;
+             return;
+         }
+@@ -710,12 +733,15 @@ static void hkMouseMove(void* thisptr, uint32_t time, bool refocus, bool mouse,
+     if (!g_pInputManager || g_zoomResize || (g_layoutManager && g_layoutManager->dragController()->mode() != MBIND_INVALID))
+         return; // during a resize or a Super+drag the cursor stays as it is
+     const Vector2D pos   = g_pInputManager->getMouseCoordsInternal();
+-    const bool     over  = !!cornerWindowAt(pos);
++    const auto     hit   = cornerWindowAt(pos);
++    const bool     over  = !!hit.w;
+     if (over) {
+-        if (!g_cornerCursor || g_pInputManager->m_borderIconDirection != BORDERICON_DOWN_RIGHT) {
+-            g_pInputManager->m_borderIconDirection   = BORDERICON_DOWN_RIGHT;
++        const bool top = hit.corner & Layout::CORNER_TOP, left = hit.corner & Layout::CORNER_LEFT;
++        const auto dir = top ? (left ? BORDERICON_UP_LEFT : BORDERICON_UP_RIGHT) : (left ? BORDERICON_DOWN_LEFT : BORDERICON_DOWN_RIGHT);
++        if (!g_cornerCursor || g_pInputManager->m_borderIconDirection != dir) {
++            g_pInputManager->m_borderIconDirection   = dir;
+             g_pInputManager->m_cursorImageOverridden = true;
+-            g_pHyprRenderer->setCursorFromName("se-resize");
++            g_pHyprRenderer->setCursorFromName(top ? (left ? "nw-resize" : "ne-resize") : (left ? "sw-resize" : "se-resize"));
+         }
+         g_cornerCursor = true;
+     } else if (g_cornerCursor) {
+diff --git a/tests/plugin/room.sh b/tests/plugin/room.sh
+index bec6d51..ca9febc 100755
+--- a/tests/plugin/room.sh
++++ b/tests/plugin/room.sh
+@@ -118,6 +118,20 @@ reset 100 100
+ drag 510 410 268 -6
+ assert "corner resize: edge snaps to the gap line, bottoms lined up" "$(is "$(geo tRa)" "100 100 684 300")"
+ 
++# the other three corners resize too (A is 100,100 400x300; start 10 px outside each corner)
++reset 100 100
++drag 90 90 40 20
++assert "top-left corner resize" "$(is "$(geo tRa)" "140 120 360 280")"
++reset 100 100
++drag 90 410 -40 40
++assert "bottom-left corner resize" "$(is "$(geo tRa)" "60 100 440 340")"
++reset 100 100
++drag 510 90 40 -20
++assert "top-right corner resize" "$(is "$(geo tRa)" "100 80 440 320")"
++reset 100 100
++drag 300 90 40 20
++assert "the top edge is not a handle: it is not a resize" "$(geo tRa | awk '{ print ($3 == 400 && $4 == 300) ? "ok" : $0 }')"
++
+ # grow (Super + front side button) stops at the neighbour
+ put tRa 100 100 600 300
+ hc dispatch "hl.dsp.focus({ window = \"address:$(addr tRa)\" })" >/dev/null; sleep 0.2
+-- 
+2.56.1
+

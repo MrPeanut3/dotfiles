@@ -30,7 +30,7 @@ hl.config({
     general = {
         gaps_in = 0,
         gaps_out = 0,
-        resize_on_border = false,  -- the hypr-canvas plugin resizes from the bottom-right corner only
+        resize_on_border = false,  -- the hypr-canvas plugin resizes from the four corners only
         allow_tearing = false,
         layout = "dwindle",
     },
