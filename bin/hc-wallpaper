@@ -18,7 +18,12 @@ json="$state/wallpapers.json"
 if [ "${1:-}" != "--recolour" ]; then
     [ $# -eq 2 ] || { echo "usage: hc-wallpaper <monitor> <image> | --recolour" >&2; exit 2; }
     img="$(readlink -f "$2")"
-    [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+    # an image, or an ASCII wallpaper pack (a folder ending in .asciiwall with a manifest.json)
+    if [ -d "$img" ]; then
+        case "$img" in *.asciiwall) [ -f "$img/manifest.json" ] || { echo "not a pack (no manifest.json): $2" >&2; exit 1; } ;; *) echo "no such image: $2" >&2; exit 1 ;; esac
+    else
+        [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+    fi
     tmp="$(mktemp)"
     jq --arg m "$1" --arg p "$img" '.[$m] = $p' "$json" > "$tmp" && mv "$tmp" "$json"
     [ -n "$primary" ] || primary="$1"
@@ -29,6 +34,8 @@ fi
 img="$(jq -r --arg m "$primary" '.[$m] // ([.[]] | first) // empty' "$json")"
 [ -n "$img" ] || { echo "no wallpaper set" >&2; exit 1; }
 # colours straight from the wallpaper's pixels (bin/palette.py): shell, borders, terminal
+# (a pack's colours come from the picture it was made from, source.png)
+[ -d "$img" ] && img="$img/source.png"
 python "$here/palette.py" "$img" --write "$state" >/dev/null
 # new border colours without a reload (a reload turns floating windows back into tiled ones)
 lua="$(sed -n 's/^ *\([a-z]*\) *= *"\([0-9a-f]*\)",*/\1=\2/p' "$state/colours.lua")"

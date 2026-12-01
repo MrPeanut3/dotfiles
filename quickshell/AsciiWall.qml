@@ -1,0 +1,81 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+// An .asciiwall pack (made by ascii-wallpaper's asciiwall.py), drawn by a shader. The canvas is bigger than the
+// screen; it follows the desktop's pan with `parallax` (slower than the windows) and glides after every jump.
+Item {
+    id: root
+    property string pack: ""            // folder of the pack
+    property string screenName: ""
+    property var meta: null             // manifest.json
+    readonly property string base: "file://" + pack
+    readonly property bool ready: meta !== null && glyphs.status === Image.Ready && colours.status === Image.Ready && atlas.status === Image.Ready
+
+    onPackChanged: meta = null
+    FileView {
+        path: root.pack ? root.pack + "/manifest.json" : ""
+        printErrors: false
+        onLoaded: { try { root.meta = JSON.parse(text()); } catch (e) { root.meta = null; } }
+    }
+    Image { id: glyphs; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/glyphs.png" : "" }
+    Image { id: colours; visible: false; asynchronous: true; smooth: false; cache: false; source: root.meta ? root.base + "/colours.png" : "" }
+    Image { id: atlas; visible: false; asynchronous: true; smooth: true; cache: false; source: root.meta ? root.base + "/atlas.png" : "" }
+
+    // the view, smoothed: the daemon's offset jumps at once, the windows glide, so the wallpaper glides too
+    readonly property var view: Pan.of(root.screenName)
+    property real panX: view.x
+    property real panY: view.y
+    property real zoom: view.zoom
+    Behavior on panX { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+    Behavior on panY { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+    Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+
+    // animation: frames are stacked down the glyph texture
+    property int frame: 0
+    Timer {
+        running: root.ready && root.meta.frames > 1
+        interval: root.meta ? Math.max(16, 1000 / Math.max(1, root.meta.fps)) : 1000
+        repeat: true
+        onTriggered: root.frame = (root.frame + 1) % root.meta.frames
+    }
+
+    readonly property real cw: meta ? meta.cell[0] : 6
+    readonly property real ch: meta ? meta.cell[1] : 12
+    readonly property real canvasW: meta ? meta.cols * cw : 1
+    readonly property real canvasH: meta ? meta.rows * ch : 1
+    // at least as big as the screen needs, and a little bigger when zoomed in (Super+scroll)
+    readonly property real cover: Math.max(1, width / canvasW, height / canvasH)
+    readonly property real zoomK: 0.3
+    readonly property real scale: cover * (1 + (zoom - 1) * zoomK)
+    readonly property real par: meta && meta.parallax !== undefined ? meta.parallax : 0.25
+    // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax, kept inside the canvas
+    function middle(canvasSize, screenSize, pan) {
+        const half = screenSize / root.scale / 2;
+        const lo = Math.min(half, canvasSize / 2), hi = Math.max(canvasSize - half, canvasSize / 2);
+        const wanted = canvasSize / 2 + pan * root.par;
+        if (meta && meta.edge === "wrap") return wanted;
+        return Math.max(lo, Math.min(hi, wanted));
+    }
+
+    ShaderEffect {
+        anchors.fill: parent
+        visible: root.ready
+        property variant glyphs: glyphs
+        property variant colours: colours
+        property variant atlas: atlas
+        property vector2d screenPx: Qt.vector2d(width, height)
+        property vector2d grid: Qt.vector2d(root.meta ? root.meta.cols : 1, root.meta ? root.meta.rows : 1)
+        property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
+        property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
+        // whole pixels at rest, so the glyphs stay sharp
+        property vector2d offsetPx: Qt.vector2d(Math.round(root.middle(root.canvasW, width, root.panX)), Math.round(root.middle(root.canvasH, height, root.panY)))
+        property real scale: root.scale
+        property real tiles: root.meta ? root.meta.glyphs : 1
+        property real frame: root.frame
+        property real frames: root.meta ? root.meta.frames : 1
+        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
+        property color bg: root.meta ? root.meta.background : "#000000"
+        fragmentShader: Qt.resolvedUrl("shaders/ascii.frag.qsb")
+    }
+}

@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Wayland
 
 // The wallpaper, drawn by the shell on the background layer. A new one cross-fades over the old.
+// An image is drawn as an image; a folder ending in .asciiwall is an ASCII wallpaper (AsciiWall.qml).
 PanelWindow {
     id: w
     required property var modelData
@@ -13,9 +14,12 @@ PanelWindow {
     anchors { top: true; bottom: true; left: true; right: true }
     color: Theme.bg
 
-    readonly property string src: Wallpapers.of(w.modelData.name) ? "file://" + Wallpapers.of(w.modelData.name) : ""
+    readonly property string path: Wallpapers.of(w.modelData.name)
+    readonly property bool ascii: path.endsWith(".asciiwall")
+    readonly property string src: path && !ascii ? "file://" + path : ""
     property bool flip: false     // which of the two images is in front
     onSrcChanged: {
+        if (!src) return;       // an ASCII wallpaper covers the images, which stay as they were
         const back = flip ? a : b;
         back.source = src;
     }
@@ -23,6 +27,15 @@ PanelWindow {
 
     Pic { id: a; z: w.flip ? 0 : 1; onReady: if (w.flip) w.flip = false }
     Pic { id: b; z: w.flip ? 1 : 0; onReady: if (!w.flip) w.flip = true }
+
+    Loader {
+        anchors.fill: parent
+        z: 2
+        active: w.ascii || opacity > 0
+        opacity: w.ascii ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 700; easing.type: Easing.InOutQuad } }
+        sourceComponent: AsciiWall { pack: w.ascii ? w.path : ""; screenName: w.modelData.name }
+    }
 
     component Pic: Image {
         signal ready()

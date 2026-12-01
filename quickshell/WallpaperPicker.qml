@@ -40,7 +40,8 @@ PanelWindow {
 
     Process {
         running: true
-        command: ["sh", "-c", "find -L \"$1\" -maxdepth 2 -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \\) | sort", "sh", Wallpapers.dir]
+        // images, and ASCII wallpaper packs (folders ending in .asciiwall, not looked into)
+        command: ["sh", "-c", "find -L \"$1\" -maxdepth 2 \\( -type d -iname '*.asciiwall' -print -prune \\) -o \\( -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \\) -print \\) | sort", "sh", Wallpapers.dir]
         stdout: StdioCollector {
             onStreamFinished: {
                 win.files = text.split("\n").filter(l => l);
@@ -52,7 +53,7 @@ PanelWindow {
     // the palette the selected image will make (same steps as bin/hc-wallpaper, without applying it)
     onSelChanged: preview.restart()
     onFilesChanged: preview.restart()
-    Timer { id: preview; interval: 150; onTriggered: if (win.files[win.sel]) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", win.files[win.sel]]; pal.running = true; } }
+    Timer { id: preview; interval: 150; onTriggered: if (win.files[win.sel]) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", win.files[win.sel].endsWith(".asciiwall") ? win.files[win.sel] + "/source.png" : win.files[win.sel]]; pal.running = true; } }
     Process {
         id: pal
         stdout: StdioCollector {
@@ -108,7 +109,13 @@ PanelWindow {
                         opacity: t.on ? 1 : 0; Behavior on opacity { NumberAnimation { duration: Theme.fast } }
                     }
                     Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: Theme.raised }
-                    RoundImage { anchors.fill: parent; source: "file://" + t.modelData; sourceSize: Qt.size(win.tw * 2, win.th * 2) }
+                    RoundImage { anchors.fill: parent; source: "file://" + t.modelData + (t.modelData.endsWith(".asciiwall") ? "/preview.png" : ""); sourceSize: Qt.size(win.tw * 2, win.th * 2) }
+                    // ASCII wallpapers are marked
+                    Rectangle {
+                        visible: t.modelData.endsWith(".asciiwall")
+                        x: 8; y: 8; width: tag.width + 14; height: 22; color: Theme.surface; border.width: 1; border.color: Theme.line
+                        T { id: tag; anchors.centerIn: parent; text: "ASCII"; font.pixelSize: 11; color: Theme.fg }
+                    }
                     // a click picks it (the colours below update), a double click sets it
                     MouseArea { id: m; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: win.sel = t.index; onDoubleClicked: { win.sel = t.index; win.set(); } }
