@@ -37,6 +37,9 @@ PanelWindow {
     property bool acting: false         // keep / delete running
     property bool fractalMode: false    // in ASCII: choosing the colour of a new fractal
     property string fcol: "#3aa0ff"
+    property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
+    property string fKind: ""           // "" = random
+    readonly property var liveKinds: ["julia", "sinejulia", "kali", "flow"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)
@@ -71,9 +74,12 @@ PanelWindow {
         if (busy || !fcolOk) return;
         error = "";
         busy = "fractal";
-        busyText = "Making a " + fcol + " fractal…";
+        busyText = "Making a " + (fLive ? "live " : "") + fcol + " fractal…";
         stagedKind = "fractal";
-        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
+        const cmd = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
+        if (fLive) cmd.push("--live");
+        if (fKind) cmd.push("--kind", fKind);
+        conv.command = cmd;
         conv.running = true;
     }
     // the preview's buttons: Keep moves the pack into the wallpapers, Delete removes it, Another deletes it and makes a new fractal
@@ -119,7 +125,7 @@ PanelWindow {
     Process {
         id: livescan
         running: true
-        command: ["grep", "-rlE", "--include=manifest.json", "\"frames\": *([2-9]|[0-9]{2,})", Wallpapers.dir]
+        command: ["grep", "-rlE", "--include=manifest.json", "\"(frames\": *([2-9]|[0-9]{2,})|live\":)", Wallpapers.dir]
         stdout: StdioCollector { onStreamFinished: win.live = text.split("\n").filter(l => l).map(l => l.replace(/\/manifest\.json$/, "")) }
     }
     Process {
@@ -261,7 +267,7 @@ PanelWindow {
                 }
             }
             Row {
-                x: 16; y: 48 + 2 * 64 + 12 + 24; spacing: 12
+                x: 16; y: 48 + 2 * 64 + 12 + 14; spacing: 12
                 Rectangle { width: 44; height: 36; radius: Theme.radiusSm; color: win.fcolOk ? win.fcol : Theme.raised; border.width: 1; border.color: Theme.line }
                 Rectangle { width: 130; height: 36; radius: Theme.radiusSm; color: Theme.raised; border.width: 1; border.color: hex.activeFocus ? Theme.accent : Theme.line
                     TextInput { id: hex; anchors.fill: parent; anchors.margins: 8; verticalAlignment: TextInput.AlignVCenter
@@ -273,6 +279,26 @@ PanelWindow {
                 Btn { y: 3; text: "Make fractal"; on: win.fcolOk; onClicked: win.makeFractal() }
                 T { height: 36; text: win.fcolOk ? "" : "use #rrggbb"; color: Theme.muted; font.pixelSize: 12 }
             }
+            // live (never ends, computed as you pan) or a picture; and which fractal
+            Row {
+                x: 16; y: 48 + 2 * 64 + 12 + 14 + 36 + 14; spacing: 6
+                T { height: 30; text: "Type"; color: Theme.muted; font.pixelSize: 12; width: 40 }
+                Btn { text: "Live · never ends"; on: win.fLive; onClicked: { win.fLive = !win.fLive; if (win.fLive && win.fKind && win.liveKinds.indexOf(win.fKind) < 0) win.fKind = ""; } }
+                Btn { text: "Picture"; on: !win.fLive; onClicked: win.fLive = false }
+            }
+            Row {
+                x: 16; y: 48 + 2 * 64 + 12 + 14 + 36 + 14 + 36; spacing: 6
+                T { height: 30; text: "Fractal"; color: Theme.muted; font.pixelSize: 12; width: 40 }
+                Repeater {
+                    model: [["", "Random"], ["julia", "Julia"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"], ["sinejulia", "Sine"], ["kali", "Kali"], ["flow", "Flow"]]
+                    Btn {
+                        required property var modelData
+                        readonly property bool ok: !win.fLive || modelData[0] === "" || win.liveKinds.indexOf(modelData[0]) >= 0
+                        h: 28; text: modelData[1]; on: win.fKind === modelData[0]; opacity: ok ? 1 : 0.35
+                        onClicked: { if (ok) win.fKind = modelData[0]; }
+                    }
+                }
+            }
         }
         // the new pack, waiting for a decision (it is in the cache folder, not in the wallpapers yet)
         Rectangle {
@@ -283,7 +309,7 @@ PanelWindow {
                 source: win.staged ? "file://" + win.staged + "/preview.png" : "" }
             Column {
                 x: pv.x + pv.width + 24; y: 12; spacing: 10; width: parent.width - x - 16
-                T { text: win.stagedKind === "fractal" ? "A new " + win.fcol + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
+                T { text: win.stagedKind === "fractal" ? "A new " + (win.fLive ? "live " : "") + win.fcol + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
                 T { width: parent.width; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
                     text: "This is about a third of the wallpaper, as it will look on screen. It is not saved to your wallpapers until you keep it." }
                 Item { width: 1; height: 8 }

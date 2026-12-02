@@ -16,7 +16,9 @@ Item {
     property string applied: ""         // the pack whose files are loaded now (follows `pack` after a fade-out)
     property var meta: null             // its manifest.json
     readonly property string base: "file://" + applied
-    readonly property bool ready: meta !== null && glyphImg.status === Image.Ready && colourImg.status === Image.Ready && atlasImg.status === Image.Ready
+    // a live pack ("live": "fractal") has no picture: the fractal is computed on the GPU (see below); a baked one has glyphs.png + colours.png
+    readonly property bool live: meta !== null && meta.live === "fractal"
+    readonly property bool ready: meta !== null && atlasImg.status === Image.Ready && (live || (glyphImg.status === Image.Ready && colourImg.status === Image.Ready))
     opacity: ready && pack === applied ? 1 : 0
     visible: opacity > 0
     Behavior on opacity { NumberAnimation { duration: 450; easing.type: Easing.InOutQuad } }
@@ -40,12 +42,12 @@ Item {
         path: root.applied ? root.applied + "/manifest.json" : ""
         printErrors: false
         onLoaded: {
-            try { const m = JSON.parse(text()); root.meta = m && m.cols > 0 && m.rows > 0 && m.glyphs > 0 ? m : null; } catch (e) { root.meta = null; }
+            try { const m = JSON.parse(text()); root.meta = m && m.glyphs > 0 && (m.live === "fractal" || (m.cols > 0 && m.rows > 0)) ? m : null; } catch (e) { root.meta = null; }
         }
     }
     // cache: true, so both monitors showing the same pack decode its images once and share one GPU texture each
-    Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta ? root.base + "/glyphs.png" : "" }
-    Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta ? root.base + "/colours.png" : "" }
+    Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/glyphs.png" : "" }
+    Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/colours.png" : "" }
     Image { id: atlasImg;  visible: false; asynchronous: true; smooth: true;  source: root.meta ? root.base + "/atlas.png" : "" }
 
     // ---- the view, smoothed ----
@@ -88,8 +90,8 @@ Item {
     // ---- geometry ----
     readonly property real cw: meta ? meta.cell[0] : 6
     readonly property real ch: meta ? meta.cell[1] : 12
-    readonly property real canvasW: meta ? meta.cols * cw : 1
-    readonly property real canvasH: meta ? meta.rows * ch : 1
+    readonly property real canvasW: meta && meta.cols ? meta.cols * cw : 1
+    readonly property real canvasH: meta && meta.rows ? meta.rows * ch : 1
     // at least as big as the screen needs, and a little bigger when zoomed in (Super+scroll)
     readonly property real cover: Math.max(1, width / canvasW, height / canvasH)
     readonly property real zoomK: 0.3
@@ -147,12 +149,12 @@ Item {
     // Nothing is drawn, and nothing re-rendered, while the picture stands still and no animation runs. ----
     ShaderEffect {
         anchors.fill: parent
-        visible: root.ready
+        visible: root.ready && !root.live
         property variant glyphs: glyphImg
         property variant colours: colourImg
         property variant atlas: atlasImg
         property vector2d screenPx: Qt.vector2d(width, height)
-        property vector2d grid: Qt.vector2d(root.meta ? root.meta.cols : 1, root.meta ? root.meta.rows : 1)
+        property vector2d grid: Qt.vector2d(root.meta && root.meta.cols ? root.meta.cols : 1, root.meta && root.meta.rows ? root.meta.rows : 1)
         property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
         property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
         property vector2d offsetPx: root.offsetNow
@@ -164,5 +166,88 @@ Item {
         property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
         property color bg: root.meta ? root.meta.background : "#000000"
         fragmentShader: Qt.resolvedUrl("shaders/ascii.frag.qsb")
+    }
+
+    // ---- a live fractal ----
+    // Two passes. 1: fractal.frag draws the fractal into a small texture, 2x2 texels per character cell. 2: ascii_live.frag turns it into
+    // glyphs on a character grid locked to the screen (brightness -> glyph, hue -> colour). The pan moves the view through the fractal's own
+    // plane, so it never ends and nothing repeats: how, depends on the family (below). Parallax works as for a baked pack: the picture moves
+    // `parallax` times as far as the windows. Nothing is drawn again while the pan stands still.
+    readonly property int gcols: Math.ceil(width / cw)
+    readonly property int grows: Math.ceil(height / ch)
+    readonly property real liveSpan: live ? meta.view[2] / (1 + (zoom - 1) * zoomK) : 1
+    readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
+    readonly property real ux: panX * unitsPerPx
+    readonly property real uy: panY * unitsPerPx
+    // the view as the shader needs it: { centre: [x, y], c: [re, im] }
+    readonly property var eff: live ? effective() : ({ centre: [0, 0], c: [0, 0] })
+    function effective() {
+        const P = meta.params, v = meta.view;
+        switch (meta.kind) {
+        case "julia": {                      // the view stays; the pan walks the constant round the main cardioid (and out): endless morphing
+            const t = P.t + 0.6 * ux, dir = P.dir + 0.4 * uy;
+            return { centre: [v[0], v[1]], c: [0.5 * Math.cos(t) - 0.25 * Math.cos(2 * t) + P.d * Math.cos(dir), 0.5 * Math.sin(t) - 0.25 * Math.sin(2 * t) + P.d * Math.sin(dir)] };
+        }
+        case "sinejulia": {                  // a row of lace goes on sideways for ever; the pan up and down turns the constant
+            const r = Math.hypot(P.c[0], P.c[1]), a = Math.atan2(P.c[1], P.c[0]) + 0.3 * uy;
+            return { centre: [v[0] + ux, v[1]], c: [r * Math.cos(a), r * Math.sin(a)] };
+        }
+        case "kali": {                       // a mirrored grid in every direction, whose constant drifts slowly, so it never repeats
+            const x = v[0] + ux, y = v[1] + uy;
+            return { centre: [x, y], c: [P.c[0] + 0.06 * (Math.sin(0.37 * x) - Math.sin(0.37 * v[0])), P.c[1] + 0.06 * (Math.cos(0.29 * y) - Math.cos(0.29 * v[1]))] };
+        }
+        default:                             // flow: waves of incommensurate frequencies, endless as they are
+            return { centre: [v[0] + ux, v[1] + uy], c: [0, 0] };
+        }
+    }
+    readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
+    function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3 })[meta.kind] : 0
+
+    ShaderEffect {
+        id: fractalGen
+        width: root.gcols * 2; height: root.grows * 2
+        visible: root.live
+        property vector2d centre: Qt.vector2d(root.eff.centre[0], root.eff.centre[1])
+        property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
+        property real span: root.liveSpan
+        property real theta: root.live ? meta.view[3] : 0
+        property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
+        property real kind: root.kindIndex
+        property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60
+        property real scale: root.live && meta.params.scale ? meta.params.scale : 1
+        property real bands: root.live ? meta.bands : 1
+        property real phase: root.live ? meta.phase : 0
+        property real gamma: root.live && meta.gamma ? meta.gamma : 2.2
+        property color dark: root.live ? meta.dark : "#000000"
+        property color base: root.live ? meta.base : "#ffffff"
+        property color pale: root.live ? meta.pale : "#ffffff"
+        property vector4d w0: root.wv(0); property vector4d w1: root.wv(1); property vector4d w2: root.wv(2); property vector4d w3: root.wv(3)
+        property vector4d w4: root.wv(4); property vector4d w5: root.wv(5); property vector4d w6: root.wv(6); property vector4d w7: root.wv(7)
+        property vector4d w8: root.wv(8); property vector4d w9: root.wv(9); property vector4d w10: root.wv(10)
+        fragmentShader: Qt.resolvedUrl("shaders/fractal.frag.qsb")
+    }
+    ShaderEffectSource {
+        id: fractalTex
+        sourceItem: fractalGen
+        textureSize: Qt.size(fractalGen.width, fractalGen.height)
+        live: root.live
+        hideSource: true
+        smooth: true
+        visible: false
+    }
+    ShaderEffect {
+        anchors.fill: parent
+        visible: root.ready && root.live
+        property variant fractal: fractalTex
+        property variant atlas: atlasImg
+        property vector2d screenPx: Qt.vector2d(width, height)
+        property vector2d gridPx: Qt.vector2d(root.gcols * root.cw, root.grows * root.ch)
+        property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
+        property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
+        property real tiles: root.meta ? root.meta.glyphs : 1
+        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.15
+        property color bg: root.meta ? root.meta.background : "#000000"
+        fragmentShader: Qt.resolvedUrl("shaders/ascii_live.frag.qsb")
     }
 }

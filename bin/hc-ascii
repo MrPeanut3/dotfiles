@@ -1,7 +1,10 @@
 #!/bin/bash
 # Make ASCII wallpaper packs, for the wallpaper picker (Super+W, ASCII, Convert image / Fractal).
 #   hc-ascii convert <image> [--stage]    turn an image into a pack
-#   hc-ascii fractal <#rrggbb> [--stage]  a random endless fractal in that colour (fractal-<colour>-<seed>)
+#   hc-ascii fractal <#rrggbb> [--live] [--kind K] [--stage]
+#                                         a random fractal in that colour (fractal-<colour>-<seed>). --live: no picture, the shell computes
+#                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: julia,
+#                                         mandelbrot, multibrot, newton, sinejulia, kali, flow (live: julia, sinejulia, kali, flow)
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
 #   hc-ascii keep <staged pack>           move it into <wallpaper folder>/ASCII/ (prints "done <pack>")
@@ -9,10 +12,20 @@
 # Only one pack is ever staged: making a new one clears the folder. The converter is ascii-wallpaper's asciiwall.py
 # (needs python-pillow and python-numpy); found in $HC_ASCIIWALL, the vault's Projects/apps/ascii-wallpaper/.code, ~/src/ascii-wallpaper.
 set -euo pipefail
-usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--stage] | keep <pack> | discard <pack>" >&2; exit 2; }
-mode="${1:-}"; arg="${2:-}"; stage=0
+usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | keep <pack> | discard <pack>" >&2; exit 2; }
+mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""
 [ $# -ge 2 ] || usage
-if [ "${3:-}" = --stage ]; then stage=1; elif [ $# -ge 3 ]; then usage; fi
+shift 2
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --stage) stage=1 ;;
+        --live) [ "$mode" = fractal ] || usage; live=1 ;;
+        --kind) [ "$mode" = fractal ] && [ $# -ge 2 ] || usage; kind="$2"; shift ;;
+        *) usage ;;
+    esac
+    shift
+done
+case "$kind" in ""|julia|mandelbrot|multibrot|newton|sinejulia|kali|flow) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
 dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
 staging="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-config/ascii-staging"
 
@@ -59,8 +72,12 @@ verb=done; [ "$stage" = 1 ] && verb=staged
 
 if [ "$mode" = fractal ]; then
     seed=$((RANDOM * 32768 + RANDOM))
-    out="$dir/fractal-$col-$seed.asciiwall"
-    python "$conv" fractal --color "#$col" --seed "$seed" -o "$out" >/dev/null
+    args=(fractal --color "#$col" --seed "$seed")
+    [ -z "$kind" ] || args+=(--kind "$kind")
+    prefix=fractal
+    if [ "$live" = 1 ]; then args+=(--live); prefix=live; fi
+    out="$dir/$prefix-$col-$seed.asciiwall"
+    python "$conv" "${args[@]}" -o "$out" >/dev/null
     echo "$verb $out"
     exit 0
 fi
