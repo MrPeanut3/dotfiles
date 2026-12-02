@@ -46,9 +46,8 @@ PanelWindow {
     property string fcol: "#3aa0ff"
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
     property string fKind: ""           // "" = random
-    property string lastKind: ""
     readonly property var allKinds: ["julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
-    readonly property var liveKinds: ["julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]
+    readonly property var liveKinds: ["formula", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)
@@ -87,13 +86,8 @@ PanelWindow {
         stagedKind = "fractal";
         const cmd = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
         if (fLive) cmd.push("--live");
-        // Random is picked here, never the family the last one was, so clicking it again always gives something else
-        let kind = fKind;
-        if (!kind) {
-            const pool = (fLive ? liveKinds : allKinds).filter(k => k !== lastKind);
-            kind = pool[Math.floor(Math.random() * pool.length)];
-        }
-        lastKind = kind;
+        // Random is not a family: it asks for a freshly invented formula every time (no two alike)
+        const kind = fKind || "formula";
         cmd.push("--kind", kind);
         conv.command = cmd;
         conv.running = true;
@@ -267,7 +261,7 @@ PanelWindow {
         Rectangle {
             visible: win.fractalMode
             x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
-            T { x: 16; y: 12; height: 22; text: "A random endless fractal in the colour you pick"; font.pixelSize: 13; font.weight: Font.Medium }
+            T { x: 16; y: 12; height: 22; text: "A fractal in the colour you pick. Random formula invents a new one every time"; font.pixelSize: 13; font.weight: Font.Medium }
             Grid {
                 x: 16; y: 44; columns: 6; spacing: 10
                 Repeater {
@@ -308,7 +302,7 @@ PanelWindow {
                 Flow {
                     x: 46; width: parent.width - 46; spacing: 6
                     Repeater {
-                        model: [["", "Random"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
+                        model: [["", "Random formula"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
                                 ["sinejulia", "Sine"], ["newtonsin", "Newton sine"], ["kali", "Kali"], ["flow", "Flow"], ["smoke", "Smoke"]]
                         Btn {
                             required property var modelData
@@ -329,7 +323,7 @@ PanelWindow {
                 source: win.staged ? "file://" + win.staged + "/preview.png" : "" }
             Column {
                 x: pv.x + pv.width + 24; y: 12; spacing: 10; width: parent.width - x - 16
-                T { text: win.stagedKind === "fractal" ? "A new " + (win.stagedMeta && win.stagedMeta.live ? "live " : "") + (win.stagedMeta ? (win.stagedMeta.kind || win.stagedMeta.fractal || "") : "") + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
+                T { text: win.stagedKind === "fractal" ? "A new " + (win.stagedMeta && win.stagedMeta.live ? "live " : "") + (win.stagedMeta ? ((win.stagedMeta.kind || win.stagedMeta.fractal || "") === "formula" ? "random formula" : (win.stagedMeta.kind || win.stagedMeta.fractal || "")) : "") + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
                 T { width: parent.width; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
                     text: "This is about a third of the wallpaper, as it will look on screen. It is not saved to your wallpapers until you keep it." }
                 Item { width: 1; height: 8 }

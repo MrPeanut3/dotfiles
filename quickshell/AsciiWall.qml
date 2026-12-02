@@ -196,6 +196,10 @@ Item {
             const x = v[0] + ux, y = v[1] + uy;
             return { centre: [x, y], c: [P.c[0] + 0.06 * (Math.sin(0.37 * x) - Math.sin(0.37 * v[0])), P.c[1] + 0.06 * (Math.cos(0.29 * y) - Math.cos(0.29 * v[1]))] };
         }
+        case "formula": {                    // a random formula (its own shader): the pan walks its constant round a small circle, and turns the plane
+            const a = P.morph || 0.07, t = 0.6 * ux;
+            return { centre: [v[0], v[1]], c: [P.c[0] + a * (Math.cos(t) - 1), P.c[1] + a * Math.sin(t)] };
+        }
         case "juliapow": {                   // z^n + c: the pan walks the constant round a circle (and breathes its size)
             const t = P.t + 0.6 * ux, r = P.r * (1 + 0.12 * Math.sin(0.5 * uy));
             return { centre: [v[0], v[1]], c: [r * Math.cos(t), r * Math.sin(t)] };
@@ -208,7 +212,7 @@ Item {
     }
     readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
-    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5 })[meta.kind] : 0
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6 })[meta.kind] : 0
 
     ShaderEffect {
         id: fractalGen
@@ -217,7 +221,7 @@ Item {
         property vector2d centre: Qt.vector2d(root.eff.centre[0], root.eff.centre[1])
         property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
         property real span: root.liveSpan
-        property real theta: root.live ? meta.view[3] : 0
+        property real theta: root.live ? meta.view[3] + (meta.kind === "formula" ? 0.3 * root.uy : 0) : 0
         property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
         property real kind: root.kindIndex
         property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60
@@ -232,7 +236,8 @@ Item {
         property vector4d w0: root.wv(0); property vector4d w1: root.wv(1); property vector4d w2: root.wv(2); property vector4d w3: root.wv(3)
         property vector4d w4: root.wv(4); property vector4d w5: root.wv(5); property vector4d w6: root.wv(6); property vector4d w7: root.wv(7)
         property vector4d w8: root.wv(8); property vector4d w9: root.wv(9); property vector4d w10: root.wv(10)
-        fragmentShader: Qt.resolvedUrl("shaders/fractal.frag.qsb")
+        // a random formula ships its own shader (compiled into the pack); the families share fractal.frag
+        fragmentShader: root.live && meta.shader ? root.base + "/" + meta.shader : Qt.resolvedUrl("shaders/fractal.frag.qsb")
     }
     ShaderEffectSource {
         id: fractalTex

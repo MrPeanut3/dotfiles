@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case "$kind" in ""|julia|juliapow|mandelbrot|multibrot|newton|sinejulia|newtonsin|kali|flow|smoke) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
+case "$kind" in ""|formula|julia|juliapow|mandelbrot|multibrot|newton|sinejulia|newtonsin|kali|flow|smoke) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
 dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
 staging="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-config/ascii-staging"
 

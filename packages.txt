@@ -24,6 +24,7 @@ jq
 python
 python-pillow
 python-numpy
+qt6-shadertools
 imagemagick
 libnotify
 xdg-utils
