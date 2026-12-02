@@ -263,7 +263,7 @@ Item {
         property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
         property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
         property real tiles: root.meta ? root.meta.glyphs : 1
-        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.15
+        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.55
         property color bg: root.meta ? root.meta.background : "#000000"
         fragmentShader: Qt.resolvedUrl("shaders/ascii_live.frag.qsb")
     }

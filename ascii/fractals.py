@@ -458,26 +458,39 @@ def colour_params(rng, kind):
     """The banding: how fast the value cycles and where it starts (the live shader gets the same numbers)."""
     lo, hi = {"formula": (0.7, 2.0), "flow": (1.2, 2.4), "smoke": (0.8, 1.6), "kali": (0.6, 1.4), "newton": (1.0, 2.0), "newtonsin": (1.0, 2.0)}.get(kind, (0.9, 1.6))
     # filament fractals glow on a dark ground (steep curve); the ones that fill the whole picture need a flatter one or they come out dim
-    return {"bands": float(rng.uniform(lo, hi)), "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind == "formula" else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
+    return {"bands": float(rng.uniform(lo, hi)) * 0.6, "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind == "formula" else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
 
 
 def palette(rgb):
     """(dark, base, pale) of a colour: the three stops of the gradient."""
     hh, ss, vv = colorsys.rgb_to_hsv(*rgb)
-    return (np.array(colorsys.hsv_to_rgb(hh, min(1.0, ss * 1.1), 0.05), np.float32), np.array(rgb, np.float32),
-            np.array(colorsys.hsv_to_rgb(hh, max(0.0, ss * 0.25), 1.0), np.float32))
+    # soft on the eyes: muted, a little hue drift (cooler shadows, warmer lights), a lifted near-black and no near-white
+    return (np.array(colorsys.hsv_to_rgb((hh - 0.08) % 1, ss * 0.75, 0.30), np.float32),
+            np.array(colorsys.hsv_to_rgb(hh, ss * 0.62, 0.82), np.float32),
+            np.array(colorsys.hsv_to_rgb((hh + 0.08) % 1, ss * 0.30, 0.97), np.float32))
+
+
+INSIDE = 0.75          # the set's inside: a shade under the dark stop, not black
+
+
+def _smooth(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def soft_gradient(val, bands, phase, gamma, dark, base, pale):
+    """The banding as colour, gently: the same steps as the shaders (fractal.frag, FORMULA_FRAG)."""
+    i = 0.5 + 0.5 * np.sin(val * bands * 2 * math.pi + phase)
+    i = np.power(np.clip(i, 0, 1), 1 + (gamma - 1) * 0.35)          # a family's curve, toned down
+    col = dark + (base - dark) * _smooth(0.0, 0.75, i)[..., None]
+    return col + (pale - col) * (_smooth(0.65, 1.0, i) * 0.65)[..., None]
 
 
 def shade(val, inside, rgb, cp):
     """Dark -> the colour -> a pale highlight, in bands (the same steps as fractal.frag)."""
     dark, base, pale = palette(rgb)
-    i = 0.5 + 0.5 * np.sin(val * cp["bands"] * 2 * math.pi + cp["phase"])
-    i = i ** cp.get("gamma", 2.2)                            # mostly dark, filaments glow
-    lo = np.clip(i * 1.8, 0, 1)[..., None]
-    hi = np.clip(i * 2.2 - 1.2, 0, 1)[..., None]
-    img = dark + (base - dark) * lo
-    img = img + (pale - img) * hi * 0.85
-    img[inside] = dark * 0.5
+    img = soft_gradient(val, cp["bands"], cp["phase"], cp.get("gamma", 2.2), dark, base, pale)
+    img[inside] = dark * INSIDE
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
@@ -641,12 +654,10 @@ void main() {
     float val = mix(wa.x, wb.x, wt);
     float insideW = mix(wa.y, wb.y, wt);
     float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
-    i = pow(i, gamma);
-    float lo = clamp(i * 1.8, 0.0, 1.0);
-    float hi = clamp(i * 2.2 - 1.2, 0.0, 1.0);
-    vec3 col = dark.rgb + (base.rgb - dark.rgb) * lo;
-    col = col + (pale.rgb - col) * hi * 0.85;
-    col = mix(col, dark.rgb * 0.5, smoothstep(0.3, 0.7, insideW));
+    i = pow(i, 1.0 + (gamma - 1.0) * 0.35);
+    vec3 col = dark.rgb + (base.rgb - dark.rgb) * smoothstep(0.0, 0.75, i);
+    col = col + (pale.rgb - col) * smoothstep(0.65, 1.0, i) * 0.65;
+    col = mix(col, dark.rgb * 0.75, smoothstep(0.3, 0.7, insideW));
     fragColor = vec4(col, 1.0) * qt_Opacity;
 }
 """
@@ -685,11 +696,6 @@ def _hash22(px, py):
     d = a * (b + np.float32(33.33)) + b * (c + np.float32(33.33)) + c * (a + np.float32(33.33))
     a, b, c = a + d, b + d, c + d
     return _fract((a + b) * c), _fract((a + c) * b)
-
-
-def _smooth(e0, e1, x):
-    t = np.clip((x - e0) / (e1 - e0), 0, 1)
-    return t * t * (3 - 2 * t)
 
 
 def base_constant(spec):
@@ -742,17 +748,12 @@ def world_value(spec, p):
 
 def shade_world(val, insideW, spec):
     dark, base, pale = (np.array([int(spec[k][i:i + 2], 16) / 255 for i in (1, 3, 5)], np.float32) for k in ("dark", "base", "pale"))
-    i = 0.5 + 0.5 * np.sin(val * spec["bands"] * 2 * math.pi + spec["phase"])
-    i = np.power(np.clip(i, 0, 1), spec.get("gamma", 2.2))
-    lo = np.clip(i * 1.8, 0, 1)[..., None]
-    hi = np.clip(i * 2.2 - 1.2, 0, 1)[..., None]
-    col = dark + (base - dark) * lo
-    col = col + (pale - col) * hi * 0.85
+    col = soft_gradient(val, spec["bands"], spec["phase"], spec.get("gamma", 2.2), dark, base, pale)
     w = _smooth(0.3, 0.7, insideW)[..., None]
-    return col + (dark * 0.5 - col) * w
+    return col + (dark * INSIDE - col) * w
 
 
-def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.6):
+def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.55):
     """The picture the shell draws for a live pack at home (1920x1080 RGB uint8). tiles_small: (glyphs, 12, 6) coverage 0..255, dark to light."""
     cw, ch = cell
     tw, th = cols * 2, rows * 2
@@ -765,7 +766,7 @@ def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain
     tex = np.round(np.clip(shade_world(val, ins, spec), 0, 1) * 255) / 255            # an 8-bit texture
     c = tex.reshape(rows, 2, cols, 2, 3).mean(axis=(1, 3))                              # the bilinear sample between 4 texels
     lum = c.max(axis=2)
-    hue = c / np.maximum(lum, 1e-4)[..., None]
+    hue = c / np.maximum(lum, 1e-4)[..., None] * (0.7 + 0.25 * lum)[..., None]    # the ink eases off in the shadows (the glyph's density does most of the brightness)
     n = len(tiles_small)
     idx = np.clip(np.floor(np.power(lum, 0.8) * (n - 1) + 0.5).astype(int), 0, n - 1)
     cover = (tiles_small[idx] / 255.0).transpose(0, 2, 1, 3).reshape(rows * ch, cols * cw)

@@ -234,7 +234,7 @@ def fractal_pack(args):
         Image.fromarray(img).save(src)
         make(argparse.Namespace(
             source=str(src), output=args.output or name + ".asciiwall", cell=[6, 12], cols=960, style="match", font=None,
-            gamma=0.8, levels="auto", gain=GAIN, edge="wrap", seamless=True, max_frames=1))
+            gamma=0.8, levels="keep", gain=1.35, edge="wrap", seamless=True, max_frames=1))
     mf = Path(args.output or name + ".asciiwall") / "manifest.json"
     m = json.loads(mf.read_text())
     m["fractal"], m["seed"] = kind, seed                           # which family Random picked (the picker shows it)
@@ -250,14 +250,15 @@ def redo_preview(pack, m):
     tw = m["tile"][0]
     tiles = [atlas[:, i * tw:(i + 1) * tw] for i in range(m["glyphs"])]
     small = np.stack([t.astype(float).reshape(t.shape[0] // 2, 2, t.shape[1] // 2, 2).mean(axis=(1, 3)) for t in tiles])
-    shot = fractals.render_live_preview(m, small, gain=m.get("gain", 1.6))
+    shot = fractals.render_live_preview(m, small, gain=m.get("gain", LIVE_GAIN))
     Image.fromarray(shot).save(pack / "preview.png")
     thumb = Image.fromarray(shot)
     thumb.thumbnail((960, 960))
     thumb.save(pack / "source.png")
 
 
-LIVE_VERSION = 4        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
+LIVE_GAIN = 1.55       # how much the renderer brightens a live fractal's glyphs
+LIVE_VERSION = 5        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
 
 
 def upgrade_live(pack):
@@ -278,6 +279,10 @@ def upgrade_live(pack):
     m["world"] = round(m["view"][2] * 0.75, 3)
     m["jitter"] = JITTER.get(m["kind"], 0.1)
     m["parallax"] = 0.3
+    if m.get("live_version", 0) < 5:                                   # 5: the softer colours
+        import fractals
+        dark, base, pale = fractals.palette(fractals.hex_rgb(m["colour"]))
+        m.update(dark=fractals.hexs(dark), base=fractals.hexs(base), pale=fractals.hexs(pale), bands=m["bands"] * 0.6, gain=LIVE_GAIN)
     if m["kind"] == "formula":
         m["shader"] = compile_formula_shader(m["params"], pack)
     m["live_version"] = LIVE_VERSION
@@ -346,7 +351,7 @@ def live_pack(args, rgb):
     if spec["kind"] == "formula":                                      # a random formula gets its own shader, compiled now
         shader = compile_formula_shader(spec["params"], out)
     manifest = {"format": 1, "name": out.stem, "live": "fractal", "cell": m["cell"], "glyphs": m["glyphs"], "tile": m["tile"],
-                "frames": 1, "fps": 0.0, "gain": 1.6, "parallax": 0.3, "background": "#000000",
+                "frames": 1, "fps": 0.0, "gain": LIVE_GAIN, "parallax": 0.3, "background": "#000000",
                 "world": round(spec["view"][2] * 0.75, 3), "jitter": JITTER.get(spec["kind"], 0.1), **spec}
     manifest["live_version"] = LIVE_VERSION
     if shader:

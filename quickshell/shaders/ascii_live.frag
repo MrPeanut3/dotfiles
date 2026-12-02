@@ -23,7 +23,7 @@ void main() {
     vec2 f = fract(px / cellPx);
     vec3 c = texture(fractal, (ci + 0.5) * cellPx / gridPx).rgb;
     float l = max(c.r, max(c.g, c.b));
-    vec3 hue = c / max(l, 1e-4);
+    vec3 hue = c / max(l, 1e-4) * (0.7 + 0.25 * l);     // the ink eases off in the shadows
     float idx = floor(pow(l, 0.8) * (tiles - 1.0) + 0.5);
     vec2 e = 0.5 / tilePx;
     float cover = texture(atlas, vec2((idx + clamp(f.x, e.x, 1.0 - e.x)) / tiles, clamp(f.y, e.y, 1.0 - e.y))).r;

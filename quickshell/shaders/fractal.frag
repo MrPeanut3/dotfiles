@@ -188,11 +188,10 @@ void main() {
     float val = mix(wa.x, wb.x, wt);
     float insideW = mix(wa.y, wb.y, wt);
     float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
-    i = pow(i, gamma);
-    float lo = clamp(i * 1.8, 0.0, 1.0);
-    float hi = clamp(i * 2.2 - 1.2, 0.0, 1.0);
-    vec3 col = dark.rgb + (base.rgb - dark.rgb) * lo;
-    col = col + (pale.rgb - col) * hi * 0.85;
-    col = mix(col, dark.rgb * 0.5, smoothstep(0.3, 0.7, insideW));
+    // gentle on the eyes (the same steps as fractals.soft_gradient)
+    i = pow(i, 1.0 + (gamma - 1.0) * 0.35);
+    vec3 col = dark.rgb + (base.rgb - dark.rgb) * smoothstep(0.0, 0.75, i);
+    col = col + (pale.rgb - col) * smoothstep(0.65, 1.0, i) * 0.65;
+    col = mix(col, dark.rgb * 0.75, smoothstep(0.3, 0.7, insideW));
     fragColor = vec4(col, 1.0) * qt_Opacity;
 }
