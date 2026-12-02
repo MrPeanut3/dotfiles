@@ -218,7 +218,7 @@ Item {
     // the pack's five colours (manifest `palette`: ground, shadow, the picked colour, light, pale)
     function pal(i) { return live && meta.palette ? meta.palette[i] : "#000000"; }
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
-    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6 })[meta.kind] : 0
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6, newton: 7, mandelbrot: 8, multibrot: 8 })[meta.kind] : 0
 
     ShaderEffect {
         id: fractalGen
@@ -236,7 +236,7 @@ Item {
         property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
         property real kind: root.kindIndex
         property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60
-        property real power: root.live && meta.params.power ? meta.params.power : 2
+        property real power: root.live && (meta.params.power || meta.params.n) ? (meta.params.power || meta.params.n) : 2
         property real scale: root.live && meta.params.scale ? meta.params.scale : 1
         property real bands: root.live ? meta.bands : 1
         property real phase: root.live ? meta.phase : 0

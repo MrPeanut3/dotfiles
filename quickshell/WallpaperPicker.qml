@@ -53,7 +53,7 @@ PanelWindow {
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
     property string fKind: ""           // "" = random
     readonly property var allKinds: ["deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
-    readonly property var liveKinds: ["formula", "deep", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]
+    readonly property var liveKinds: ["formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)

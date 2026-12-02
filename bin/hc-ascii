@@ -4,7 +4,7 @@
 #   hc-ascii fractal <#rrggbb> [--live] [--kind K] [--stage]
 #                                         a random fractal in that colour (fractal-<colour>-<seed>). --live: no picture, the shell computes
 #                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: deep, julia,
-#                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (live: all but mandelbrot, multibrot, newton, sinejulia)
+#                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (all of them can be live)
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
 #   hc-ascii recolor <pack> <#rrggbb|shuffle>   new colours for a fractal pack, the fractal stays as it is (shuffle: the same colour,

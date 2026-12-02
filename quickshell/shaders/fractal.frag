@@ -12,7 +12,7 @@ layout(std140, binding = 0) uniform buf {
     float spanBase;  // the same at home (span / spanBase = how far zoomed out)
     float theta;     // the plane is turned by this
     float aspect;    // texture width / height
-    float kind;      // 0 julia, 1 sinejulia, 2 kali, 3 flow / smoke, 4 julia z^n + c, 5 newton on sin(z) (cpar.x = the relaxation)
+    float kind;      // 0 julia, 1 sinejulia, 2 kali, 3 flow / smoke, 4 julia z^n + c, 5 newton on sin(z) (cpar.x = the relaxation), 7 newton on z^n - 1, 8 mandelbrot
     float power;     // juliapow's n
     float maxit;
     float scale;     // kali's grid size
@@ -78,12 +78,13 @@ vec2 field(int k, vec2 p, vec2 cc) {
             prev = ln;
         }
         val = log(1.0 + m) * 0.7;
-    } else if (k == 4) {
+    } else if (k == 4 || k == 8) {
         vec2 z = p;
+        if (k == 8) cc = p;
         float mu = 0.0;
         bool esc = false;
         int n = int(power + 0.5);
-        for (int i = 0; i < 160; i++) {
+        for (int i = 0; i < 300; i++) {
             if (float(i) >= maxit) break;
             vec2 zp = z;
             for (int j = 1; j < 6; j++) { if (j >= n) break; zp = cmul(zp, z); }
@@ -93,6 +94,28 @@ vec2 field(int k, vec2 p, vec2 cc) {
         }
         val = esc ? log(1.0 + mu) : 0.0;
         inside = !esc;
+    } else if (k == 7) {
+        vec2 z = p;
+        int n = int(power + 0.5);
+        float root = 0.0;
+        float its = maxit;
+        for (int i = 0; i < 64; i++) {
+            if (float(i) >= maxit) break;
+            vec2 zq = z;                                   // z^(n-1)
+            for (int j = 2; j < 8; j++) { if (j >= n) break; zq = cmul(zq, z); }
+            vec2 d = float(n) * zq + vec2(1e-9, 0.0);
+            vec2 f = cmul(zq, z) - vec2(1.0, 0.0);
+            z -= cmul(f, vec2(d.x, -d.y) / max(dot(d, d), 1e-20));
+            if (!(dot(z, z) < 1e30)) z = vec2(1.0, 0.0);
+            vec2 zn = z;
+            for (int j = 1; j < 8; j++) { if (j >= n) break; zn = cmul(zn, z); }
+            if (length(zn - vec2(1.0, 0.0)) < 1e-4) {
+                root = mod(floor(atan(z.y, z.x) / (6.28318530718 / float(n)) + 0.5), float(n));
+                its = float(i);
+                break;
+            }
+        }
+        val = (root + 1.0 - exp(-0.18 * its)) * 0.9;
     } else if (k == 5) {
         vec2 z = p;
         float root = 0.0;

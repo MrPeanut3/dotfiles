@@ -30,7 +30,7 @@ import numpy as np
 
 W, H = 1920, 1080
 FAMILIES = ["formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
-LIVE = ["formula", "deep", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]      # sinejulia is not live: a thin row of lace on black, or dust, as a wallpaper
+LIVE = list(FAMILIES)                                    # every family can be live
 KALI_N = 6
 SINE_R = 40.0
 DEEP_SHARE = 0.5       # how often Random (`formula`) is a deep zoom instead of an invented formula
@@ -77,9 +77,10 @@ def escape(z0, c, maxit, power=2):
 # constants, and keeps the one whose picture has the most real detail. A formula is a program in postfix: [[op, re, im], ...] (re, im are
 # the constant of a "k" instruction). The same program runs in numpy (the preview, `run_program`) and as GLSL (`glsl_program`, compiled into the
 # pack as its own shader), so the two do the same thing.
-UNARY = {"neg": 2.0, "conj": 1.6, "sq": 3.0, "cube": 1.2, "pow4": 0.8, "fold": 2.0, "sin": 2.2, "cos": 1.4, "exp": 1.2, "inv": 1.0}
-WILD = {"conj", "fold", "sin", "cos", "exp", "inv"}               # the operations that are not polynomial: they make the pictures different
-BINARY = {"add": 2.0, "mul": 2.0, "sub": 1.0}
+UNARY = {"neg": 1.5, "conj": 1.6, "sq": 3.0, "cube": 1.2, "pow4": 0.8, "fold": 1.5, "sin": 1.8, "cos": 1.4, "exp": 1.2, "inv": 1.0,
+         "tan": 0.8, "log": 0.9, "sqrt": 0.9, "rabs": 0.8, "iabs": 0.8, "swap": 0.7}
+BINARY = {"add": 2.0, "mul": 2.0, "sub": 1.0, "div": 0.8}
+MAX_OPS = 48                                                     # longer programs would be too slow for the GPU every frame
 Q = 1024.0                                                       # constants are multiples of 1/1024, so numpy and GLSL see the same number
 
 
@@ -108,6 +109,20 @@ def u_apply(op, a):
         return e * np.cos(a.imag) + 1j * e * np.sin(a.imag)
     if op == "inv":
         return np.conj(a) / np.maximum(a.real * a.real + a.imag * a.imag, 1e-8)
+    if op == "tan":
+        x, y = 2 * a.real, np.clip(2 * a.imag, -40, 40)
+        d = np.maximum(np.cos(x) + np.cosh(y), 1e-8)
+        return np.sin(x) / d + 1j * np.sinh(y) / d
+    if op == "log":
+        return np.log(np.maximum(np.abs(a), 1e-8)) + 1j * np.angle(a)
+    if op == "sqrt":
+        return np.sqrt(np.abs(a)) * np.exp(0.5j * np.angle(a))
+    if op == "rabs":
+        return np.abs(a.real) + 1j * a.imag
+    if op == "iabs":
+        return a.real + 1j * np.abs(a.imag)
+    if op == "swap":
+        return a.imag + 1j * a.real
     raise ValueError(op)
 
 
@@ -124,36 +139,36 @@ def run_program(prog, z, c, p):
             st.append(np.complex64(complex(x, y)) + 0 * z)
         elif op in BINARY:
             b, a = st.pop(), st.pop()
-            st.append(a + b if op == "add" else a * b if op == "mul" else a - b)
+            st.append(a + b if op == "add" else a * b if op == "mul" else a - b if op == "sub" else a * u_apply("inv", b))
         else:
             st.append(u_apply(op, st.pop()))
     return st[-1]
 
 
 def random_program(rng):
-    """z -> F(z) + c, F a random expression of z and constants (and sometimes the pixel p), 2-3 levels deep."""
+    """z -> F(z) + c (now and then times c, or without c at all), F a random expression of z, c, constants and the pixel p, up to 5
+    levels deep. Nothing is asked of it beyond using z."""
     def pick(table):
         names = list(table)
         w = np.array([table[n] for n in names])
         return names[int(rng.choice(len(names), p=w / w.sum()))]
     def const():
-        m, a = rng.uniform(0.4, 1.4), rng.uniform(0, 2 * math.pi)
+        m, a = 10 ** rng.uniform(-1.3, 0.45), rng.uniform(0, 2 * math.pi)
         return ["k", round(m * math.cos(a) * Q) / Q, round(m * math.sin(a) * Q) / Q]
     def gen(depth):
         r = rng.random()
-        if depth == 0 or r < 0.2:
+        if depth == 0 or r < 0.15:
             r2 = rng.random()
-            return [["z", 0, 0]] if r2 < 0.65 else [const()] if r2 < 0.92 else [["p", 0, 0]]
-        if r < 0.62:
+            return [["z", 0, 0]] if r2 < 0.62 else [const()] if r2 < 0.86 else [["c", 0, 0]] if r2 < 0.93 else [["p", 0, 0]]
+        if r < 0.6:
             return gen(depth - 1) + [[pick(UNARY), 0, 0]]
         return gen(depth - 1) + gen(depth - 1) + [[pick(BINARY), 0, 0]]
     while True:
-        body = gen(int(rng.integers(2, 4)))
-        n_z = sum(1 for i in body if i[0] == "z")
-        wild = any(i[0] in WILD for i in body)
-        if n_z >= 1 and len(body) >= 3 and (wild or rng.random() < 0.1):
+        body = gen(int(rng.integers(1, 6)))
+        if any(i[0] == "z" for i in body) and len(body) <= MAX_OPS:
             break
-    return body + [["c", 0, 0], ["add", 0, 0]]
+    r = rng.random()
+    return body + ([["c", 0, 0], ["add", 0, 0]] if r < 0.84 else [["c", 0, 0], ["mul", 0, 0]] if r < 0.94 else [])
 
 
 def glsl_program(prog):
@@ -169,11 +184,13 @@ def glsl_program(prog):
             continue
         if op in BINARY:
             b, a = st.pop(), st.pop()
-            expr = {"add": f"({a} + {b})", "sub": f"({a} - {b})", "mul": f"cmul({a}, {b})"}[op]
+            expr = {"add": f"({a} + {b})", "sub": f"({a} - {b})", "mul": f"cmul({a}, {b})", "div": f"cmul({a}, cinv({b}))"}[op]
         else:
             a = st.pop()
             expr = {"neg": f"(-{a})", "conj": f"vec2(({a}).x, -({a}).y)", "sq": f"cmul({a}, {a})", "cube": f"cmul(cmul({a}, {a}), {a})",
-                    "pow4": f"csq(cmul({a}, {a}))", "fold": f"abs({a})", "sin": f"csin({a})", "cos": f"ccos({a})", "exp": f"cexp({a})", "inv": f"cinv({a})"}[op]
+                    "pow4": f"csq(cmul({a}, {a}))", "fold": f"abs({a})", "sin": f"csin({a})", "cos": f"ccos({a})", "exp": f"cexp({a})", "inv": f"cinv({a})",
+                    "tan": f"ctan({a})", "log": f"clog({a})", "sqrt": f"croot({a})", "rabs": f"vec2(abs(({a}).x), ({a}).y)",
+                    "iabs": f"vec2(({a}).x, abs(({a}).y))", "swap": f"({a}).yx"}[op]
         lines.append(f"    vec2 t{n} = {expr};")
         st.append(f"t{n}")
     lines.append(f"    return {st[-1]};")
@@ -185,7 +202,11 @@ def trap_dist(za, mode, t):
         return np.abs(za - np.complex64(complex(t[0], t[1])))
     if mode == 2:                                                    # a cross
         return np.minimum(np.abs(za.real - t[0]), np.abs(za.imag - t[1]))
-    return np.abs(np.abs(za) - t[2])                                 # a circle
+    if mode == 3:
+        return np.abs(np.abs(za) - t[2])                             # a circle
+    if mode == 4:
+        return np.sqrt(np.minimum(np.abs(za.real * za.imag), 1e6))   # the two axes, as hyperbolas
+    return np.abs((za.real - t[0]) - (za.imag - t[1]))               # a diagonal
 
 
 def f_formula(p, P, c=None):
@@ -237,7 +258,7 @@ def f_julia(p, P, c=None):
     return np.log1p(mu), mu == 0
 
 
-def f_mandelbrot(p, P):
+def f_mandelbrot(p, P, c=None):
     mu = escape(p, p, P.get("maxit", 300), P.get("power", 2))
     return np.log1p(mu), mu == 0
 
@@ -264,7 +285,7 @@ def f_sinejulia(p, P, c=None):
     return np.log1p(mu).reshape(p.shape), inside.reshape(p.shape)
 
 
-def f_newton(p, P):
+def f_newton(p, P, c=None):
     n = P["n"]
     z = p.astype(np.complex64)
     root = np.zeros(z.shape, np.float32)
@@ -349,17 +370,19 @@ DEEP_MIN_SPAN = 8e-4                    # the shader's float32 turns blocky not 
 
 
 def deep_program(rng):
-    """z^2 + c mostly; sometimes z^3 + c, or z^2 plus a small random extra term (the same shapes, bent into new ones)."""
+    """z^2 + c, z^3 + c, z^2 plus a random extra term, or any random formula at all."""
     sq = [["z", 0, 0], ["sq", 0, 0]]
     r = rng.random()
-    if r < 0.5:
+    if r < 0.25:
+        return random_program(rng)
+    if r < 0.55:
         body = sq
-    elif r < 0.62:
+    elif r < 0.65:
         body = [["z", 0, 0], ["cube", 0, 0]]
     else:
-        m, a = rng.uniform(0.03, 0.22), rng.uniform(0, 2 * math.pi)
+        m, a = 10 ** rng.uniform(-2.0, 0.1), rng.uniform(0, 2 * math.pi)
         k = ["k", round(m * math.cos(a) * Q) / Q, round(m * math.sin(a) * Q) / Q]
-        extra = str(rng.choice(["cube", "pow4", "sin", "exp"]))
+        extra = str(rng.choice(list(UNARY)))
         body = sq + [["z", 0, 0], [extra, 0, 0], k, ["mul", 0, 0], ["add", 0, 0]]
     return body + [["c", 0, 0], ["add", 0, 0]]
 
@@ -447,7 +470,7 @@ def deep_params(rng):
     """-> (params, view) of one deep zoom, or None."""
     spiral = rng.random() < 0.5                  # half of them wind round a spiral point of z^2 + c
     prog = [["z", 0, 0], ["sq", 0, 0], ["c", 0, 0], ["add", 0, 0]] if spiral else deep_program(rng)
-    span = float(10 ** rng.uniform(math.log10(DEEP_MIN_SPAN), -1.5 if spiral else -1.2))
+    span = float(10 ** rng.uniform(math.log10(DEEP_MIN_SPAN), -1.5 if spiral else 0.3))
     if spiral:
         c = spiral_point(rng)
         at = None if c is None else (c.real, c.imag)
@@ -473,7 +496,7 @@ def deep_params(rng):
     out = val[~inside]
     if out.size < 200:
         return None
-    lo, hi = np.quantile(out, [float(rng.uniform(0.04, 0.25)), 0.97])
+    lo, hi = np.quantile(out, [float(rng.uniform(0.0, 0.5)), 0.97])
     if hi - lo < 0.02:
         return None
     P["floor"], P["vscale"] = round(float(lo), 5), round(float(rng.uniform(2.6, 4.2) / (hi - lo)), 4)
@@ -496,8 +519,8 @@ def shapely(val, inside):
     return float(min(q.mean() for q in quarters)) * max(0.05, 1.0 - abs(calm - 0.2) * 2.0) * max(0.05, 1.0 - static * 2.5) * (1.0 - frac_in * 2.0)
 
 
-def pick_deep(rng, tries=12):
-    """The deep zoom, of a few, that looks most like one of the classic ones (`shapely`)."""
+def pick_deep(rng, tries=3):
+    """A deep zoom: the better of just a few (`shapely`), so odd ones get through."""
     best, best_s, found = None, -1.0, 0
     for _ in range(tries * 4):
         d = deep_params(rng)
@@ -551,17 +574,16 @@ def dense(val, inside):
 def random_params(kind, rng, live=False):
     """-> (params, view) with view = (cx, cy, span, theta). Wide views: the whole shape shows."""
     if kind == "formula":
-        vmode = int(rng.choice([0, 1, 1, 2, 3]))                    # 0 escape time; 1 point / 2 cross / 3 circle orbit trap
-        P = {"prog": random_program(rng), "maxit": 100, "R": 16.0 if vmode == 0 else 64.0, "mode": "julia", "vmode": vmode,
-             "vscale": float(rng.uniform(0.6, 1.6)) if vmode == 0 else float(rng.uniform(1.2, 3.0)),
-             "trap": [round(float(rng.uniform(-1, 1)) * Q) / Q, round(float(rng.uniform(-1, 1)) * Q) / Q, round(float(rng.uniform(0.3, 1.6)) * Q) / Q]}
-        cm = rng.uniform(0.1, 1.1)
-        ca = rng.uniform(0, 2 * math.pi)
+        vmode = int(rng.integers(0, 6))                             # 0 escape time; 1 point / 2 cross / 3 circle / 4 axes / 5 diagonal trap
+        P = {"prog": random_program(rng), "maxit": int(rng.integers(30, 220)), "R": float(round(10 ** rng.uniform(0.6, 3.0), 2)),
+             "mode": "julia", "vmode": vmode, "vscale": float(10 ** rng.uniform(-0.4, 0.6)),
+             "trap": [round(float(rng.uniform(-2, 2)) * Q) / Q, round(float(rng.uniform(-2, 2)) * Q) / Q, round(float(rng.uniform(0.05, 3.0)) * Q) / Q]}
+        cm, ca = 10 ** rng.uniform(-1.5, 0.4), rng.uniform(0, 2 * math.pi)
         P["c"] = [round(cm * math.cos(ca) * Q) / Q, round(cm * math.sin(ca) * Q) / Q]
-        if not live and rng.random() < 0.3:                         # a Mandelbrot-style one: c is the pixel
+        if rng.random() < 0.4:                                      # a Mandelbrot-style one: c is the pixel
             P["mode"] = "mandel"
-            P["z0"] = [0.0, 0.0] if rng.random() < 0.5 else [round(rng.uniform(-0.6, 0.6) * Q) / Q, round(rng.uniform(-0.6, 0.6) * Q) / Q]
-        return P, (float(rng.uniform(-0.3, 0.3)), float(rng.uniform(-0.3, 0.3)), float(rng.uniform(2.4, 4.5)), float(rng.uniform(0, 2 * math.pi)))
+            P["z0"] = [0.0, 0.0] if rng.random() < 0.5 else [round(rng.uniform(-1.5, 1.5) * Q) / Q, round(rng.uniform(-1.5, 1.5) * Q) / Q]
+        return P, (float(rng.uniform(-2, 2)), float(rng.uniform(-2, 2)), float(10 ** rng.uniform(-1.3, 1.1)), float(rng.uniform(0, 2 * math.pi)))
     if kind == "julia":
         return {"t": float(rng.uniform(0, 2 * math.pi)), "d": float(rng.uniform(0.0, 0.08)), "dir": float(rng.uniform(0, 2 * math.pi)), "maxit": 160}, (rng.uniform(-0.2, 0.2), rng.uniform(-0.2, 0.2), rng.uniform(2.6, 3.8), rng.uniform(0, 2 * math.pi))
     if kind == "juliapow":
@@ -598,22 +620,34 @@ def random_params(kind, rng, live=False):
     raise ValueError(kind)
 
 
-DENSE_LIVE = ("julia", "juliapow", "formula")      # the escape-time families that need a dense view for an endless world
+DENSE_LIVE = ("julia", "juliapow")      # the escape-time families that need a dense view for an endless world
 
 
 def live_view(kind, P, v, rng):
     """A live fractal's home view is zoomed into the part of the set where the filigree is, so every cell of the endless world is dense."""
     cx, cy, span, theta = v
-    f = {"julia": 0.38, "juliapow": 0.4, "formula": 0.42}[kind]
+    f = {"julia": 0.38, "juliapow": 0.4}[kind]
     return (cx + float(rng.uniform(-0.8, 0.8)), cy + float(rng.uniform(-0.8, 0.8)), span * f, theta)
+
+
+def blank(val, inside):
+    """Nothing to see: (nearly) the whole picture is one value, or only a smooth wash with no fine structure anywhere."""
+    m = np.where(inside | ~np.isfinite(val), -1.0, val)
+    _, n = np.unique(np.round(m * 8), return_counts=True)
+    blur = (m[:-2, 1:-1] + m[2:, 1:-1] + m[1:-1, :-2] + m[1:-1, 2:]) / 4
+    return float(n.max()) / m.size > 0.92 or float((np.abs(m[1:-1, 1:-1] - blur) > 0.12).mean()) < 0.025
 
 
 def pick(kind, rng, tries=16, live=False):
     if kind == "deep":
         return pick_deep(rng)
     best, best_s = None, -1.0
-    if kind == "formula":
-        tries = 60                                                   # random formulas are mostly dull: look at many, keep the best
+    if kind == "formula":                                            # no taste applied: the first random one that shows anything at all
+        for _ in range(400):
+            P, v = random_params(kind, rng, live)
+            if not blank(*FIELD[kind](view(*v, 112, 63), P)):
+                break
+        return P, v
     dense_live = live and kind in DENSE_LIVE
     if dense_live:
         tries = 80
@@ -621,12 +655,8 @@ def pick(kind, rng, tries=16, live=False):
         P, v = random_params(kind, rng, live)
         if dense_live:
             v = live_view(kind, P, v, rng)
-        if kind == "formula" and not dense_live and best_s > 0.14:
-            break
         val, inside = FIELD[kind](view(*v, 112, 63), P)
         s = dense(val, inside) if dense_live else busy(val, inside)
-        if dense_live and kind == "formula" and s > 0.3 and best_s > 0.3:
-            break
         if s > best_s:
             best, best_s = (P, v), s
     return best
@@ -815,6 +845,10 @@ vec2 csin(vec2 a) { float y = clamp(a.y, -40.0, 40.0); return vec2(sin(a.x) * co
 vec2 ccos(vec2 a) { float y = clamp(a.y, -40.0, 40.0); return vec2(cos(a.x) * cosh(y), -sin(a.x) * sinh(y)); }
 vec2 cexp(vec2 a) { float e = exp(clamp(a.x, -20.0, 8.0)); return vec2(e * cos(a.y), e * sin(a.y)); }
 vec2 cinv(vec2 a) { return vec2(a.x, -a.y) / max(dot(a, a), 1e-8); }
+vec2 ctan(vec2 a) { float x = 2.0 * a.x; float y = clamp(2.0 * a.y, -40.0, 40.0); return vec2(sin(x), sinh(y)) / max(cos(x) + cosh(y), 1e-8); }
+float carg(vec2 a) { return dot(a, a) > 0.0 ? atan(a.y, a.x) : 0.0; }
+vec2 clog(vec2 a) { return vec2(log(max(length(a), 1e-8)), carg(a)); }
+vec2 croot(vec2 a) { float h = 0.5 * carg(a); return sqrt(length(a)) * vec2(cos(h), sin(h)); }
 vec2 F(vec2 z, vec2 c, vec2 p) {
 @BODY@
 }
@@ -911,7 +945,9 @@ def formula_shader(P):
     t = P.get("trap", [0, 0, 1])
     trap_body = {1: f"    return length(z - vec2({t[0]:.10f}, {t[1]:.10f}));",
                  2: f"    return min(abs(z.x - {t[0]:.10f}), abs(z.y - {t[1]:.10f}));",
-                 3: f"    return abs(length(z) - {t[2]:.10f});"}.get(vmode, "    return 0.0;")
+                 3: f"    return abs(length(z) - {t[2]:.10f});",
+                 4: "    return sqrt(min(abs(z.x * z.y), 1000000.0));",
+                 5: f"    return abs((z.x - {t[0]:.10f}) - (z.y - {t[1]:.10f}));"}.get(vmode, "    return 0.0;")
     if P.get("mode") == "mandel":
         c, z0 = "pz", "vec2(%.10f, %.10f)" % tuple(P["z0"])
     else:
