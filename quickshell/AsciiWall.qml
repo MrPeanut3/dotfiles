@@ -179,35 +179,33 @@ Item {
     readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
     readonly property real ux: panX * unitsPerPx
     readonly property real uy: panY * unitsPerPx
-    // the view as the shader needs it: { centre: [x, y], c: [re, im] }
+    // the view as the shader needs it: { centre: [x, y], c: [re, im] }. The pan only MOVES the view over the fractal's plane (nothing is
+    // regenerated or morphed): `centre` is the home view plus the pan. The constant `c` is the pack's own, fixed (kali alone lets it
+    // drift slowly with the place, so that its mirrored grid never repeats exactly). Nothing ends: the shader turns the plane into an
+    // endless world of cells (see fractal.frag), so every place has a fractal in it.
     readonly property var eff: live ? effective() : ({ centre: [0, 0], c: [0, 0] })
     function effective() {
         const P = meta.params, v = meta.view;
+        // the pan moves the picture along the SCREEN's axes, whatever angle the view is turned by
+        const th = v[3], dx = ux * Math.cos(th) - uy * Math.sin(th), dy = ux * Math.sin(th) + uy * Math.cos(th);
+        const x = v[0] + dx, y = v[1] + dy;
         switch (meta.kind) {
-        case "julia": {                      // the view stays; the pan walks the constant round the main cardioid (and out): endless morphing
-            const t = P.t + 0.6 * ux, dir = P.dir + 0.4 * uy;
-            return { centre: [v[0], v[1]], c: [0.5 * Math.cos(t) - 0.25 * Math.cos(2 * t) + P.d * Math.cos(dir), 0.5 * Math.sin(t) - 0.25 * Math.sin(2 * t) + P.d * Math.sin(dir)] };
+        case "julia": {
+            const t = P.t, dir = P.dir;
+            return { centre: [x, y], c: [0.5 * Math.cos(t) - 0.25 * Math.cos(2 * t) + P.d * Math.cos(dir), 0.5 * Math.sin(t) - 0.25 * Math.sin(2 * t) + P.d * Math.sin(dir)] };
         }
-        case "sinejulia": {                  // a row of lace goes on sideways for ever; the pan up and down turns the constant
-            const r = Math.hypot(P.c[0], P.c[1]), a = Math.atan2(P.c[1], P.c[0]) + 0.3 * uy;
-            return { centre: [v[0] + ux, v[1]], c: [r * Math.cos(a), r * Math.sin(a)] };
-        }
-        case "kali": {                       // a mirrored grid in every direction, whose constant drifts slowly, so it never repeats
-            const x = v[0] + ux, y = v[1] + uy;
+        case "sinejulia":
+            return { centre: [x, y], c: [P.c[0], P.c[1]] };
+        case "kali":
             return { centre: [x, y], c: [P.c[0] + 0.06 * (Math.sin(0.37 * x) - Math.sin(0.37 * v[0])), P.c[1] + 0.06 * (Math.cos(0.29 * y) - Math.cos(0.29 * v[1]))] };
-        }
-        case "formula": {                    // a random formula (its own shader): the pan walks its constant round a small circle, and turns the plane
-            const a = P.morph || 0.07, t = 0.6 * ux;
-            return { centre: [v[0], v[1]], c: [P.c[0] + a * (Math.cos(t) - 1), P.c[1] + a * Math.sin(t)] };
-        }
-        case "juliapow": {                   // z^n + c: the pan walks the constant round a circle (and breathes its size)
-            const t = P.t + 0.6 * ux, r = P.r * (1 + 0.12 * Math.sin(0.5 * uy));
-            return { centre: [v[0], v[1]], c: [r * Math.cos(t), r * Math.sin(t)] };
-        }
-        case "newtonsin":                    // an endless row of roots sideways; the pan up and down changes the relaxation (the pattern's character)
-            return { centre: [v[0] + ux, v[1]], c: [P.h + 0.3 * Math.sin(0.5 * uy), 0] };
+        case "formula":
+            return { centre: [x, y], c: [P.c[0], P.c[1]] };
+        case "juliapow":
+            return { centre: [x, y], c: [P.r * Math.cos(P.t), P.r * Math.sin(P.t)] };
+        case "newtonsin":
+            return { centre: [x, y], c: [P.h, 0] };
         default:                             // flow / smoke: waves of incommensurate frequencies, endless as they are
-            return { centre: [v[0] + ux, v[1] + uy], c: [0, 0] };
+            return { centre: [x, y], c: [0, 0] };
         }
     }
     readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
@@ -221,7 +219,11 @@ Item {
         property vector2d centre: Qt.vector2d(root.eff.centre[0], root.eff.centre[1])
         property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
         property real span: root.liveSpan
-        property real theta: root.live ? meta.view[3] + (meta.kind === "formula" ? 0.3 * root.uy : 0) : 0
+        property real theta: root.live ? meta.view[3] : 0
+        property vector2d home: root.live ? Qt.vector2d(meta.view[0], meta.view[1]) : Qt.vector2d(0, 0)
+        property real cellsz: root.live && meta.world ? meta.world : 0
+        property real jitter: root.live && meta.jitter ? meta.jitter : 0.1
+        property real seed: root.live && meta.seed ? (meta.seed % 997) + 0.5 : 0.5
         property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
         property real kind: root.kindIndex
         property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60

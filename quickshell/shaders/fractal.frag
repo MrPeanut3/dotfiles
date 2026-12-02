@@ -18,6 +18,10 @@ layout(std140, binding = 0) uniform buf {
     float bands;
     float phase;
     float gamma;     // the brightness curve of the bands
+    vec2 home;       // the view's centre at home: the middle of cell (0,0)
+    float cellsz;    // size of one cell of the endless world, in plane units (0: no cells, the plain plane)
+    float jitter;    // how far each cell's constant strays from the base one
+    float seed;
     vec4 dark;
     vec4 base;
     vec4 pale;
@@ -28,21 +32,17 @@ vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y *
 
 float wave(vec4 w, vec2 a) { return w.w * sin(w.x * a.x + w.y * a.y + w.z); }
 
-void main() {
-    vec2 uv = qt_TexCoord0;
-    vec2 q = vec2((uv.x - 0.5) * span * aspect, (uv.y - 0.5) * span);
-    vec2 rot = vec2(cos(theta), sin(theta));
-    vec2 p = centre + vec2(q.x * rot.x - q.y * rot.y, q.x * rot.y + q.y * rot.x);
+// the fractal's value at plane point p for constant cc: (val, inside)
+vec2 field(int k, vec2 p, vec2 cc) {
     float val = 0.0;
     bool inside = false;
-    int k = int(kind + 0.5);
     if (k == 0) {
         vec2 z = p;
         float mu = 0.0;
         bool esc = false;
         for (int i = 0; i < 256; i++) {
             if (float(i) >= maxit) break;
-            z = cmul(z, z) + cpar;
+            z = cmul(z, z) + cc;
             float r2 = dot(z, z);
             if (r2 > 256.0) { mu = float(i) + 1.0 - log(max(log(max(sqrt(r2), 1.0001)), 1e-6)) / log(2.0); esc = true; break; }
         }
@@ -55,7 +55,7 @@ void main() {
         for (int i = 0; i < 128; i++) {
             if (float(i) >= maxit) break;
             float y = clamp(z.y, -60.0, 60.0);
-            z = cmul(cpar, vec2(sin(z.x) * cosh(y), cos(z.x) * sinh(y)));
+            z = cmul(cc, vec2(sin(z.x) * cosh(y), cos(z.x) * sinh(y)));
             float r = length(z);
             if (!(r < 1e30)) r = 80.0;
             if (r > 40.0) { mu = float(i) + 1.0 - log(log(max(r, 1.0001)) / log(40.0) + 1e-6) / 1.5; esc = true; break; }
@@ -69,7 +69,7 @@ void main() {
         float prev = length(z);
         for (int i = 0; i < 6; i++) {
             float d = max(dot(z, z), 1e-4);
-            z = abs(z) / d - cpar;
+            z = abs(z) / d - cc;
             float ln = length(z);
             m += abs(ln - prev);
             prev = ln;
@@ -84,7 +84,7 @@ void main() {
             if (float(i) >= maxit) break;
             vec2 zp = z;
             for (int j = 1; j < 6; j++) { if (j >= n) break; zp = cmul(zp, z); }
-            z = zp + cpar;
+            z = zp + cc;
             float r2 = dot(z, z);
             if (r2 > 256.0) { mu = float(i) + 1.0 - log(max(log(max(sqrt(r2), 1.0001)), 1e-6)) / log(float(n)); esc = true; break; }
         }
@@ -100,7 +100,7 @@ void main() {
             if (!done) {
                 float y2 = clamp(2.0 * z.y, -60.0, 60.0);
                 vec2 t = vec2(sin(2.0 * z.x), sinh(y2)) / (cos(2.0 * z.x) + cosh(y2));
-                z = z - cpar.x * t;
+                z = z - cc.x * t;
                 float yy = clamp(z.y, -60.0, 60.0);
                 if (length(vec2(sin(z.x) * cosh(yy), cos(z.x) * sinh(yy))) < 1e-3) {
                     root = mod(floor(z.x / 3.14159265359 + 0.5), 4.0);
@@ -116,6 +116,59 @@ void main() {
         vec2 uu = p + 2.4 * vec2(a0, a1);
         float f = wave(w6, uu) + wave(w7, uu) + wave(w8, uu) + wave(w9, uu) + wave(w10, uu);
         val = f * 0.5 + 0.5;
+    }
+    return vec2(val, inside ? 1.0 : 0.0);
+}
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+void main() {
+    vec2 uv = qt_TexCoord0;
+    vec2 q = vec2((uv.x - 0.5) * span * aspect, (uv.y - 0.5) * span);
+    vec2 rot = vec2(cos(theta), sin(theta));
+    vec2 p = centre + vec2(q.x * rot.x - q.y * rot.y, q.x * rot.y + q.y * rot.x);
+    int k = int(kind + 0.5);
+    float val = 0.0;
+    bool inside = false;
+    if (k == 2 || k == 3 || cellsz <= 0.0) {          // kali and flow already go on for ever
+        vec2 fv = field(k, p, cpar);
+        val = fv.x;
+        inside = fv.y > 0.5;
+    } else {
+        // An endless world of cells: cell (0,0) is the fractal as made; every other cell is its own variation of it (constant, size, turn
+        // and place, from a hash of the cell), and the four cells around a point are blended, so travelling goes from one into the next.
+        vec2 u = (p - home) / cellsz;
+        vec2 i0 = floor(u);
+        vec2 f = u - i0;
+        vec2 w1 = smoothstep(vec2(0.3), vec2(0.7), f);
+        float v = 0.0;
+        float ins = 0.0;
+        for (int n = 0; n < 4; n++) {
+            vec2 o = vec2(float(n - (n / 2) * 2), float(n / 2));
+            vec2 id = i0 + o;
+            float wgt = (o.x > 0.5 ? w1.x : 1.0 - w1.x) * (o.y > 0.5 ? w1.y : 1.0 - w1.y);
+            if (wgt < 0.001) continue;
+            vec2 ra = hash22(id + seed);
+            vec2 rb = hash22(id + seed + 17.31);
+            vec2 rc = hash22(id + seed + 41.7);
+            bool neutral = (abs(id.x) + abs(id.y)) < 0.5;
+            vec2 jit = neutral ? vec2(0.0) : (ra - 0.5) * 0.5;
+            float zr = neutral ? 1.0 : mix(0.8, 1.3, rb.x);
+            float ang = neutral ? 0.0 : (rb.y - 0.5) * 6.2831853;
+            vec2 cc = neutral ? cpar : cpar + jitter * (rc - 0.5) * 2.0;
+            vec2 d = p - (home + (id + jit) * cellsz);
+            vec2 r2 = vec2(cos(ang), sin(ang));
+            vec2 zl = home + vec2(d.x * r2.x - d.y * r2.y, d.x * r2.y + d.y * r2.x) * zr;
+            vec2 fv = field(k, zl, cc);
+            v += wgt * fv.x;
+            ins += wgt * fv.y;
+        }
+        val = v;
+        inside = ins > 0.5;
     }
     float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
     i = pow(i, gamma);
