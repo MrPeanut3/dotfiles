@@ -1,82 +1,128 @@
+<div align="center">
+
 # dotfiles
 
-A Hyprland desktop with a Quickshell shell, on an endless desktop (no workspaces). For Arch Linux.
+**A Hyprland desktop with its own Quickshell shell, on an endless desktop.**<br>
+No workspaces: windows float where you put them and you move the view.
+
+![Arch Linux](https://img.shields.io/badge/Arch_Linux-1793D1?style=flat-square&logo=archlinux&logoColor=white)
+![Hyprland](https://img.shields.io/badge/Hyprland-0.57-58E1FF?style=flat-square&logo=hyprland&logoColor=black)
+![Quickshell](https://img.shields.io/badge/Quickshell-QML-41CD52?style=flat-square&logo=qt&logoColor=white)
+
+[Install](#install) · [Features](#features) · [Keys](#keys) · [Guide](docs/GUIDE.md) · [From an empty disk](INSTALL.md)
+
+<img src="assets/desktop.jpg" alt="The desktop: top bar, two terminals and a live ASCII fractal wallpaper" width="100%">
+
+</div>
+
+> [!WARNING]
+> **This project is AI-made.** The code, configs, patches and docs were written by an AI (Claude, through Claude Code)
+> at the direction of the repo's owner. It has been used and tested on very few machines and has had no independent
+> code review. The setup installs packages, replaces configs, patches a window manager plugin and can replace your
+> login screen, with `sudo`. **Read the scripts before you run them**, keep backups, and use it at your own risk.
+
+## Features
+
+- **Endless desktop** (hypr-canvas): pan, zoom, an overview of everything, windows that never spawn on top of each other
+- **A whole shell** in Quickshell: bar, launcher with calculator, emoji and clipboard, notifications, calendar, volume, tray, lock screen, power menu, screenshots and screen recording
+- **Colours from the wallpaper:** shell, borders, terminal and GTK apps follow the picture
+- **Live ASCII fractals:** wallpapers computed on the GPU that never end, move with the desktop and follow the mouse
+- **Screen saver** that dives into a fractal, and an **Effects** page to tune it all
+- **Animated login screen** (ly), optional
+
+<table>
+<tr>
+<td width="50%"><img src="assets/wallpaper-pink.jpg" alt="A pink live ASCII fractal"></td>
+<td width="50%"><img src="assets/wallpaper-red.jpg" alt="A red live ASCII fractal"></td>
+</tr>
+<tr>
+<td align="center">Every colour on screen follows the wallpaper</td>
+<td align="center">Make a new fractal in any colour from the picker</td>
+</tr>
+<tr>
+<td><img src="assets/picker.jpg" alt="The wallpaper picker"></td>
+<td><img src="assets/effects.jpg" alt="The Effects page"></td>
+</tr>
+<tr>
+<td align="center">Wallpaper picker (Super+W)</td>
+<td align="center">Effects and screen saver</td>
+</tr>
+<tr>
+<td><img src="assets/launcher.jpg" alt="The launcher"></td>
+<td><img src="assets/desktop.jpg" alt="Terminals on the desktop"></td>
+</tr>
+<tr>
+<td align="center">Launcher (Super+Space)</td>
+<td align="center">fish in kitty, with its own fastfetch</td>
+</tr>
+</table>
 
 ## Install
 
-    sudo pacman -S --needed git
-    git clone https://github.com/MrPeanut3/dotfiles ~/dotfiles
-    cd ~/dotfiles && ./setup.sh
+On Arch Linux, as your own user:
 
-- **No Arch yet?** [INSTALL.md](INSTALL.md) starts from an empty disk.
-- **Have Claude Code?** Paste the prompt in [PROMPT.md](PROMPT.md) and it walks you through.
-- **Update:** `~/dotfiles/update.sh`
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/MrPeanut3/dotfiles/main/get.sh)
+```
 
-Setup replaces your Hyprland, kitty and fish configs; the old files are kept as `*.before-hyprland-config`
-(`./install.sh undo` puts them back).
+That puts the files in `~/dotfiles` and runs the setup. It checks the system, asks for your keyboard layout, main monitor
+and whether you want the login screen, shows what it is going to do and waits for your OK. Reboot when it's done.
+
+To look first without changing anything, add `--dry-run` to the end of that line. Or do it by hand:
+
+```bash
+sudo pacman -S --needed git
+git clone https://github.com/MrPeanut3/dotfiles ~/dotfiles
+cd ~/dotfiles && ./setup.sh
+```
+
+> [!IMPORTANT]
+> The setup replaces your Hyprland, kitty and fish configs. The old files are kept as `*.before-hyprland-config`,
+> and `~/dotfiles/install.sh undo` puts them back.
+
+| | |
+|---|---|
+| No Arch yet | [INSTALL.md](INSTALL.md) starts from an empty disk |
+| Have Claude Code | paste the prompt in [PROMPT.md](PROMPT.md) |
+| Update | `~/dotfiles/update.sh` |
+| Undo | `~/dotfiles/install.sh undo` |
+
+## Keys
+
+| Keys | Does |
+|---|---|
+| Super+/ | show all the keys |
+| Super+Q / Super+E / Super+B | terminal / files / Firefox |
+| Super+Space | launcher |
+| Super+C | close the window |
+| Super+middle drag, Super+arrows | move around the desktop |
+| Super+Tab | overview |
+| Super+scroll | zoom while Super is held |
+| Super+F | enlarge the window |
+| Super+W | wallpaper picker and effects |
+| Super+L | lock |
+| Print / Shift+Print | screenshot / record the screen |
+
+## Layout
 
 | Folder / file | What |
 |---|---|
+| `get.sh` | the one-line installer |
 | `setup.sh`, `packages.txt` | everything on a fresh Arch: packages, font, hypr-canvas, config, login screen |
 | `update.sh` | pull the newest version and apply it |
 | `install.sh` | only links the config (`undo` reverses it) |
 | `quickshell/`, `hypr/`, `bin/`, `gtk/`, `terminal/`, `fonts/` | the desktop |
 | `hypr-canvas/` | patches and `build.sh` for the endless desktop |
 | `ly/` | the login screen |
+| `docs/`, `assets/` | the guide and the screenshots |
 
 A machine's own settings (monitors, keyboard) live outside the repo in `~/.config/hyprland-config/`.
 
-## Top bar
+## Credits and licence
 
-Right to left (POWER sits alone at the far left). Every cell has a [Phosphor](https://phosphoricons.com) icon (bold, 21 px, so its lines are 2 px like the rules) instead of a text label; the icons live in `quickshell/icons/` (add one: see `quickshell/icons/build.py`, which writes `quickshell/Icons.qml`). Only one menu is open at a time; click the cell again, click outside or press Esc to close it.
+Built on [Hyprland](https://hypr.land), [Quickshell](https://quickshell.org), [hypr-canvas](https://github.com/racconrad/hypr-canvas) (patched),
+[ly](https://codeberg.org/fairyglade/ly), [Phosphor icons](https://phosphoricons.com), [Rubik](https://github.com/googlefonts/rubik) and many more:
+**[CREDITS.md](CREDITS.md)** lists them with their licences.
 
-| Cell | Click | Double click / other |
-|---|---|---|
-| Clock | calendar, notifications | double click: time / date |
-| System | CPU, RAM, GPU, disk, network bars (a row opens btop, nvtop, Mission Center or the connections), then bluetooth, night light and do not disturb buttons (right click bluetooth: Blueman) | double click: next stat |
-| NOTIF | notifications (also Super+N) | |
-| Tray icons | the app's own menu (submenus open in place, BACK row) | right click: open the app; middle click: its second action |
-| VOL | output and input volume, device switcher (unplugged devices hidden) | scroll: volume |
-| POWER (far left) | lock, sleep, log out, reboot, off; the last three ask SURE? first | Up/Down + Enter |
-
-The system numbers come from `quickshell/data/stats.py` (test: `python test/test_stats.py`).
-
-## Screenshot and screen recording
-
-| Key | Does |
-|---|---|
-| Print | screenshot: drag a region, or pick Window / Screen in the bar; Copy, Save, Edit |
-| Shift+Print | record the screen: pick the same way, with Sound (on) and Mic (off) in the bar |
-| Shift+Print again, or the timer cell on the bar | stop; the video is saved in `~/Videos/Recordings` |
-
-A recording keeps the area picked: it doesn't follow a window that moves, and reloading or restarting the shell ends it.
-
-## Wallpaper effects and screen saver
-
-In the wallpaper picker (Super+W), **Effects** has a switch and a slider for each effect of the ASCII wallpapers: live fractals moving on their own, the picture following the mouse, the pincushion bend and a vignette (off by default). They are kept in `~/.config/hyprland-config/effects.json`; **Reset to defaults** puts them all back.
-
-The **screen saver** (same page, on by default, after 5 minutes without input) covers every window with a live fractal slowly zooming in; any key, click or mouse move ends it. It needs at least one live fractal (Fractal, Live). A video that keeps the system awake holds it back.
-
-    qs -c hyprland-config ipc call shell saver             # start it now
-    qs -c hyprland-config ipc call shell fmotion toggle    # fractal movement: or off, on, 0.5 (half speed), 2
-
-## Overview (Super+Tab)
-
-Click a window to go there. Drag a window to move it (into the other monitor's box to send it there); dropped on another window it goes to the nearest free spot. Drag the background to pan, scroll to zoom.
-
-## Terminal
-
-Plain fish in kitty: the prompt is `path branch >` (the `>` turns red after a failed command). `fastfetch` shows the Arch logo beside a square box (`terminal/fastfetch/`). Install alone with `./install.sh terminal`.
-
-| Do | With |
-|---|---|
-| Search history / files / folders | Ctrl+R / Ctrl+T / Alt+C |
-| Copy the selection (else interrupt) | Ctrl+C |
-| Paste | Ctrl+V or right click |
-| Font bigger / smaller / reset | Ctrl+= / Ctrl+- / Ctrl+0 |
-| Search the output | Ctrl+Shift+F |
-| New tab / split here | Ctrl+Shift+T / Ctrl+Shift+Enter |
-| Download with a progress bar (resumes) | `dl <url>` |
-| Copy files with a progress bar | `cpv <from> <to>` |
-
-A command that runs 15 s or longer sends a notification if the window isn't focused when it ends.
+[MIT](LICENSE) for what was written here. Bundled third-party files keep their own licences, and the painting behind the
+login screen animation is not ours (see the credits).

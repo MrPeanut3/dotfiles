@@ -2,6 +2,7 @@
 # From a plain Arch Linux install to this desktop. The whole walk-through is in INSTALL.md.
 #   ./setup.sh                      ask a few questions, then install everything
 #   ./setup.sh --yes                no questions: detected keyboard layout and monitor, with the login screen
+#   ./setup.sh --dry-run            only show what it would do; changes nothing
 #   options: --keyboard <layout>    e.g. us, cz, us,cz
 #            --primary <monitor>    the monitor whose wallpaper sets the colours, e.g. DP-1
 #            --ly | --no-ly         the animated ly login screen
@@ -12,20 +13,26 @@ cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
 mine="$cfg/hyprland-config"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 
-say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
-warn() { printf '\033[33m!! %s\033[0m\n' "$*" >&2; warnings+=("$*"); }
-die()  { printf '\033[31m!! %s\033[0m\n' "$*" >&2; exit 1; }
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then B=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' R=$'\e[0m'
+else B="" DIM="" RED="" GRN="" YEL="" CYN="" R=""; fi
+step=0 steps=8 current="the checks"
+say()  { step=$((step + 1)); current="$*"; printf '\n%s[%d/%d]%s %s%s%s\n' "$CYN" "$step" "$steps" "$R" "$B" "$*" "$R"; }
+ok()   { printf '  %sok%s    %s\n' "$GRN" "$R" "$*"; }
+warn() { printf '  %swarn%s  %s\n' "$YEL" "$R" "$*" >&2; warnings+=("$*"); }
+die()  { printf '  %serror%s %s\n' "$RED" "$R" "$*" >&2; exit 1; }
 warnings=()
+trap 'code=$?; printf "\n%sSetup stopped during: %s%s\nFix what is shown above and run ./setup.sh again; it is safe to repeat.\n" "$RED" "$current" "$R" >&2; exit $code' ERR
 
-yes=0 keyboard="" primary="" ly=""
+yes=0 dry=0 keyboard="" primary="" ly=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --yes) yes=1 ;;
+        --dry-run) dry=1 ;;
         --keyboard) keyboard="${2:?--keyboard needs a layout}"; shift ;;
         --primary) primary="${2:?--primary needs a monitor name}"; shift ;;
         --ly) ly=y ;;
         --no-ly) ly=n ;;
-        -h|--help) sed -n 2,9p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n 2,10p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option $1 (see ./setup.sh --help)" ;;
     esac
     shift
@@ -35,11 +42,11 @@ done
 command -v pacman >/dev/null || die "This is for Arch Linux (or a distro with pacman and Arch's packages)."
 command -v sudo >/dev/null || die "sudo is missing. As root: pacman -S sudo, then add your user to the wheel group (INSTALL.md)."
 . "$repo/bin/askpass.sh"
-[ -t 0 ] || [ "$yes" = 1 ] || die "No terminal to answer questions in: use --yes with --keyboard, --primary and --ly or --no-ly."
+[ -t 0 ] || [ "$yes" = 1 ] || [ "$dry" = 1 ] || die "No terminal to answer questions in: use --yes with --keyboard, --primary and --ly or --no-ly."
 
 ask() {  # ask <question> <default>  -> the answer, or the default
     local a=""
-    [ "$yes" = 1 ] || read -rp "$1 [$2]: " a
+    [ "$yes" = 1 ] || [ "$dry" = 1 ] || read -rp "  $1 [$2]: " a
     echo "${a:-$2}"
 }
 
@@ -62,8 +69,23 @@ monitors() {  # connected outputs by the names Hyprland uses (DP-1, HDMI-A-1, eD
     done
 }
 
-echo "hyprland-config setup. Installing from: $repo"
-echo "The desktop runs from this folder, so don't move or delete it afterwards."
+cat <<BANNER
+
+  ${B}dotfiles${R}  ${DIM}Hyprland + Quickshell on an endless desktop${R}
+
+  Installing from ${B}$repo${R}
+  The desktop runs from this folder, so don't move or delete it afterwards.
+  ${YEL}AI-made:${R} an AI wrote this. Read the scripts before running them; use at your own risk.
+
+BANNER
+
+# ---- checks, before anything is changed
+printf '%sChecks%s\n' "$B" "$R"
+ok "$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-pacman found}"), user $(id -un)"
+if command -v curl >/dev/null && curl -fsS --max-time 8 -o /dev/null https://archlinux.org; then ok "internet"
+else warn "archlinux.org didn't answer: the downloads will fail without internet"; fi
+free=$(df -Pk "$HOME" | awk 'NR==2 {print int($4 / 1048576)}')
+if [ "$free" -ge 8 ]; then ok "${free} GB free"; else warn "only ${free} GB free in $HOME: packages and building need about 8 GB"; fi
 
 # ---- questions first, so the long part runs on its own
 found="$(monitors | tr '\n' ' ')"
@@ -74,7 +96,7 @@ fi
 if [ -z "$primary" ] && [ ! -s "$mine/primary" ]; then
     first="${found%% *}"
     if [ "$(wc -w <<< "$found")" -gt 1 ]; then
-        echo "Connected monitors: $found"
+        echo "  Connected monitors: $found"
         primary="$(ask "Main monitor (its wallpaper sets the colours)" "$first")"
     else
         primary="$first"
@@ -82,6 +104,25 @@ if [ -z "$primary" ] && [ ! -s "$mine/primary" ]; then
 fi
 if [ -z "$ly" ]; then
     case "$(ask "Install the animated login screen (ly)? It replaces your current one (y/n)" y)" in [yY]*) ly=y ;; *) ly=n ;; esac
+fi
+
+# ---- the plan; on a first install, one last chance to stop
+first_run=0
+[ -f "$mine/local.lua" ] || first_run=1
+cat <<PLAN
+
+${B}This will${R}
+  1. update the system and install the packages in packages.txt, plus your graphics driver
+  2. install the Rubik font
+  3. build hypr-canvas, the endless desktop
+  4. write this machine's settings in $mine$([ "$first_run" = 1 ] && echo " (keyboard: $keyboard${primary:+, main monitor: $primary})" || echo " (yours are kept)")
+  5. link the config; your old Hyprland, kitty and fish files are kept as *.before-hyprland-config
+  6. set a dark app theme and turn on Bluetooth
+  7. $([ "$ly" = y ] && echo "replace your login screen with ly" || echo "leave your login screen as it is")
+PLAN
+if [ "$dry" = 1 ]; then printf '\n%sDry run: nothing was changed.%s\n' "$DIM" "$R"; exit 0; fi
+if [ "$first_run" = 1 ] && [ "$yes" = 0 ]; then
+    case "$(ask "Continue? (y/n)" y)" in [yY]*) ;; *) echo "Nothing was changed."; exit 0 ;; esac
 fi
 
 # ---- packages
@@ -177,12 +218,14 @@ else
 fi
 
 # ---- login screen
+say "Login screen"
 if [ "$ly" = y ]; then
-    say "Login screen (ly)"
     "$repo/ly/install.sh" || { ly=failed; warn "The login screen failed to install; everything else is fine. Try again with: $repo/ly/install.sh"; }
+else
+    echo "left as it is (add it later with $repo/ly/install.sh)"
 fi
 
-say "Done"
+printf '\n%sDone%s in %d min %d s.\n' "$GRN$B" "$R" $((SECONDS / 60)) $((SECONDS % 60))
 if [ "${#warnings[@]}" -gt 0 ]; then
     echo "Look at these:"
     printf '  - %s\n' "${warnings[@]}"

@@ -59,6 +59,8 @@ The desktop runs **from this folder**, so keep it where it is.
 
     ./setup.sh
 
+(Steps 3 and 4 in one line: `bash <(curl -fsSL https://raw.githubusercontent.com/MrPeanut3/dotfiles/main/get.sh)`)
+
 It asks for your keyboard layout, your main monitor (if you have several) and whether you want the login screen,
 then your password for `sudo`, and does the rest: updates the system, installs the packages in `packages.txt` and
 your graphics driver, the font, hypr-canvas (compiled here), the config, and the login screen (also compiled here
@@ -94,7 +96,7 @@ There are no workspaces: every window floats on one endless desktop per monitor,
 | Print / Shift+Print | screenshot / record the screen |
 | Super+M | log out |
 
-More about the bar, screenshots and the terminal: `README.md`.
+More about the bar, screenshots, effects and the terminal: [docs/GUIDE.md](docs/GUIDE.md).
 
 ## Your own settings
 
