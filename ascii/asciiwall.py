@@ -258,7 +258,7 @@ def redo_preview(pack, m):
 
 
 LIVE_GAIN = 1.7        # how much the renderer brightens a live fractal's glyphs
-LIVE_VERSION = 7        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
+LIVE_VERSION = 8        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
 
 
 def upgrade_live(pack):
@@ -288,6 +288,8 @@ def upgrade_live(pack):
         m["gain"] = LIVE_GAIN
         for k in ("dark", "base", "pale"):
             m.pop(k, None)
+    if m.get("live_version", 0) < 8:                                   # 8: empty space is black
+        m["palette"] = ["#000000"] + m["palette"][1:]
     m["gain"] = LIVE_GAIN                                              # 7: coloured characters on a dark ground, not filled cells
     if m["kind"] == "formula":
         m["shader"] = compile_formula_shader(m["params"], pack)

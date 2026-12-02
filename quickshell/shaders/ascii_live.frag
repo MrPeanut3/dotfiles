@@ -27,5 +27,5 @@ void main() {
     float idx = floor(pow(l, 0.8) * (tiles - 1.0) + 0.5);
     vec2 e = 0.5 / tilePx;
     float cover = texture(atlas, vec2((idx + clamp(f.x, e.x, 1.0 - e.x)) / tiles, clamp(f.y, e.y, 1.0 - e.y))).r;
-    fragColor = vec4(mix(c * 0.16, ink, clamp(cover * gain, 0.0, 1.0)), 1.0) * qt_Opacity;   // ... on a faint tint: text, not boxes
+    fragColor = vec4(mix(bg.rgb, ink, clamp(cover * gain, 0.0, 1.0)), 1.0) * qt_Opacity;   // ... on the pack's background (black): empty space is empty
 }

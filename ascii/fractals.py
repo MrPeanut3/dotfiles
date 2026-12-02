@@ -462,7 +462,7 @@ def colour_params(rng, kind):
 
 
 # ---- palettes: five colours made round the colour you pick ---------------------------------------------------------
-# Like a Coolors palette: you give the main colour, it makes the other four: deep ground, rich shadow, YOUR colour, soft light, pale.
+# Like a Coolors palette: you give the main colour, it makes the other four: black ground, rich shadow, YOUR colour, soft light, pale.
 # Built in OKLCH (even steps to the eye) and offline: coolors.co has no public API, and colormind.io, which does, tends to mix in muddy
 # olives and browns. Shadows drift toward plum / indigo (never olive), lights toward warm. Three harmonies, picked by the seed.
 HARMONIES = ("drift", "mono", "accent")
@@ -511,7 +511,8 @@ def make_palette(rgb, seed=0, harmony=None):
         hues = (h, h, h, h)
     else:
         hues = (_toward(h, 290, 140), _toward(h, 290, 70), _toward(h, 90, 35), _toward(h, 90, 60))
-    out = [_oklch_to_rgb(0.19, C * 0.35, hues[0]), _oklch_to_rgb(max(0.34, min(0.46, L0 - 0.22)), C * 0.70, hues[1]),
+    out = [(0.0, 0.0, 0.0),                       # the ground is black: empty space stays empty
+            _oklch_to_rgb(max(0.34, min(0.46, L0 - 0.22)), C * 0.70, hues[1]),
            tuple(float(v) for v in rgb) if L0 >= 0.5 else _oklch_to_rgb(0.62, C, h),          # a dark pick would vanish in the ground
            _oklch_to_rgb(min(0.86, max(0.74, L0 + 0.10)), C * 0.55, hues[2]), _oklch_to_rgb(0.93, C * 0.22, hues[3])]
     if harmony == "accent" and not grey:         # one small accent from across the wheel, in the lightest, least used slot
@@ -819,6 +820,5 @@ def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain
     idx = np.clip(np.floor(np.power(lum, 0.8) * (n - 1) + 0.5).astype(int), 0, n - 1)
     cover = (tiles_small[idx] / 255.0).transpose(0, 2, 1, 3).reshape(rows * ch, cols * cw)
     ink_px = np.repeat(np.repeat(ink, ch, axis=0), cw, axis=1)
-    ground = np.repeat(np.repeat(c * 0.16, ch, axis=0), cw, axis=1)                    # behind it only a faint tint: characters, not boxes
-    out = ground + (ink_px - ground) * np.clip(cover * gain, 0, 1)[..., None]
+    out = ink_px * np.clip(cover * gain, 0, 1)[..., None]                              # on black: only the characters have colour
     return (np.clip(out, 0, 1) * 255).round().astype(np.uint8)
