@@ -30,7 +30,11 @@ PanelWindow {
     property var files: []              // everything found: images and .asciiwall packs
     property bool ascii: false          // the switch: ASCII packs instead of images
     property bool converting: false     // in ASCII: choosing an image to convert
-    property string busy: ""            // name of the image being converted now
+    property string busy: ""            // what hc-ascii is working on now ("" = idle)
+    property string busyText: ""
+    property bool fractalMode: false    // in ASCII: choosing the colour of a new fractal
+    property string fcol: "#3aa0ff"
+    readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)
     property string pendingPick: ""     // a pack to select once the folder has been scanned again
@@ -47,7 +51,7 @@ PanelWindow {
     }
     function pickMode(a) {
         if (busy) return;
-        ascii = a; converting = false; error = "";
+        ascii = a; converting = false; fractalMode = false; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
     function convert() {
@@ -55,7 +59,16 @@ PanelWindow {
         if (!f || busy) return;
         error = "";
         busy = f.split("/").pop();
+        busyText = "Converting " + busy + " to ASCII…";
         conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f];
+        conv.running = true;
+    }
+    function makeFractal() {
+        if (busy || !fcolOk) return;
+        error = "";
+        busy = "fractal";
+        busyText = "Making a " + fcol + " fractal…";
+        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol];
         conv.running = true;
     }
     // hc-ascii: the last line is "done <pack>", or the reason it failed
@@ -66,7 +79,7 @@ PanelWindow {
         onExited: code => {
             const line = (code === 0 ? convOut.text : convErr.text).trim().split("\n").pop();
             win.busy = "";
-            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); livescan.running = true; scan.running = true; }
+            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); win.fractalMode = false; livescan.running = true; scan.running = true; }
             else win.error = "Conversion failed: " + (line || "unknown error");
         }
     }
@@ -116,9 +129,9 @@ PanelWindow {
         focus: true
         Keys.onPressed: e => {
             const n = win.shown.length;
-            if (e.key === Qt.Key_Escape) { if (win.converting && !win.busy) win.converting = false; else Shell.close(); }
+            if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; } else Shell.close(); }
             else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) win.pickMode(!win.ascii);
-            else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.converting) win.convert(); else win.set(); }
+            else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.fractalMode) win.makeFractal(); else if (win.converting) win.convert(); else win.set(); }
             else if (e.key === Qt.Key_Right) win.sel = Math.min(n - 1, win.sel + 1);
             else if (e.key === Qt.Key_Left) win.sel = Math.max(0, win.sel - 1);
             else if (e.key === Qt.Key_Down) win.sel = Math.min(n - 1, win.sel + win.cols);
@@ -133,12 +146,14 @@ PanelWindow {
             Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(true) }
         }
         T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
-        Btn { visible: win.ascii && !win.converting; anchors.right: parent.right; anchors.rightMargin: 100; y: 11
-            text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
-        T { visible: win.converting; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
-            text: "Pick the image to convert" }
+        Row { visible: win.ascii && !win.converting && !win.fractalMode; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
+            Btn { text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
+            Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.fractalMode = true; win.error = ""; } } }
+        }
+        T { visible: win.converting || win.fractalMode; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
+            text: win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
-            text: win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
+            text: win.fractalMode ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
 
         // every image, 3 across; 2 rows show at once, the wheel scrolls (one row per notch)
         GridView {
@@ -191,12 +206,45 @@ PanelWindow {
             height: Math.max(24, (grid.height - 16) * grid.height / Math.max(1, grid.contentHeight))
         }
 
+        // the fractal's colour: swatches and a hex field (covers the grid)
+        Rectangle {
+            visible: win.fractalMode
+            x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
+            T { x: 16; y: 12; height: 22; text: "A random endless fractal in the colour you pick"; font.pixelSize: 13; font.weight: Font.Medium }
+            Grid {
+                x: 16; y: 48; columns: 6; spacing: 12
+                Repeater {
+                    model: ["#ff4d4d", "#ff8a3d", "#ffc83d", "#8bd450", "#34d399", "#2dd4d4", "#3aa0ff", "#6366f1", "#a855f7", "#ec4899", "#f5f5f5", "#9ca3af"]
+                    Item {
+                        id: sw2
+                        required property string modelData
+                        width: 64; height: 64
+                        Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: sw2.modelData
+                            border.width: win.fcol.toLowerCase() === sw2.modelData ? 3 : 1; border.color: win.fcol.toLowerCase() === sw2.modelData ? Theme.accent : Theme.line }
+                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: win.fcol = sw2.modelData; onDoubleClicked: { win.fcol = sw2.modelData; win.makeFractal(); } }
+                    }
+                }
+            }
+            Row {
+                x: 16; y: 48 + 2 * 64 + 12 + 24; spacing: 12
+                Rectangle { width: 44; height: 36; radius: Theme.radiusSm; color: win.fcolOk ? win.fcol : Theme.raised; border.width: 1; border.color: Theme.line }
+                Rectangle { width: 130; height: 36; radius: Theme.radiusSm; color: Theme.raised; border.width: 1; border.color: hex.activeFocus ? Theme.accent : Theme.line
+                    TextInput { id: hex; anchors.fill: parent; anchors.margins: 8; verticalAlignment: TextInput.AlignVCenter
+                        text: win.fcol; color: Theme.fg; selectionColor: Theme.accent; font.pixelSize: 14; maximumLength: 7; selectByMouse: true
+                        onTextEdited: win.fcol = text.charAt(0) === "#" ? text : "#" + text
+                        onAccepted: win.makeFractal()
+                        Keys.onEscapePressed: { hex.focus = false; win.fractalMode = false; } }
+                }
+                Btn { y: 3; text: "Make fractal"; on: win.fcolOk; onClicked: win.makeFractal() }
+                T { height: 36; text: win.fcolOk ? "" : "use #rrggbb"; color: Theme.muted; font.pixelSize: 12 }
+            }
+        }
         // converting: the grid is covered while hc-ascii works (a few seconds)
         Rectangle {
             visible: win.busy !== ""
             x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg; opacity: 0.88
             MouseArea { anchors.fill: parent; hoverEnabled: true }
-            T { anchors.centerIn: parent; text: "Converting " + win.busy + " to ASCII…"; font.pixelSize: 14; font.weight: Font.Medium }
+            T { anchors.centerIn: parent; text: win.busyText; font.pixelSize: 14; font.weight: Font.Medium }
             Rectangle { id: track; anchors.horizontalCenter: parent.horizontalCenter; y: parent.height / 2 + 24; width: 220; height: 3; color: Theme.line
                 Rectangle { id: slug; width: 60; height: 3; color: Theme.accent
                     SequentialAnimation on x { running: win.busy !== ""; loops: Animation.Infinite
@@ -212,7 +260,7 @@ PanelWindow {
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
+                text: win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {

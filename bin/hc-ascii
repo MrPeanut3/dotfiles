@@ -1,12 +1,20 @@
 #!/bin/bash
 # Turn an image into an ASCII wallpaper pack, for the wallpaper picker (Super+W, ASCII, Convert image).
 #   hc-ascii convert <image>     writes <wallpaper folder>/ASCII/<name>.asciiwall, prints "done <pack>" last
+#   hc-ascii fractal <#rrggbb>   a random endless fractal in that colour, the same way (fractal-<colour>-<seed>.asciiwall)
 # The converter is ascii-wallpaper's asciiwall.py (needs python-pillow and python-numpy). Found in, in this order:
 # $HC_ASCIIWALL, the vault's Projects/apps/ascii-wallpaper/.code, ~/src/ascii-wallpaper.
 set -euo pipefail
-[ "${1:-}" = convert ] && [ $# -eq 2 ] || { echo "usage: hc-ascii convert <image>" >&2; exit 2; }
-img="$(readlink -f "$2")"
-[ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+mode="${1:-}"
+{ [ "$mode" = convert ] || [ "$mode" = fractal ]; } && [ $# -eq 2 ] || { echo "usage: hc-ascii convert <image> | fractal <#rrggbb>" >&2; exit 2; }
+if [ "$mode" = convert ]; then
+    img="$(readlink -f "$2")"
+    [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+else
+    col="${2#\#}"
+    [[ "$col" =~ ^[0-9a-fA-F]{6}$ ]] || { echo "not a colour (use #rrggbb): $2" >&2; exit 1; }
+    col="${col,,}"
+fi
 conv=""
 for c in "${HC_ASCIIWALL:-}" "$HOME/vault/Projects/apps/ascii-wallpaper/.code/asciiwall.py" "$HOME/src/ascii-wallpaper/asciiwall.py"; do
     [ -n "$c" ] && [ -f "$c" ] && { conv="$c"; break; }
@@ -15,6 +23,13 @@ done
 python -c "import PIL, numpy" 2>/dev/null || { echo "needs python-pillow and python-numpy" >&2; exit 1; }
 dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
 mkdir -p "$dir"
+if [ "$mode" = fractal ]; then
+    seed=$((RANDOM * 32768 + RANDOM))
+    out="$dir/fractal-$col-$seed.asciiwall"
+    python "$conv" fractal --color "#$col" --seed "$seed" -o "$out" >/dev/null
+    echo "done $out"
+    exit 0
+fi
 name="$(basename "${img%.*}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//')"
 [ -n "$name" ] || name=wallpaper
 out="$dir/$name.asciiwall"; n=2
