@@ -66,8 +66,9 @@ hl.bind(mod .. " + mouse:275",  canvas("shrink"))
 -- Mouse: drag the empty desktop. (Window dragging stays Hyprland's own SUPER + left button bind.)
 -- Edge-push ("drag-start edge" on SUPER + mouse:272) is off: with two side-by-side monitors it
 -- slid the canvas at the shared edge instead of letting a window cross to the other monitor.
-hl.bind(mod .. " + mouse:274", canvas("drag-start pan"),  { non_consuming = true })
-hl.bind(mod .. " + mouse:274", canvas("drag-end"),        { release = true, non_consuming = true })
+-- The clicks are CONSUMED: with non_consuming the middle click also reached the window under the cursor and pasted into it (primary selection).
+hl.bind(mod .. " + mouse:274", canvas("drag-start pan"))
+hl.bind(mod .. " + mouse:274", canvas("drag-end"),        { release = true })
 
 for _, ev in ipairs({ { "mouse_up", "up" }, { "mouse_down", "down" }, { "mouse_left", "left" }, { "mouse_right", "right" } }) do
     hl.bind(mod .. " + ALT + " .. ev[1], canvas("pan " .. ev[2] .. " 80"))

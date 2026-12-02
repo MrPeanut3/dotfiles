@@ -1,0 +1,774 @@
+"""Random fractal pictures for asciiwall.py (`asciiwall.py fractal --color "#3aa0ff"`).
+
+A picture is drawn in one colour (dark -> the colour -> a pale highlight), 16:9, as dense with detail as possible, so that when it is
+baked into a pack every part of the (3 screens wide) canvas is busy. Views are wide: the whole shape is in the picture, not a detail of it.
+Families (`FAMILIES`):
+  formula      RANDOM: a new formula z -> F(z) + c invented from random operations (see "random formulas" below), coloured by escape time or
+               by a random orbit trap: no two are alike
+  julia        a Julia set of z^2 + c
+  mandelbrot   a wide view of the Mandelbrot set's boundary
+  multibrot    the same for z^3 + c / z^4 + c
+  newton       Newton's method on z^n - 1: the basins' boundaries
+  juliapow     the Julia set of z^n + c, n = 3..5: n-fold symmetric
+  sinejulia    the Julia set of c*sin(z): an endless row of lace
+  newtonsin    Newton's method on sin(z) (relaxed): basins round each root k*pi, an endless row
+  kali         an inversion-fold fractal (abs(p)/dot(p,p) + c) on a mirrored grid: calm ornament that goes on for ever
+  flow         domain-warped waves, busy marble
+  smoke        the same with few, slow waves: calm
+The view is picked among random candidates by how much boundary detail a small test render shows.
+
+LIVE packs (`asciiwall.py fractal --live`) do not store a picture: the renderer computes the fractal per character cell on the GPU
+(shaders/fractal.frag) and the pan moves through the fractal's plane, so it never ends. Only the `LIVE` families can be live: they are the
+ones that stay dense wherever you go. Their maths is in this file (the preview) and in fractal.frag (the screen): keep them the same.
+"""
+import colorsys
+import math
+
+import numpy as np
+
+W, H = 1920, 1080
+FAMILIES = ["formula", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
+LIVE = ["formula", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]      # sinejulia is not live: a thin row of lace on black, or dust, as a wallpaper
+KALI_N = 6
+SINE_R = 40.0
+
+
+def hex_rgb(s):
+    s = s.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def view(cx, cy, span, theta, w, h):
+    """Complex coordinates of a w x h picture centred on (cx, cy), `span` tall, turned by theta."""
+    v, u = np.mgrid[0:h, 0:w].astype(np.float32)
+    x = (u / w - 0.5) * span * w / h
+    y = (v / h - 0.5) * span
+    return (cx + 1j * cy) + (x + 1j * y) * np.exp(1j * theta)
+
+
+def escape(z0, c, maxit, power=2):
+    """Smooth escape time of z -> z^power + c for every point; 0 inside the set."""
+    z = z0.astype(np.complex64).ravel()
+    cc = np.broadcast_to(c, z0.shape).astype(np.complex64).ravel()
+    mu = np.zeros(z.shape, np.float32)
+    alive = np.arange(z.size)
+    for i in range(maxit):
+        za, ca = z[alive], cc[alive]
+        za = za ** power + ca if power != 2 else za * za + ca
+        z[alive] = za
+        out = (za.real * za.real + za.imag * za.imag) > 256.0
+        if out.any():
+            idx = alive[out]
+            mod = np.abs(za[out])
+            mu[idx] = i + 1 - np.log(np.maximum(np.log(np.maximum(mod, 1.0001)), 1e-6)) / math.log(power)
+            alive = alive[~out]
+            if alive.size == 0:
+                break
+    return mu.reshape(z0.shape)
+
+
+# ---- random formulas -------------------------------------------------------------------------------------------------
+# Random mode does not pick one of the families above: it invents an iteration z -> F(z) + c out of a few operations, with random complex
+# constants, and keeps the one whose picture has the most real detail. A formula is a program in postfix: [[op, re, im], ...] (re, im are
+# the constant of a "k" instruction). The same program runs in numpy (the preview, `run_program`) and as GLSL (`glsl_program`, compiled into the
+# pack as its own shader), so the two do the same thing.
+UNARY = {"neg": 2.0, "conj": 1.6, "sq": 3.0, "cube": 1.2, "pow4": 0.8, "fold": 2.0, "sin": 2.2, "cos": 1.4, "exp": 1.2, "inv": 1.0}
+WILD = {"conj", "fold", "sin", "cos", "exp", "inv"}               # the operations that are not polynomial: they make the pictures different
+BINARY = {"add": 2.0, "mul": 2.0, "sub": 1.0}
+Q = 1024.0                                                       # constants are multiples of 1/1024, so numpy and GLSL see the same number
+
+
+def u_apply(op, a):
+    if op == "neg":
+        return -a
+    if op == "conj":
+        return np.conj(a)
+    if op == "sq":
+        return a * a
+    if op == "cube":
+        return a * a * a
+    if op == "pow4":
+        s = a * a
+        return s * s
+    if op == "fold":
+        return np.abs(a.real) + 1j * np.abs(a.imag)
+    if op == "sin":
+        y = np.clip(a.imag, -40, 40)
+        return np.sin(a.real) * np.cosh(y) + 1j * np.cos(a.real) * np.sinh(y)
+    if op == "cos":
+        y = np.clip(a.imag, -40, 40)
+        return np.cos(a.real) * np.cosh(y) - 1j * np.sin(a.real) * np.sinh(y)
+    if op == "exp":
+        e = np.exp(np.clip(a.real, -20, 8))
+        return e * np.cos(a.imag) + 1j * e * np.sin(a.imag)
+    if op == "inv":
+        return np.conj(a) / np.maximum(a.real * a.real + a.imag * a.imag, 1e-8)
+    raise ValueError(op)
+
+
+def run_program(prog, z, c, p):
+    st = []
+    for op, x, y in prog:
+        if op == "z":
+            st.append(z)
+        elif op == "c":
+            st.append(c)
+        elif op == "p":
+            st.append(p)
+        elif op == "k":
+            st.append(np.complex64(complex(x, y)) + 0 * z)
+        elif op in BINARY:
+            b, a = st.pop(), st.pop()
+            st.append(a + b if op == "add" else a * b if op == "mul" else a - b)
+        else:
+            st.append(u_apply(op, st.pop()))
+    return st[-1]
+
+
+def random_program(rng):
+    """z -> F(z) + c, F a random expression of z and constants (and sometimes the pixel p), 2-3 levels deep."""
+    def pick(table):
+        names = list(table)
+        w = np.array([table[n] for n in names])
+        return names[int(rng.choice(len(names), p=w / w.sum()))]
+    def const():
+        m, a = rng.uniform(0.4, 1.4), rng.uniform(0, 2 * math.pi)
+        return ["k", round(m * math.cos(a) * Q) / Q, round(m * math.sin(a) * Q) / Q]
+    def gen(depth):
+        r = rng.random()
+        if depth == 0 or r < 0.2:
+            r2 = rng.random()
+            return [["z", 0, 0]] if r2 < 0.65 else [const()] if r2 < 0.92 else [["p", 0, 0]]
+        if r < 0.62:
+            return gen(depth - 1) + [[pick(UNARY), 0, 0]]
+        return gen(depth - 1) + gen(depth - 1) + [[pick(BINARY), 0, 0]]
+    while True:
+        body = gen(int(rng.integers(2, 4)))
+        n_z = sum(1 for i in body if i[0] == "z")
+        wild = any(i[0] in WILD for i in body)
+        if n_z >= 1 and len(body) >= 3 and (wild or rng.random() < 0.1):
+            break
+    return body + [["c", 0, 0], ["add", 0, 0]]
+
+
+def glsl_program(prog):
+    """The program as GLSL statements: a function body for `vec2 F(vec2 z, vec2 c, vec2 p)`."""
+    lines, st = [], []
+    for op, x, y in prog:
+        n = len(lines)
+        if op in ("z", "c", "p"):
+            st.append(op)
+            continue
+        if op == "k":
+            st.append("vec2(%.10f, %.10f)" % (x, y))
+            continue
+        if op in BINARY:
+            b, a = st.pop(), st.pop()
+            expr = {"add": f"({a} + {b})", "sub": f"({a} - {b})", "mul": f"cmul({a}, {b})"}[op]
+        else:
+            a = st.pop()
+            expr = {"neg": f"(-{a})", "conj": f"vec2(({a}).x, -({a}).y)", "sq": f"cmul({a}, {a})", "cube": f"cmul(cmul({a}, {a}), {a})",
+                    "pow4": f"csq(cmul({a}, {a}))", "fold": f"abs({a})", "sin": f"csin({a})", "cos": f"ccos({a})", "exp": f"cexp({a})", "inv": f"cinv({a})"}[op]
+        lines.append(f"    vec2 t{n} = {expr};")
+        st.append(f"t{n}")
+    lines.append(f"    return {st[-1]};")
+    return "\n".join(lines)
+
+
+def trap_dist(za, mode, t):
+    if mode == 1:                                                    # a point
+        return np.abs(za - np.complex64(complex(t[0], t[1])))
+    if mode == 2:                                                    # a cross
+        return np.minimum(np.abs(za.real - t[0]), np.abs(za.imag - t[1]))
+    return np.abs(np.abs(za) - t[2])                                 # a circle
+
+
+def f_formula(p, P, c=None):
+    prog = P["prog"]
+    maxit, R, vmode = P.get("maxit", 100), P.get("R", 16.0), P.get("vmode", 0)
+    if P.get("mode") == "mandel":
+        c0, z0 = p.astype(np.complex64), np.complex64(complex(*P["z0"])) + 0 * p
+    else:
+        c0, z0 = (np.complex64(complex(*P["c"])) if c is None else c.astype(np.complex64)) + 0 * p, p.astype(np.complex64)
+    z = z0.ravel().copy()
+    cc, pp = c0.ravel(), p.astype(np.complex64).ravel()
+    mu = np.zeros(z.shape, np.float32)
+    trap = np.full(z.shape, 1e3, np.float32)
+    alive = np.arange(z.size)
+    with np.errstate(all="ignore"):
+        for i in range(maxit):
+            za = run_program(prog, z[alive], cc[alive], pp[alive])
+            mod = np.abs(za)
+            bad = ~np.isfinite(mod)
+            mod = np.where(bad, 1e6, mod)
+            za = np.where(bad, 1e6, za)
+            z[alive] = za
+            if vmode:
+                trap[alive] = np.minimum(trap[alive], trap_dist(za, vmode, P["trap"]))
+            out = mod > R
+            if out.any():
+                idx = alive[out]
+                mu[idx] = i + 1 - np.log(np.maximum(np.log(np.maximum(mod[out], 1.0001)), 1e-6)) / math.log(2)
+                alive = alive[~out]
+                if alive.size == 0:
+                    break
+    if vmode:                                                        # orbit trap: every pixel (inside too) is coloured by how close its orbit came
+        val = np.sqrt(np.minimum(trap, 50.0)) * P.get("vscale", 1.0)
+        return val.reshape(p.shape), np.zeros(p.shape, bool)
+    inside = np.zeros(z.shape, bool)
+    inside[alive] = True
+    return (np.log1p(mu) * P.get("vscale", 1.0)).reshape(p.shape), inside.reshape(p.shape)
+
+
+# ---- the fields: (p complex plane, params) -> (value, inside) ------------------------------------------------------
+
+def julia_c(t, d, direction):
+    """The Julia constant: the main cardioid's boundary at angle t, pushed d outwards in direction `direction` (filigree, not solid)."""
+    return np.exp(1j * t) / 2 - np.exp(2j * t) / 4 + d * np.exp(1j * direction)
+
+
+def f_julia(p, P, c=None):
+    mu = escape(p, julia_c(P["t"], P["d"], P["dir"]) if c is None else c, P.get("maxit", 160))
+    return np.log1p(mu), mu == 0
+
+
+def f_mandelbrot(p, P):
+    mu = escape(p, p, P.get("maxit", 300), P.get("power", 2))
+    return np.log1p(mu), mu == 0
+
+
+def f_sinejulia(p, P, c=None):
+    z = p.astype(np.complex64).ravel()
+    c = np.complex64(complex(*P["c"])) if c is None else np.broadcast_to(c, p.shape).astype(np.complex64).ravel()
+    mu = np.zeros(z.shape, np.float32)
+    alive = np.arange(z.size)
+    with np.errstate(all="ignore"):
+        for i in range(P.get("maxit", 60)):
+            za = (c if np.ndim(c) == 0 else c[alive]) * np.sin(z[alive])
+            za = np.where(np.isfinite(za), za, SINE_R * 2)
+            z[alive] = za
+            out = np.abs(za) > SINE_R
+            if out.any():
+                idx = alive[out]
+                mu[idx] = i + 1 - np.log(np.log(np.maximum(np.abs(za[out]), 1.0001)) / math.log(SINE_R) + 1e-6) / 1.5
+                alive = alive[~out]
+                if alive.size == 0:
+                    break
+    inside = np.zeros(z.shape, bool)
+    inside[alive] = True
+    return np.log1p(mu).reshape(p.shape), inside.reshape(p.shape)
+
+
+def f_newton(p, P):
+    n = P["n"]
+    z = p.astype(np.complex64)
+    root = np.zeros(z.shape, np.float32)
+    its = np.full(z.shape, float(P.get("maxit", 40)), np.float32)
+    done = np.zeros(z.shape, bool)
+    with np.errstate(all="ignore"):
+        for i in range(P.get("maxit", 40)):
+            z = np.where(done, z, z - (z ** n - 1) / (n * z ** (n - 1) + 1e-9))
+            z = np.where(np.isfinite(z), z, 1)
+            near = (np.abs(z ** n - 1) < 1e-4) & ~done
+            root[near] = np.round(np.angle(z[near]) / (2 * math.pi / n)) % n
+            its[near] = i
+            done |= near
+    # the root picks a band, the iteration count shades inside it, so the boundaries glow
+    return (root + 1 - np.exp(-0.18 * its)) * 0.9, np.zeros(z.shape, bool)
+
+
+def f_juliapow(p, P, c=None):
+    c = P["r"] * np.exp(1j * P["t"]) if c is None else c
+    mu = escape(p, c, P.get("maxit", 120), P["power"])
+    return np.log1p(mu), mu == 0
+
+
+def f_newtonsin(p, P, c=None):
+    h = P["h"] if c is None else c.real
+    z = p.astype(np.complex64)
+    root = np.zeros(z.shape, np.float32)
+    its = np.full(z.shape, float(P.get("maxit", 30)), np.float32)
+    done = np.zeros(z.shape, bool)
+    with np.errstate(all="ignore"):
+        for i in range(P.get("maxit", 30)):
+            zn = z - h * np.tan(z)
+            z = np.where(done, z, np.where(np.isfinite(zn), zn, z))
+            near = (np.abs(np.sin(z)) < 1e-3) & ~done
+            root[near] = np.round(z.real[near] / math.pi) % 4
+            its[near] = i
+            done |= near
+    return (root + 1 - np.exp(-0.2 * its)) * 0.9, np.zeros(z.shape, bool)
+
+
+def f_kali(p, P):
+    qx, qy = (p.real / P["scale"]).astype(np.float32), (p.imag / P["scale"]).astype(np.float32)
+    qx, qy = np.abs(np.mod(qx, 2.0) - 1.0), np.abs(np.mod(qy, 2.0) - 1.0)   # a mirrored grid: the picture goes on in every direction
+    cx, cy = P["c"]
+    m = np.zeros(qx.shape, np.float32)
+    prev = np.sqrt(qx * qx + qy * qy)
+    for _ in range(KALI_N):
+        d = np.maximum(qx * qx + qy * qy, 1e-4)
+        qx, qy = np.abs(qx) / d - cx, np.abs(qy) / d - cy
+        ln = np.sqrt(qx * qx + qy * qy)
+        m += np.abs(ln - prev)
+        prev = ln
+    return np.log1p(m) * 0.7, np.zeros(qx.shape, bool)
+
+
+def f_flow(p, P):
+    x, y = p.real.astype(np.float32), p.imag.astype(np.float32)
+    groups = P["waves"]                                               # three groups of (kx, ky, phase, amp)
+    def waves(a, b, g):
+        out = np.zeros_like(a)
+        for kx, ky, ph, amp in groups[g]:
+            out += amp * np.sin(kx * a + ky * b + ph)
+        return out
+    u, v = x.copy(), y.copy()
+    for _ in range(3):
+        u, v = u + 0.8 * waves(x, y, 0), v + 0.8 * waves(y, x, 1)
+    f = waves(u, v, 2)
+    return f * 0.5 + 0.5, np.zeros(x.shape, bool)
+
+
+FIELD = {"formula": f_formula, "julia": f_julia, "juliapow": f_juliapow, "newtonsin": f_newtonsin, "smoke": None, "mandelbrot": f_mandelbrot, "multibrot": f_mandelbrot, "newton": f_newton, "sinejulia": f_sinejulia,
+         "kali": f_kali, "flow": f_flow}
+FIELD["smoke"] = f_flow
+
+
+# ---- picking a view ----------------------------------------------------------------------------------------------
+
+def busy(val, inside):
+    """How much boundary detail a render shows: edges everywhere, neither empty nor solid."""
+    frac_in = float(inside.mean())
+    if frac_in > 0.4:
+        return 0.0
+    m = np.where(inside, 0.0, val)
+    gx, gy = np.abs(np.diff(m, axis=1)), np.abs(np.diff(m, axis=0))
+    edges = (gx[:-1] + gy[:, :-1]) > 0.3
+    h, w = edges.shape
+    quarters = [edges[:h // 2, :w // 2], edges[:h // 2, w // 2:], edges[h // 2:, :w // 2], edges[h // 2:, w // 2:]]
+    # detail everywhere is good, static is not: a picture where a quarter of the pixels are edges is dust, not a fractal
+    noise = float(edges.mean())
+    if noise > 0.3:
+        return 0.0                                                   # static
+    return float(min(q.mean() for q in quarters)) * (1.0 - frac_in) / (1.0 + max(0.0, noise - 0.2) * 10.0)
+
+
+def dense(val, inside):
+    """How much of the picture is fine detail (filigree), not smooth bands and halos: the share of pixels that differ from their neighbours'
+    average, the lowest of the four quarters. A live fractal's cells need this, or the endless world is blobs with empty space between."""
+    if inside.mean() > 0.35:
+        return 0.0
+    m = np.where(inside, 0.0, val).astype(np.float32)
+    blur = (np.roll(m, 1, 0) + np.roll(m, -1, 0) + np.roll(m, 1, 1) + np.roll(m, -1, 1)) / 4
+    fine = np.abs(m - blur) > 0.04
+    h, w = fine.shape
+    q = [fine[:h // 2, :w // 2], fine[:h // 2, w // 2:], fine[h // 2:, :w // 2], fine[h // 2:, w // 2:]]
+    noise = float(fine.mean())
+    return float(min(x.mean() for x in q)) * (1.0 - float(inside.mean())) / (1.0 + max(0.0, noise - 0.6) * 6.0)
+
+
+def random_params(kind, rng, live=False):
+    """-> (params, view) with view = (cx, cy, span, theta). Wide views: the whole shape shows."""
+    if kind == "formula":
+        vmode = int(rng.choice([0, 1, 1, 2, 3]))                    # 0 escape time; 1 point / 2 cross / 3 circle orbit trap
+        P = {"prog": random_program(rng), "maxit": 100, "R": 16.0 if vmode == 0 else 64.0, "mode": "julia", "vmode": vmode,
+             "vscale": float(rng.uniform(0.6, 1.6)) if vmode == 0 else float(rng.uniform(1.2, 3.0)),
+             "trap": [round(float(rng.uniform(-1, 1)) * Q) / Q, round(float(rng.uniform(-1, 1)) * Q) / Q, round(float(rng.uniform(0.3, 1.6)) * Q) / Q]}
+        cm = rng.uniform(0.1, 1.1)
+        ca = rng.uniform(0, 2 * math.pi)
+        P["c"] = [round(cm * math.cos(ca) * Q) / Q, round(cm * math.sin(ca) * Q) / Q]
+        if not live and rng.random() < 0.3:                         # a Mandelbrot-style one: c is the pixel
+            P["mode"] = "mandel"
+            P["z0"] = [0.0, 0.0] if rng.random() < 0.5 else [round(rng.uniform(-0.6, 0.6) * Q) / Q, round(rng.uniform(-0.6, 0.6) * Q) / Q]
+        return P, (float(rng.uniform(-0.3, 0.3)), float(rng.uniform(-0.3, 0.3)), float(rng.uniform(2.4, 4.5)), float(rng.uniform(0, 2 * math.pi)))
+    if kind == "julia":
+        return {"t": float(rng.uniform(0, 2 * math.pi)), "d": float(rng.uniform(0.0, 0.08)), "dir": float(rng.uniform(0, 2 * math.pi)), "maxit": 160}, (rng.uniform(-0.2, 0.2), rng.uniform(-0.2, 0.2), rng.uniform(2.6, 3.8), rng.uniform(0, 2 * math.pi))
+    if kind == "juliapow":
+        n = int(rng.choice([3, 4, 5]))
+        return ({"power": n, "r": float(rng.uniform(0.3, 0.85)), "t": float(rng.uniform(0, 2 * math.pi)), "maxit": 120},
+                (rng.uniform(-0.15, 0.15), rng.uniform(-0.15, 0.15), rng.uniform(2.4, 3.6), rng.uniform(0, 2 * math.pi)))
+    if kind == "newtonsin":
+        return {"h": float(rng.uniform(0.75, 1.25)), "maxit": 30}, (rng.uniform(-4, 4), rng.uniform(-0.6, 0.6), rng.uniform(4.0, 8.0), 0.0)
+    if kind in ("mandelbrot", "multibrot"):
+        power = 2 if kind == "mandelbrot" else int(rng.choice([3, 4]))
+        if power == 2:
+            pts = view(-0.7, 0.0, 2.6, 0.0, 160, 90)                 # a point on the boundary, found on a coarse grid
+            mu = escape(pts, pts, 120)
+            ys, xs = np.nonzero(mu > 18)
+            k = rng.integers(len(xs)) if len(xs) else 0
+            cp = pts[ys[k], xs[k]] if len(xs) else -0.75 + 0.1j
+            return {"power": 2, "maxit": 300}, (float(cp.real), float(cp.imag), 10 ** rng.uniform(-1.3, 0.1), rng.uniform(0, 2 * math.pi))
+        return {"power": power, "maxit": 200}, (rng.uniform(-0.3, 0.3), rng.uniform(-0.3, 0.3), rng.uniform(2.6, 3.4), rng.uniform(0, 2 * math.pi))
+    if kind == "newton":
+        n = int(rng.choice([3, 4, 5, 6, 7]))
+        return {"n": n, "maxit": 40}, (0.0, 0.0, rng.uniform(2.6, 4.0), rng.uniform(0, 2 * math.pi))
+    if kind == "sinejulia":
+        c = rng.uniform(0.9, 1.4) * np.exp(1j * rng.uniform(0.2, 1.1)) * rng.choice([1, 1j])
+        return {"c": [float(c.real), float(c.imag)], "maxit": 60}, (rng.uniform(-1, 1), rng.uniform(-0.5, 0.5), rng.uniform(5.0, 8.0), 0.0)
+    if kind == "kali":
+        return ({"scale": float(rng.uniform(2.2, 4.0)), "c": [float(rng.uniform(0.4, 0.8)), float(rng.uniform(0.4, 0.8))]},
+                (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(3.0, 6.0), 0.0))
+    if kind in ("flow", "smoke"):
+        lo, hi = (0.7, 3.2) if kind == "flow" else (0.4, 1.3)          # smoke: few, slow waves, so it is calm
+        def group(n):
+            return [[float(rng.uniform(lo, hi) * rng.choice([-1, 1])), float(rng.uniform(lo, hi) * rng.choice([-1, 1])),
+                     float(rng.uniform(0, 2 * math.pi)), float(rng.uniform(0.3, 0.7))] for _ in range(n)]
+        return {"waves": [group(3), group(3), group(5)]}, (rng.uniform(-9, 9), rng.uniform(-9, 9), rng.uniform(4.0, 7.0), 0.0)
+    raise ValueError(kind)
+
+
+DENSE_LIVE = ("julia", "juliapow", "formula")      # the escape-time families that need a dense view for an endless world
+
+
+def live_view(kind, P, v, rng):
+    """A live fractal's home view is zoomed into the part of the set where the filigree is, so every cell of the endless world is dense."""
+    cx, cy, span, theta = v
+    f = {"julia": 0.38, "juliapow": 0.4, "formula": 0.42}[kind]
+    return (cx + float(rng.uniform(-0.8, 0.8)), cy + float(rng.uniform(-0.8, 0.8)), span * f, theta)
+
+
+def pick(kind, rng, tries=16, live=False):
+    best, best_s = None, -1.0
+    if kind == "formula":
+        tries = 60                                                   # random formulas are mostly dull: look at many, keep the best
+    dense_live = live and kind in DENSE_LIVE
+    if dense_live:
+        tries = 80
+    for _ in range(tries):
+        P, v = random_params(kind, rng, live)
+        if dense_live:
+            v = live_view(kind, P, v, rng)
+        if kind == "formula" and not dense_live and best_s > 0.14:
+            break
+        val, inside = FIELD[kind](view(*v, 112, 63), P)
+        s = dense(val, inside) if dense_live else busy(val, inside)
+        if dense_live and kind == "formula" and s > 0.3 and best_s > 0.3:
+            break
+        if s > best_s:
+            best, best_s = (P, v), s
+    return best
+
+
+# ---- colour ------------------------------------------------------------------------------------------------------
+
+def colour_params(rng, kind):
+    """The banding: how fast the value cycles and where it starts (the live shader gets the same numbers)."""
+    lo, hi = {"formula": (0.7, 2.0), "flow": (1.2, 2.4), "smoke": (0.8, 1.6), "kali": (0.6, 1.4), "newton": (1.0, 2.0), "newtonsin": (1.0, 2.0)}.get(kind, (0.9, 1.6))
+    # filament fractals glow on a dark ground (steep curve); the ones that fill the whole picture need a flatter one or they come out dim
+    return {"bands": float(rng.uniform(lo, hi)), "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind == "formula" else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
+
+
+def palette(rgb):
+    """(dark, base, pale) of a colour: the three stops of the gradient."""
+    hh, ss, vv = colorsys.rgb_to_hsv(*rgb)
+    return (np.array(colorsys.hsv_to_rgb(hh, min(1.0, ss * 1.1), 0.05), np.float32), np.array(rgb, np.float32),
+            np.array(colorsys.hsv_to_rgb(hh, max(0.0, ss * 0.25), 1.0), np.float32))
+
+
+def shade(val, inside, rgb, cp):
+    """Dark -> the colour -> a pale highlight, in bands (the same steps as fractal.frag)."""
+    dark, base, pale = palette(rgb)
+    i = 0.5 + 0.5 * np.sin(val * cp["bands"] * 2 * math.pi + cp["phase"])
+    i = i ** cp.get("gamma", 2.2)                            # mostly dark, filaments glow
+    lo = np.clip(i * 1.8, 0, 1)[..., None]
+    hi = np.clip(i * 2.2 - 1.2, 0, 1)[..., None]
+    img = dark + (base - dark) * lo
+    img = img + (pale - img) * hi * 0.85
+    img[inside] = dark * 0.5
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
+def bright_colour_params(kind, rng, P, v, rgb):
+    """colour_params, but for random formulas retried until the picture is not dim (the banding is random, a bad phase can be mostly dark)."""
+    cp = colour_params(rng, kind)
+    if kind != "formula":
+        return cp
+    val, inside = FIELD[kind](view(*v, 96, 54), P)
+    for _ in range(8):
+        lum = shade(val, inside, rgb, cp).max(axis=2).mean() / 255.0
+        if lum > 0.3:
+            break
+        cp = colour_params(rng, kind)
+    return cp
+
+
+def render(kind, P, v, rgb, cp, w=W, h=H):
+    val, inside = FIELD[kind](view(*v, w, h), P)
+    return shade(val, inside, rgb, cp)
+
+
+def make_picture(rgb, seed=None, kind=None):
+    """-> (RGB uint8 array H x W x 3, kind, seed). Same colour + seed = same picture."""
+    seed = int(seed) if seed is not None else int(np.random.default_rng().integers(1, 10 ** 6))
+    rng = np.random.default_rng(seed)
+    kind = kind or "formula"
+    P, v = pick(kind, rng)
+    cp = bright_colour_params(kind, rng, P, v, rgb)
+    return render(kind, P, v, rgb, cp), kind, seed
+
+
+def hexs(a):
+    return "#%02x%02x%02x" % tuple(int(round(float(x) * 255)) for x in a)
+
+
+def live_spec(rgb, seed=None, kind=None):
+    """What a LIVE pack's manifest stores: everything the shader needs to draw the fractal for ever (and the numpy preview: `render_spec`)."""
+    seed = int(seed) if seed is not None else int(np.random.default_rng().integers(1, 10 ** 6))
+    rng = np.random.default_rng(seed)
+    kind = kind or "formula"
+    P, v = pick(kind, rng, live=True)
+    cp = bright_colour_params(kind, rng, P, v, rgb)
+    dark, base, pale = palette(rgb)
+    return {"kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"], "gamma": cp["gamma"],
+            "dark": hexs(dark), "base": hexs(base), "pale": hexs(pale), "colour": hexs(rgb)}
+
+
+def render_spec(spec, w=W, h=H):
+    """The picture a live spec shows with the pan at home (what the pack's preview is made from)."""
+    return render(spec["kind"], spec["params"], tuple(spec["view"]), hex_rgb(spec["colour"]), {"bands": spec["bands"], "phase": spec["phase"], "gamma": spec["gamma"]}, w, h)
+
+
+# ---- a random formula as its own GLSL shader ---------------------------------------------------------------------
+
+FORMULA_FRAG = """#version 440
+// Generated by fractals.py for ONE random formula (see the pack's manifest): the same iteration as run_program(), drawn on the GPU.
+layout(location = 0) in vec2 qt_TexCoord0;
+layout(location = 0) out vec4 fragColor;
+layout(std140, binding = 0) uniform buf {
+    mat4 qt_Matrix;
+    float qt_Opacity;
+    vec2 centre;
+    vec2 cpar;       // the constant c: the pan walks it round a small circle
+    float span;
+    float spanBase;  // span at home (span / spanBase = how far zoomed out)
+    float theta;
+    float aspect;
+    float bands;
+    float phase;
+    float gamma;
+    vec2 home;       // the view's centre at home: the middle of cell (0,0)
+    float cellsz;    // size of one cell of the endless world, in plane units
+    float jitter;    // how far each cell's constant strays from the base one
+    float seed;
+    vec4 dark;
+    vec4 base;
+    vec4 pale;
+};
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+vec2 csq(vec2 a) { return cmul(a, a); }
+vec2 csin(vec2 a) { float y = clamp(a.y, -40.0, 40.0); return vec2(sin(a.x) * cosh(y), cos(a.x) * sinh(y)); }
+vec2 ccos(vec2 a) { float y = clamp(a.y, -40.0, 40.0); return vec2(cos(a.x) * cosh(y), -sin(a.x) * sinh(y)); }
+vec2 cexp(vec2 a) { float e = exp(clamp(a.x, -20.0, 8.0)); return vec2(e * cos(a.y), e * sin(a.y)); }
+vec2 cinv(vec2 a) { return vec2(a.x, -a.y) / max(dot(a, a), 1e-8); }
+vec2 F(vec2 z, vec2 c, vec2 p) {
+@BODY@
+}
+float trapd(vec2 z) {
+@TRAP@
+}
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+// the formula's value at plane point pz for constant cc: (val, inside)
+vec2 field(vec2 pz, vec2 cc) {
+    vec2 c = @C@;
+    vec2 z = @Z0@;
+    vec2 p = pz;
+    float mu = 0.0;
+    float trap = 1000.0;
+    bool esc = false;
+    for (int i = 0; i < @MAXIT@; i++) {
+        z = F(z, c, p);
+        float r = length(z);
+        if (!(r < 1e30)) { r = 1e6; z = vec2(1e6, 0.0); }
+@TRAPSTEP@
+        if (r > @R@) { mu = float(i) + 1.0 - log(max(log(max(r, 1.0001)), 1e-6)) / log(2.0); esc = true; break; }
+    }
+@VAL@
+    return vec2(val, inside ? 1.0 : 0.0);
+}
+// the endless world at plane point pp: (val, inside)
+vec2 world(vec2 pp) {
+    // An endless world of cells: cell (0,0) is the fractal as made; every other cell is its own variation of it (constant, size, turn and
+    // place, from a hash of the cell), and the four cells around a point are blended, so travelling goes from one into the next.
+    vec2 u = (pp - home) / cellsz;
+    vec2 i0 = floor(u);
+    vec2 f = u - i0;
+    vec2 w1 = smoothstep(vec2(0.3), vec2(0.7), f);
+    float val = 0.0;
+    float ins = 0.0;
+    for (int n = 0; n < 4; n++) {
+        vec2 o = vec2(float(n - (n / 2) * 2), float(n / 2));
+        vec2 id = i0 + o;
+        float wgt = (o.x > 0.5 ? w1.x : 1.0 - w1.x) * (o.y > 0.5 ? w1.y : 1.0 - w1.y);
+        if (wgt < 0.001) continue;
+        vec2 ra = hash22(id + seed);
+        vec2 rb = hash22(id + seed + 17.31);
+        vec2 rc = hash22(id + seed + 41.7);
+        bool neutral = (abs(id.x) + abs(id.y)) < 0.5;
+        vec2 jit = neutral ? vec2(0.0) : (ra - 0.5) * 0.5;
+        float zr = neutral ? 1.0 : mix(0.8, 1.3, rb.x);
+        float ang = neutral ? 0.0 : (rb.y - 0.5) * 6.2831853;
+        vec2 cc = neutral ? cpar : cpar + jitter * (rc - 0.5) * 2.0;
+        vec2 d = pp - (home + (id + jit) * cellsz);
+        vec2 r2 = vec2(cos(ang), sin(ang));
+        vec2 zl = home + vec2(d.x * r2.x - d.y * r2.y, d.x * r2.y + d.y * r2.x) * zr;
+        vec2 fv = field(zl, cc);
+        val += wgt * fv.x;
+        ins += wgt * fv.y;
+    }
+    return vec2(val, ins);                   // the blended weight of 'inside': no hard edges between cells
+}
+void main() {
+    vec2 uv = qt_TexCoord0;
+    vec2 q = vec2((uv.x - 0.5) * span * aspect, (uv.y - 0.5) * span);
+    vec2 rot = vec2(cos(theta), sin(theta));
+    vec2 pp = centre + vec2(q.x * rot.x - q.y * rot.y, q.x * rot.y + q.y * rot.x);
+    // Zooming out (Super+Shift+scroll) is endless: two octaves of the same world are blended, each scaled about the home view, so as the
+    // blobs of one shrink the original fractal fades in again at a larger scale. Never static, at any zoom.
+    float lz = log(span / max(spanBase, 1e-6)) / log(4.0);
+    float kk = floor(lz);
+    float fr = lz - kk;
+    vec2 wa = world(home + (pp - home) / pow(4.0, kk));
+    vec2 wb = wa;
+    float wt = smoothstep(0.0, 1.0, fr);
+    if (wt > 0.002) wb = world(home + (pp - home) / pow(4.0, kk + 1.0));
+    float val = mix(wa.x, wb.x, wt);
+    float insideW = mix(wa.y, wb.y, wt);
+    float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
+    i = pow(i, gamma);
+    float lo = clamp(i * 1.8, 0.0, 1.0);
+    float hi = clamp(i * 2.2 - 1.2, 0.0, 1.0);
+    vec3 col = dark.rgb + (base.rgb - dark.rgb) * lo;
+    col = col + (pale.rgb - col) * hi * 0.85;
+    col = mix(col, dark.rgb * 0.5, smoothstep(0.3, 0.7, insideW));
+    fragColor = vec4(col, 1.0) * qt_Opacity;
+}
+"""
+
+
+def formula_shader(P):
+    """The GLSL source for a formula's params (the same numbers as f_formula)."""
+    vmode = P.get("vmode", 0)
+    t = P.get("trap", [0, 0, 1])
+    trap_body = {1: f"    return length(z - vec2({t[0]:.10f}, {t[1]:.10f}));",
+                 2: f"    return min(abs(z.x - {t[0]:.10f}), abs(z.y - {t[1]:.10f}));",
+                 3: f"    return abs(length(z) - {t[2]:.10f});"}.get(vmode, "    return 0.0;")
+    if P.get("mode") == "mandel":
+        c, z0 = "pz", "vec2(%.10f, %.10f)" % tuple(P["z0"])
+    else:
+        c, z0 = "cc", "pz"
+    val = ("    float val = sqrt(min(trap, 50.0)) * %.10f;\n    bool inside = false;" % P["vscale"]) if vmode else \
+          ("    float val = esc ? log(1.0 + mu) * %.10f : 0.0;\n    bool inside = !esc;" % P["vscale"])
+    return (FORMULA_FRAG.replace("@BODY@", glsl_program(P["prog"])).replace("@TRAP@", trap_body).replace("@C@", c).replace("@Z0@", z0)
+            .replace("@MAXIT@", str(int(P.get("maxit", 100)))).replace("@R@", "%.4f" % P.get("R", 16.0))
+            .replace("@TRAPSTEP@", "        trap = min(trap, trapd(z));" if vmode else "").replace("@VAL@", val))
+
+
+# ---- the live picture as the shell draws it: the preview of a live pack ---------------------------------------------------------
+# A numpy copy of the whole pipeline: fractal.frag's world of cells (hash, blend, per-cell variation) -> shading -> a texture of 2x2 texels
+# per character cell -> ascii_live.frag (brightness -> glyph, hue -> colour). It is what the screen shows at home (pan 0, zoom 0), so the
+# preview matches the wallpaper. Keep it the same as the shaders.
+
+def _fract(x):
+    return x - np.floor(x)
+
+
+def _hash22(px, py):
+    px, py = px.astype(np.float32), py.astype(np.float32)
+    a, b, c = _fract(px * np.float32(0.1031)), _fract(py * np.float32(0.1030)), _fract(px * np.float32(0.0973))
+    d = a * (b + np.float32(33.33)) + b * (c + np.float32(33.33)) + c * (a + np.float32(33.33))
+    a, b, c = a + d, b + d, c + d
+    return _fract((a + b) * c), _fract((a + c) * b)
+
+
+def _smooth(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def base_constant(spec):
+    P, kind = spec["params"], spec["kind"]
+    if kind == "julia":
+        return complex(julia_c(P["t"], P["d"], P["dir"]))
+    if kind == "juliapow":
+        return complex(P["r"] * np.exp(1j * P["t"]))
+    if kind == "newtonsin":
+        return complex(P["h"], 0)
+    if kind in ("sinejulia", "formula"):
+        return complex(*P["c"])
+    return 0j
+
+
+def world_value(spec, p):
+    """(val, insideW) of the live world at plane points p, as fractal.frag computes them at home zoom."""
+    kind, P = spec["kind"], spec["params"]
+    home = complex(*spec["view"][:2])
+    world, jitter, seed = spec.get("world", 0), spec.get("jitter", 0.1), float((spec["seed"] % 997) + 0.5)
+    if kind in ("kali", "flow", "smoke") or world <= 0:
+        v, i = FIELD[kind](p, P)
+        return v.astype(np.float32), i.astype(np.float32)
+    cpar = base_constant(spec)
+    u = (p - home) / world
+    ux, uy = u.real.astype(np.float32), u.imag.astype(np.float32)
+    i0x, i0y = np.floor(ux), np.floor(uy)
+    wx, wy = _smooth(0.3, 0.7, ux - i0x), _smooth(0.3, 0.7, uy - i0y)
+    val = np.zeros(p.shape, np.float32)
+    ins = np.zeros(p.shape, np.float32)
+    for n in range(4):
+        ox, oy = n % 2, n // 2
+        idx, idy = i0x + ox, i0y + oy
+        wgt = (wx if ox else 1 - wx) * (wy if oy else 1 - wy)
+        ra = _hash22(idx + seed, idy + seed)
+        rb = _hash22(idx + seed + 17.31, idy + seed + 17.31)
+        rc = _hash22(idx + seed + 41.7, idy + seed + 41.7)
+        neutral = (np.abs(idx) + np.abs(idy)) < 0.5
+        jit = np.where(neutral, 0j, ((ra[0] - 0.5) * 0.5) + 1j * ((ra[1] - 0.5) * 0.5))
+        zr = np.where(neutral, 1.0, 0.8 + (1.3 - 0.8) * rb[0])
+        ang = np.where(neutral, 0.0, (rb[1] - 0.5) * 6.2831853)
+        cc = np.where(neutral, cpar, cpar + jitter * (((rc[0] - 0.5) * 2) + 1j * ((rc[1] - 0.5) * 2))).astype(np.complex64)
+        d = p - (home + (idx + 1j * idy + jit) * world)
+        zl = home + d * np.exp(1j * ang) * zr
+        v, i = FIELD[kind](zl.astype(np.complex64), P, cc)
+        val += wgt * np.where(np.isfinite(v), v, 0).astype(np.float32)
+        ins += wgt * i.astype(np.float32)
+    return val, ins
+
+
+def shade_world(val, insideW, spec):
+    dark, base, pale = (np.array([int(spec[k][i:i + 2], 16) / 255 for i in (1, 3, 5)], np.float32) for k in ("dark", "base", "pale"))
+    i = 0.5 + 0.5 * np.sin(val * spec["bands"] * 2 * math.pi + spec["phase"])
+    i = np.power(np.clip(i, 0, 1), spec.get("gamma", 2.2))
+    lo = np.clip(i * 1.8, 0, 1)[..., None]
+    hi = np.clip(i * 2.2 - 1.2, 0, 1)[..., None]
+    col = dark + (base - dark) * lo
+    col = col + (pale - col) * hi * 0.85
+    w = _smooth(0.3, 0.7, insideW)[..., None]
+    return col + (dark * 0.5 - col) * w
+
+
+def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.6):
+    """The picture the shell draws for a live pack at home (1920x1080 RGB uint8). tiles_small: (glyphs, 12, 6) coverage 0..255, dark to light."""
+    cw, ch = cell
+    tw, th = cols * 2, rows * 2
+    cx, cy, span, theta = spec["view"]
+    v, u = np.mgrid[0:th, 0:tw].astype(np.float32)
+    uu, vv = (u + 0.5) / tw, (v + 0.5) / th
+    q = ((uu - 0.5) * span * (cols * cw) / (rows * ch)) + 1j * ((vv - 0.5) * span)
+    p = (complex(cx, cy) + q * np.exp(1j * theta)).astype(np.complex64)
+    val, ins = world_value(spec, p)
+    tex = np.round(np.clip(shade_world(val, ins, spec), 0, 1) * 255) / 255            # an 8-bit texture
+    c = tex.reshape(rows, 2, cols, 2, 3).mean(axis=(1, 3))                              # the bilinear sample between 4 texels
+    lum = c.max(axis=2)
+    hue = c / np.maximum(lum, 1e-4)[..., None]
+    n = len(tiles_small)
+    idx = np.clip(np.floor(np.power(lum, 0.8) * (n - 1) + 0.5).astype(int), 0, n - 1)
+    cover = (tiles_small[idx] / 255.0).transpose(0, 2, 1, 3).reshape(rows * ch, cols * cw)
+    hue_px = np.repeat(np.repeat(hue, ch, axis=0), cw, axis=1)
+    out = hue_px * np.clip(cover * gain, 0, 1)[..., None]
+    return (np.clip(out, 0, 1) * 255).round().astype(np.uint8)
