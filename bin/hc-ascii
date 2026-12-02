@@ -9,13 +9,14 @@
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
 #   hc-ascii recolor <pack> <#rrggbb|shuffle>   new colours for a fractal pack, the fractal stays as it is (shuffle: the same colour,
 #                                         the next palette harmony); redoes the desktop colours if it is the primary wallpaper
+#   hc-ascii delete <pack>                move a pack of the wallpaper folder to the trash; a monitor showing it gets another wallpaper
 #   hc-ascii keep <staged pack>           move it into <wallpaper folder>/ASCII/ (prints "done <pack>")
 #   hc-ascii discard <staged pack>        delete it
 # Only one pack is ever staged: making a new one clears the folder. The converter is ascii-wallpaper's asciiwall.py
 # (needs python, python-pillow and python-numpy; live random formulas also qt6-shadertools). It ships in this repo (ascii/), so every
 # install has it; $HC_ASCIIWALL overrides it (for working on the converter itself).
 set -euo pipefail
-usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | recolor <pack> <#rrggbb|shuffle> | keep <pack> | discard <pack>" >&2; exit 2; }
+usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | recolor <pack> <#rrggbb|shuffle> | delete <pack> | keep <pack> | discard <pack>" >&2; exit 2; }
 mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""; how=""
 [ $# -ge 2 ] || usage
 shift 2
@@ -30,6 +31,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$kind" in ""|formula|julia|juliapow|mandelbrot|multibrot|newton|sinejulia|newtonsin|kali|flow|smoke) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
 staging="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-config/ascii-staging"
 
@@ -46,6 +48,28 @@ keep)
     while [ -e "$out" ]; do out="$dir/$name-$n.asciiwall"; n=$((n + 1)); done
     mv "$(readlink -f "$arg")" "$out"
     echo "done $out"; exit 0 ;;
+delete)
+    pack="$(readlink -f "$arg")"
+    # only packs inside the wallpaper folder, nothing else
+    walls="$(readlink -f "${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}")"
+    [ -f "$pack/manifest.json" ] && case "$pack" in "$walls"/*.asciiwall) true ;; *) false ;; esac || { echo "not a pack in the wallpaper folder: $arg" >&2; exit 1; }
+    state="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config/wallpapers.json"
+    showing="$( [ -f "$state" ] && jq -r --arg p "$pack" 'to_entries[] | select(.value == $p) | .key' "$state" || true)"
+    # the trash (gio); where that can't be (another filesystem), a trash folder of our own
+    if ! gio trash "$pack" 2>/dev/null; then
+        bin="${XDG_DATA_HOME:-$HOME/.local/share}/hyprland-config/trash"
+        mkdir -p "$bin"
+        mv "$pack" "$bin/$(basename "$pack" .asciiwall)-$(date +%s).asciiwall"
+    fi
+    if [ -n "$showing" ]; then
+        # another wallpaper for the monitors that showed it: the newest other pack, else the first image
+        next="$(ls -td "$walls"/ASCII/*.asciiwall 2>/dev/null | head -n1 || true)"
+        [ -n "$next" ] || next="$(find -L "$walls" -maxdepth 2 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) -not -path '*.asciiwall/*' | sort | head -n1)"
+        if [ -n "$next" ]; then
+            while IFS= read -r mon; do "$here/hc-wallpaper" "$mon" "$next" >/dev/null 2>&1 || true; done <<< "$showing"
+        fi
+    fi
+    echo "deleted"; exit 0 ;;
 discard)
     inside_staging "$arg" || { echo "not a staged pack: $arg" >&2; exit 1; }
     rm -rf "$(readlink -f "$arg")"

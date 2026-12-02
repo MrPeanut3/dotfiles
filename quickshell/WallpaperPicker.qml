@@ -42,6 +42,8 @@ PanelWindow {
     }
     property string stagedKind: ""      // "fractal" or "convert" (what made it)
     property bool acting: false         // keep / delete running
+    property string doomed: ""          // a pack waiting for "really delete?"
+    readonly property bool canDelete: ascii && !converting && !fractalMode && !staged && (shown[sel] || "").endsWith(".asciiwall")
     property string recolor: ""         // a fractal pack whose colours are being changed ("" = making a new one)
     property var fractalPacks: []       // packs that are fractals (their manifest says so): only those can be recoloured
     property int recolorRev: 0          // bumped after each change so the previews reload
@@ -69,7 +71,7 @@ PanelWindow {
     }
     function pickMode(a) {
         if (busy || staged) return;
-        ascii = a; converting = false; fractalMode = false; recolor = ""; error = "";
+        ascii = a; converting = false; fractalMode = false; recolor = ""; doomed = ""; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
     function convert() {
@@ -81,6 +83,23 @@ PanelWindow {
         stagedKind = "convert";
         conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f, "--stage"];
         conv.running = true;
+    }
+    function askDelete() { if (canDelete && !busy) { doomed = shown[sel]; error = ""; } }
+    function reallyDelete() {
+        if (!doomed || del.running) return;
+        keepSel = sel;
+        del.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "delete", doomed];
+        del.running = true;
+    }
+    property int keepSel: -1            // where the selection goes back to after a delete
+    Process {
+        id: del
+        stderr: StdioCollector { id: delErr }
+        onExited: code => {
+            win.doomed = "";
+            if (code !== 0) { win.error = "Could not delete it: " + delErr.text.trim().split("\n").pop(); win.keepSel = -1; }
+            else { livescan.running = true; fracscan.running = true; scan.running = true; }
+        }
     }
     function openColours() {
         if (!canRecolour || busy) return;
@@ -182,6 +201,9 @@ PanelWindow {
                     win.ascii = true; win.converting = false;
                     win.sel = Math.max(0, win.shown.indexOf(win.pendingPick));
                     win.pendingPick = "";
+                } else if (win.keepSel >= 0) {
+                    win.sel = Math.max(0, Math.min(win.keepSel, win.shown.length - 1));
+                    win.keepSel = -1;
                 } else if (first) {              // opened: start in the mode of the wallpaper that is set now
                     win.ascii = win.current.endsWith(".asciiwall");
                     win.sel = Math.max(0, win.shown.indexOf(win.current));
@@ -208,6 +230,8 @@ PanelWindow {
         focus: true
         Keys.onPressed: e => {
             const n = win.shown.length;
+            if (win.doomed) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.reallyDelete(); else if (e.key === Qt.Key_Escape) win.doomed = ""; return; }
+            if (win.canDelete && e.key === Qt.Key_Delete) { win.askDelete(); return; }
             if (win.staged) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.end("keep"); else if (e.key === Qt.Key_Escape || e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) win.end("discard"); return; }
             if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; win.recolor = ""; } else Shell.close(); }
             else if (e.key === Qt.Key_C && !win.fractalMode) win.openColours();
@@ -231,6 +255,7 @@ PanelWindow {
             Btn { visible: win.canRecolour; text: "Colours"; onClicked: win.openColours() }
             Btn { text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
             Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.recolor = ""; win.fractalMode = true; win.error = ""; } } }
+            Btn { visible: win.canDelete; text: "Delete"; onClicked: win.askDelete() }
         }
         T { visible: (win.converting || win.fractalMode) && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: win.recolor ? "New colours, same fractal" : win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
@@ -380,6 +405,22 @@ PanelWindow {
                 Btn { text: "Delete"; onClicked: win.end("discard") }
             }
         }
+        // really delete?
+        Rectangle {
+            visible: win.doomed !== ""
+            x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg; opacity: 0.97
+            MouseArea { anchors.fill: parent; hoverEnabled: true }
+            Image { id: dp; anchors.horizontalCenter: parent.horizontalCenter; y: 24; width: 320; height: 180; cache: false; asynchronous: true
+                source: win.doomed ? "file://" + win.doomed + "/preview.png" : "" }
+            T { anchors.horizontalCenter: parent.horizontalCenter; y: dp.y + dp.height + 16; text: "Delete this wallpaper?"; font.pixelSize: 15; font.weight: Font.Medium }
+            T { anchors.horizontalCenter: parent.horizontalCenter; y: dp.y + dp.height + 42; color: Theme.muted; font.pixelSize: 12
+                text: (win.doomed === win.current ? "It is on this screen now: another one takes its place. " : "") + "It goes to the trash." }
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter; y: dp.y + dp.height + 72; spacing: 10
+                Btn { text: "Delete"; on: true; onClicked: win.reallyDelete() }
+                Btn { text: "Cancel"; onClicked: win.doomed = "" }
+            }
+        }
         // converting: the grid is covered while hc-ascii works (a few seconds)
         Rectangle {
             visible: win.busy !== ""
@@ -401,7 +442,7 @@ PanelWindow {
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: win.staged ? "Enter keeps it · Esc deletes it" : win.recolor ? "Apply colour (or Enter) · Shuffle: another palette of the same colour · Esc goes back" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
+                text: win.doomed ? "Enter deletes it · Esc cancels" : win.staged ? "Enter keeps it · Esc deletes it" : win.recolor ? "Apply colour (or Enter) · Shuffle: another palette of the same colour · Esc goes back" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {
