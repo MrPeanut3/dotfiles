@@ -326,6 +326,12 @@ PanelWindow {
                 T { text: win.stagedKind === "fractal" ? "A new " + (win.stagedMeta && win.stagedMeta.live ? "live " : "") + (win.stagedMeta ? ((win.stagedMeta.kind || win.stagedMeta.fractal || "") === "formula" ? "random formula" : (win.stagedMeta.kind || win.stagedMeta.fractal || "")) : "") + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
                 T { width: parent.width; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
                     text: "This is about a third of the wallpaper, as it will look on screen. It is not saved to your wallpapers until you keep it." }
+                // the palette made round the colour you picked
+                Row {
+                    visible: !!(win.stagedMeta && win.stagedMeta.palette); spacing: 0
+                    Repeater { model: win.stagedMeta && win.stagedMeta.palette ? win.stagedMeta.palette : []
+                        Rectangle { required property string modelData; width: 40; height: 28; color: modelData } }
+                }
                 Item { width: 1; height: 8 }
                 Btn { text: "Keep"; on: true; onClicked: win.end("keep") }
                 Btn { visible: win.stagedKind === "fractal"; text: "Another one"; onClicked: win.end("another") }

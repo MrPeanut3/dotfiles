@@ -461,16 +461,62 @@ def colour_params(rng, kind):
     return {"bands": float(rng.uniform(lo, hi)) * 0.6, "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind == "formula" else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
 
 
-def palette(rgb):
-    """(dark, base, pale) of a colour: the three stops of the gradient."""
-    hh, ss, vv = colorsys.rgb_to_hsv(*rgb)
-    # soft on the eyes: muted, a little hue drift (cooler shadows, warmer lights), a lifted near-black and no near-white
-    return (np.array(colorsys.hsv_to_rgb((hh - 0.08) % 1, ss * 0.75, 0.30), np.float32),
-            np.array(colorsys.hsv_to_rgb(hh, ss * 0.62, 0.82), np.float32),
-            np.array(colorsys.hsv_to_rgb((hh + 0.08) % 1, ss * 0.30, 0.97), np.float32))
+# ---- palettes: five colours made round the colour you pick ---------------------------------------------------------
+# Like a Coolors palette: you give the main colour, it makes the other four: deep ground, rich shadow, YOUR colour, soft light, pale.
+# Built in OKLCH (even steps to the eye) and offline: coolors.co has no public API, and colormind.io, which does, tends to mix in muddy
+# olives and browns. Shadows drift toward plum / indigo (never olive), lights toward warm. Three harmonies, picked by the seed.
+HARMONIES = ("drift", "mono", "accent")
 
 
-INSIDE = 0.75          # the set's inside: a shade under the dark stop, not black
+def _to_oklch(rgb):
+    lin = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+    l = (0.4122214708 * lin[0] + 0.5363325363 * lin[1] + 0.0514459929 * lin[2]) ** (1 / 3)
+    m = (0.2119034982 * lin[0] + 0.6806995451 * lin[1] + 0.1073969566 * lin[2]) ** (1 / 3)
+    s = (0.0883024619 * lin[0] + 0.2817188376 * lin[1] + 0.6299787005 * lin[2]) ** (1 / 3)
+    L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    return L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360
+
+
+def _oklch_to_rgb(L, C, h):
+    for _ in range(30):                          # out of the screen's range: less chroma, same lightness and hue
+        a, b = C * math.cos(math.radians(h)), C * math.sin(math.radians(h))
+        l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+        m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+        s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+        lin = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+               -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
+        if all(-0.001 <= v <= 1.001 for v in lin):
+            break
+        C *= 0.9
+    return tuple(min(1.0, max(0.0, 12.92 * v if v <= 0.0031308 else 1.055 * max(v, 0) ** (1 / 2.4) - 0.055)) for v in lin)
+
+
+def _toward(h, target, most):
+    """h turned toward `target`, by at most `most` degrees (the short way round)."""
+    d = (target - h + 180) % 360 - 180
+    return h + max(-most, min(most, d))
+
+
+def make_palette(rgb, seed=0, harmony=None):
+    """Five colours (0..1 RGB) from the picked one: [ground, shadow, YOUR colour, light, pale]."""
+    L0, C0, h = _to_oklch(rgb)
+    harmony = harmony or HARMONIES[int(seed) % len(HARMONIES)]
+    if harmony == "mono" and 35 < h < 130:       # one hue only turns warm yellows' shadows olive
+        harmony = "drift"
+    grey = C0 < 0.03                             # white / grey picked: a calm monochrome
+    C = 0.0 if grey else min(C0, 0.17)
+    if harmony == "mono" or grey:
+        hues = (h, h, h, h)
+    else:
+        hues = (_toward(h, 290, 140), _toward(h, 290, 70), _toward(h, 90, 35), _toward(h, 90, 60))
+    out = [_oklch_to_rgb(0.19, C * 0.35, hues[0]), _oklch_to_rgb(max(0.34, min(0.46, L0 - 0.22)), C * 0.70, hues[1]),
+           tuple(float(v) for v in rgb) if L0 >= 0.5 else _oklch_to_rgb(0.62, C, h),          # a dark pick would vanish in the ground
+           _oklch_to_rgb(min(0.86, max(0.74, L0 + 0.10)), C * 0.55, hues[2]), _oklch_to_rgb(0.93, C * 0.22, hues[3])]
+    if harmony == "accent" and not grey:         # one small accent from across the wheel, in the lightest, least used slot
+        out[4] = _oklch_to_rgb(0.84, min(C, 0.12), h + 160)
+    return out
 
 
 def _smooth(e0, e1, x):
@@ -478,34 +524,32 @@ def _smooth(e0, e1, x):
     return t * t * (3 - 2 * t)
 
 
-def soft_gradient(val, bands, phase, gamma, dark, base, pale):
-    """The banding as colour, gently: the same steps as the shaders (fractal.frag, FORMULA_FRAG)."""
-    i = 0.5 + 0.5 * np.sin(val * bands * 2 * math.pi + phase)
-    i = np.power(np.clip(i, 0, 1), 1 + (gamma - 1) * 0.35)          # a family's curve, toned down
-    col = dark + (base - dark) * _smooth(0.0, 0.75, i)[..., None]
-    return col + (pale - col) * (_smooth(0.65, 1.0, i) * 0.65)[..., None]
+STOPS = (0.46, 0.66, 0.82, 0.93)        # where colour 2..5 begin: the ground gets most, then less and less (accents stay accents)
+
+
+def palette_gradient(val, bands, phase, pal):
+    """The banding as colour (the same steps as fractal.frag and FORMULA_FRAG): the value runs up and down the five colours, flat
+    areas weighted ground-first (STOPS), with a short blend between them, so the palette's own colours show and never mix into mud."""
+    t = val * bands + phase / (2 * math.pi)
+    i = np.abs((t - np.floor(t)) * 2 - 1)                    # a triangle wave
+    p = np.array(pal, np.float32)
+    col = np.broadcast_to(p[0], i.shape + (3,)).copy()
+    for k, e in enumerate(STOPS, 1):
+        w = _smooth(e - 0.03, e + 0.03, i)[..., None]
+        col = col + (p[k] - col) * w
+    return col
 
 
 def shade(val, inside, rgb, cp):
-    """Dark -> the colour -> a pale highlight, in bands (the same steps as fractal.frag)."""
-    dark, base, pale = palette(rgb)
-    img = soft_gradient(val, cp["bands"], cp["phase"], cp.get("gamma", 2.2), dark, base, pale)
-    img[inside] = dark * INSIDE
+    pal = cp.get("palette") or make_palette(rgb)
+    img = palette_gradient(val, cp["bands"], cp["phase"], pal)
+    img[inside] = np.array(pal[0], np.float32)
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
 def bright_colour_params(kind, rng, P, v, rgb):
-    """colour_params, but for random formulas retried until the picture is not dim (the banding is random, a bad phase can be mostly dark)."""
-    cp = colour_params(rng, kind)
-    if kind != "formula":
-        return cp
-    val, inside = FIELD[kind](view(*v, 96, 54), P)
-    for _ in range(8):
-        lum = shade(val, inside, rgb, cp).max(axis=2).mean() / 255.0
-        if lum > 0.3:
-            break
-        cp = colour_params(rng, kind)
-    return cp
+    """The banding and the palette of one fractal."""
+    return dict(colour_params(rng, kind), palette=make_palette(rgb, int(rng.integers(0, 10 ** 6))))
 
 
 def render(kind, P, v, rgb, cp, w=W, h=H):
@@ -534,14 +578,13 @@ def live_spec(rgb, seed=None, kind=None):
     kind = kind or "formula"
     P, v = pick(kind, rng, live=True)
     cp = bright_colour_params(kind, rng, P, v, rgb)
-    dark, base, pale = palette(rgb)
-    return {"kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"], "gamma": cp["gamma"],
-            "dark": hexs(dark), "base": hexs(base), "pale": hexs(pale), "colour": hexs(rgb)}
+    return {"kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"],
+            "palette": [hexs(c) for c in cp["palette"]], "colour": hexs(rgb)}
 
 
 def render_spec(spec, w=W, h=H):
     """The picture a live spec shows with the pan at home (what the pack's preview is made from)."""
-    return render(spec["kind"], spec["params"], tuple(spec["view"]), hex_rgb(spec["colour"]), {"bands": spec["bands"], "phase": spec["phase"], "gamma": spec["gamma"]}, w, h)
+    return render(spec["kind"], spec["params"], tuple(spec["view"]), hex_rgb(spec["colour"]), {"bands": spec["bands"], "phase": spec["phase"], "palette": [hex_rgb(c) for c in spec["palette"]]}, w, h)
 
 
 # ---- a random formula as its own GLSL shader ---------------------------------------------------------------------
@@ -566,9 +609,11 @@ layout(std140, binding = 0) uniform buf {
     float cellsz;    // size of one cell of the endless world, in plane units
     float jitter;    // how far each cell's constant strays from the base one
     float seed;
-    vec4 dark;
-    vec4 base;
-    vec4 pale;
+    vec4 c0;         // the palette: ground, shadow, the picked colour, light, pale
+    vec4 c1;
+    vec4 c2;
+    vec4 c3;
+    vec4 c4;
 };
 vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 vec2 csq(vec2 a) { return cmul(a, a); }
@@ -653,11 +698,14 @@ void main() {
     if (wt > 0.002) wb = world(home + (pp - home) / pow(4.0, kk + 1.0));
     float val = mix(wa.x, wb.x, wt);
     float insideW = mix(wa.y, wb.y, wt);
-    float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
-    i = pow(i, 1.0 + (gamma - 1.0) * 0.35);
-    vec3 col = dark.rgb + (base.rgb - dark.rgb) * smoothstep(0.0, 0.75, i);
-    col = col + (pale.rgb - col) * smoothstep(0.65, 1.0, i) * 0.65;
-    col = mix(col, dark.rgb * 0.75, smoothstep(0.3, 0.7, insideW));
+    float t = val * bands + phase / 6.28318530718;
+    float i = abs(fract(t) * 2.0 - 1.0);       // the same steps as fractals.palette_gradient: ground gets most, accents least
+    vec3 col = c0.rgb;
+    col = mix(col, c1.rgb, smoothstep(0.43, 0.49, i));
+    col = mix(col, c2.rgb, smoothstep(0.63, 0.69, i));
+    col = mix(col, c3.rgb, smoothstep(0.79, 0.85, i));
+    col = mix(col, c4.rgb, smoothstep(0.90, 0.96, i));
+    col = mix(col, c0.rgb, smoothstep(0.3, 0.7, insideW));
     fragColor = vec4(col, 1.0) * qt_Opacity;
 }
 """
@@ -747,13 +795,13 @@ def world_value(spec, p):
 
 
 def shade_world(val, insideW, spec):
-    dark, base, pale = (np.array([int(spec[k][i:i + 2], 16) / 255 for i in (1, 3, 5)], np.float32) for k in ("dark", "base", "pale"))
-    col = soft_gradient(val, spec["bands"], spec["phase"], spec.get("gamma", 2.2), dark, base, pale)
+    pal = [hex_rgb(c) for c in spec["palette"]]
+    col = palette_gradient(val, spec["bands"], spec["phase"], pal)
     w = _smooth(0.3, 0.7, insideW)[..., None]
-    return col + (dark * INSIDE - col) * w
+    return col + (np.array(pal[0], np.float32) - col) * w
 
 
-def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.55):
+def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.2):
     """The picture the shell draws for a live pack at home (1920x1080 RGB uint8). tiles_small: (glyphs, 12, 6) coverage 0..255, dark to light."""
     cw, ch = cell
     tw, th = cols * 2, rows * 2
@@ -766,10 +814,11 @@ def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain
     tex = np.round(np.clip(shade_world(val, ins, spec), 0, 1) * 255) / 255            # an 8-bit texture
     c = tex.reshape(rows, 2, cols, 2, 3).mean(axis=(1, 3))                              # the bilinear sample between 4 texels
     lum = c.max(axis=2)
-    hue = c / np.maximum(lum, 1e-4)[..., None] * (0.7 + 0.25 * lum)[..., None]    # the ink eases off in the shadows (the glyph's density does most of the brightness)
+    ink = c + (1 - c) * 0.16                                                           # a step lighter than the cell's colour
     n = len(tiles_small)
     idx = np.clip(np.floor(np.power(lum, 0.8) * (n - 1) + 0.5).astype(int), 0, n - 1)
     cover = (tiles_small[idx] / 255.0).transpose(0, 2, 1, 3).reshape(rows * ch, cols * cw)
-    hue_px = np.repeat(np.repeat(hue, ch, axis=0), cw, axis=1)
-    out = hue_px * np.clip(cover * gain, 0, 1)[..., None]
+    ink_px = np.repeat(np.repeat(ink, ch, axis=0), cw, axis=1)
+    ground = np.repeat(np.repeat(c * 0.82, ch, axis=0), cw, axis=1)                    # the cell's own colour behind the glyph
+    out = ground + (ink_px - ground) * np.clip(cover * gain, 0, 1)[..., None]
     return (np.clip(out, 0, 1) * 255).round().astype(np.uint8)

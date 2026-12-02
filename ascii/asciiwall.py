@@ -257,8 +257,8 @@ def redo_preview(pack, m):
     thumb.save(pack / "source.png")
 
 
-LIVE_GAIN = 1.55       # how much the renderer brightens a live fractal's glyphs
-LIVE_VERSION = 5        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
+LIVE_GAIN = 1.2        # how much the renderer brightens a live fractal's glyphs
+LIVE_VERSION = 6        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
 
 
 def upgrade_live(pack):
@@ -281,8 +281,13 @@ def upgrade_live(pack):
     m["parallax"] = 0.3
     if m.get("live_version", 0) < 5:                                   # 5: the softer colours
         import fractals
-        dark, base, pale = fractals.palette(fractals.hex_rgb(m["colour"]))
-        m.update(dark=fractals.hexs(dark), base=fractals.hexs(base), pale=fractals.hexs(pale), bands=m["bands"] * 0.6, gain=LIVE_GAIN)
+        m["bands"] = m["bands"] * 0.6
+    if m.get("live_version", 0) < 6:                                   # 6: five-colour palettes
+        import fractals
+        m["palette"] = [fractals.hexs(c) for c in fractals.make_palette(fractals.hex_rgb(m["colour"]), m["seed"])]
+        m["gain"] = LIVE_GAIN
+        for k in ("dark", "base", "pale"):
+            m.pop(k, None)
     if m["kind"] == "formula":
         m["shader"] = compile_formula_shader(m["params"], pack)
     m["live_version"] = LIVE_VERSION

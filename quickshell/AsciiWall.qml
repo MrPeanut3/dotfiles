@@ -211,6 +211,8 @@ Item {
         }
     }
     readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
+    // the pack's five colours (manifest `palette`: ground, shadow, the picked colour, light, pale)
+    function pal(i) { return live && meta.palette ? meta.palette[i] : "#000000"; }
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
     readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6 })[meta.kind] : 0
 
@@ -235,9 +237,11 @@ Item {
         property real bands: root.live ? meta.bands : 1
         property real phase: root.live ? meta.phase : 0
         property real gamma: root.live && meta.gamma ? meta.gamma : 2.2
-        property color dark: root.live ? meta.dark : "#000000"
-        property color base: root.live ? meta.base : "#ffffff"
-        property color pale: root.live ? meta.pale : "#ffffff"
+        property color c0: root.pal(0)
+        property color c1: root.pal(1)
+        property color c2: root.pal(2)
+        property color c3: root.pal(3)
+        property color c4: root.pal(4)
         property vector4d w0: root.wv(0); property vector4d w1: root.wv(1); property vector4d w2: root.wv(2); property vector4d w3: root.wv(3)
         property vector4d w4: root.wv(4); property vector4d w5: root.wv(5); property vector4d w6: root.wv(6); property vector4d w7: root.wv(7)
         property vector4d w8: root.wv(8); property vector4d w9: root.wv(9); property vector4d w10: root.wv(10)
@@ -263,7 +267,7 @@ Item {
         property vector2d cellPx: Qt.vector2d(root.cw, root.ch)
         property vector2d tilePx: Qt.vector2d(root.meta ? root.meta.tile[0] : 1, root.meta ? root.meta.tile[1] : 1)
         property real tiles: root.meta ? root.meta.glyphs : 1
-        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.55
+        property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.2
         property color bg: root.meta ? root.meta.background : "#000000"
         fragmentShader: Qt.resolvedUrl("shaders/ascii_live.frag.qsb")
     }

@@ -23,9 +23,11 @@ layout(std140, binding = 0) uniform buf {
     float cellsz;    // size of one cell of the endless world, in plane units (0: no cells, the plain plane)
     float jitter;    // how far each cell's constant strays from the base one
     float seed;
-    vec4 dark;
-    vec4 base;
-    vec4 pale;
+    vec4 c0;         // the palette: ground, shadow, the picked colour, light, pale
+    vec4 c1;
+    vec4 c2;
+    vec4 c3;
+    vec4 c4;
     vec4 w0; vec4 w1; vec4 w2; vec4 w3; vec4 w4; vec4 w5; vec4 w6; vec4 w7; vec4 w8; vec4 w9; vec4 w10;   // flow: (kx, ky, phase, amp)
 };
 
@@ -187,11 +189,13 @@ void main() {
     if (wt > 0.002) wb = world(home + (p - home) / pow(4.0, kk + 1.0));
     float val = mix(wa.x, wb.x, wt);
     float insideW = mix(wa.y, wb.y, wt);
-    float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
-    // gentle on the eyes (the same steps as fractals.soft_gradient)
-    i = pow(i, 1.0 + (gamma - 1.0) * 0.35);
-    vec3 col = dark.rgb + (base.rgb - dark.rgb) * smoothstep(0.0, 0.75, i);
-    col = col + (pale.rgb - col) * smoothstep(0.65, 1.0, i) * 0.65;
-    col = mix(col, dark.rgb * 0.75, smoothstep(0.3, 0.7, insideW));
+    float t = val * bands + phase / 6.28318530718;
+    float i = abs(fract(t) * 2.0 - 1.0);       // the same steps as fractals.palette_gradient: ground gets most, accents least
+    vec3 col = c0.rgb;
+    col = mix(col, c1.rgb, smoothstep(0.43, 0.49, i));
+    col = mix(col, c2.rgb, smoothstep(0.63, 0.69, i));
+    col = mix(col, c3.rgb, smoothstep(0.79, 0.85, i));
+    col = mix(col, c4.rgb, smoothstep(0.90, 0.96, i));
+    col = mix(col, c0.rgb, smoothstep(0.3, 0.7, insideW));
     fragColor = vec4(col, 1.0) * qt_Opacity;
 }
