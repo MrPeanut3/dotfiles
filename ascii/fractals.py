@@ -801,7 +801,7 @@ def shade_world(val, insideW, spec):
     return col + (np.array(pal[0], np.float32) - col) * w
 
 
-def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.2):
+def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain=1.7):
     """The picture the shell draws for a live pack at home (1920x1080 RGB uint8). tiles_small: (glyphs, 12, 6) coverage 0..255, dark to light."""
     cw, ch = cell
     tw, th = cols * 2, rows * 2
@@ -814,11 +814,11 @@ def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain
     tex = np.round(np.clip(shade_world(val, ins, spec), 0, 1) * 255) / 255            # an 8-bit texture
     c = tex.reshape(rows, 2, cols, 2, 3).mean(axis=(1, 3))                              # the bilinear sample between 4 texels
     lum = c.max(axis=2)
-    ink = c + (1 - c) * 0.16                                                           # a step lighter than the cell's colour
+    ink = np.minimum(c * 1.2 + 0.06, 1.0)                                              # the TEXT carries the colour
     n = len(tiles_small)
     idx = np.clip(np.floor(np.power(lum, 0.8) * (n - 1) + 0.5).astype(int), 0, n - 1)
     cover = (tiles_small[idx] / 255.0).transpose(0, 2, 1, 3).reshape(rows * ch, cols * cw)
     ink_px = np.repeat(np.repeat(ink, ch, axis=0), cw, axis=1)
-    ground = np.repeat(np.repeat(c * 0.82, ch, axis=0), cw, axis=1)                    # the cell's own colour behind the glyph
+    ground = np.repeat(np.repeat(c * 0.16, ch, axis=0), cw, axis=1)                    # behind it only a faint tint: characters, not boxes
     out = ground + (ink_px - ground) * np.clip(cover * gain, 0, 1)[..., None]
     return (np.clip(out, 0, 1) * 255).round().astype(np.uint8)

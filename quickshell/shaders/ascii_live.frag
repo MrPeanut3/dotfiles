@@ -23,9 +23,9 @@ void main() {
     vec2 f = fract(px / cellPx);
     vec3 c = texture(fractal, (ci + 0.5) * cellPx / gridPx).rgb;
     float l = max(c.r, max(c.g, c.b));
-    vec3 ink = c + (1.0 - c) * 0.16;                   // the glyph a step lighter than its cell, the cell its own colour
+    vec3 ink = min(c * 1.2 + 0.06, vec3(1.0));         // the CHARACTER carries the colour ...
     float idx = floor(pow(l, 0.8) * (tiles - 1.0) + 0.5);
     vec2 e = 0.5 / tilePx;
     float cover = texture(atlas, vec2((idx + clamp(f.x, e.x, 1.0 - e.x)) / tiles, clamp(f.y, e.y, 1.0 - e.y))).r;
-    fragColor = vec4(mix(c * 0.82, ink, clamp(cover * gain, 0.0, 1.0)), 1.0) * qt_Opacity;
+    fragColor = vec4(mix(c * 0.16, ink, clamp(cover * gain, 0.0, 1.0)), 1.0) * qt_Opacity;   // ... on a faint tint: text, not boxes
 }
