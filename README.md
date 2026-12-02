@@ -80,12 +80,12 @@ cd ~/dotfiles && ./setup.sh
 > The setup replaces your Hyprland, kitty and fish configs. The old files are kept as `*.before-hyprland-config`,
 > and `~/dotfiles/install.sh undo` puts them back.
 
-| | |
+| If you | Then |
 |---|---|
-| No Arch yet | [INSTALL.md](INSTALL.md) starts from an empty disk |
-| Have Claude Code | paste the prompt in [PROMPT.md](PROMPT.md) |
-| Update | `~/dotfiles/update.sh` |
-| Undo | `~/dotfiles/install.sh undo` |
+| have no Arch yet | [INSTALL.md](INSTALL.md) starts from an empty disk |
+| have Claude Code | paste the prompt in [PROMPT.md](PROMPT.md) |
+| want the newest version | `~/dotfiles/update.sh` |
+| want your old setup back | `~/dotfiles/install.sh undo` |
 
 ## Keys
 
