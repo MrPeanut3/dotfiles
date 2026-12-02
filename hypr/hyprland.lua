@@ -115,10 +115,12 @@ hl.bind(mod .. " + SLASH", hl.dsp.exec_cmd(qs .. "toggle keys"))
 hl.bind(mod .. " + TAB", hl.dsp.exec_cmd(qs .. "toggle overview"))
 hl.bind(mod .. " + M", hl.dsp.exit())
 
--- the live fractal wallpaper: Super+Shift+scroll zooms it out (endlessly) / back in, Super+Shift+0 resets (Super+scroll is the desktop's zoom)
-hl.bind(mod .. " + SHIFT + mouse_down", hl.dsp.exec_cmd(qs .. "fzoom out"))
-hl.bind(mod .. " + SHIFT + mouse_up",   hl.dsp.exec_cmd(qs .. "fzoom in"))
-hl.bind(mod .. " + SHIFT + 0",          hl.dsp.exec_cmd(qs .. "fzoom reset"))
+-- the live fractal wallpaper: Super+Shift+scroll zooms it out (endlessly) / back in, Super+Shift+0 resets (Super+scroll is the desktop's zoom).
+-- A notch is a word appended to a file that the shell follows (a few ms); `qs ipc call` per notch was a whole Qt process, 100-250 ms and uneven.
+local fz = 'echo %s >> "$XDG_RUNTIME_DIR/hc-fzoom"'
+hl.bind(mod .. " + SHIFT + mouse_down", hl.dsp.exec_cmd(string.format(fz, "out")))
+hl.bind(mod .. " + SHIFT + mouse_up",   hl.dsp.exec_cmd(string.format(fz, "in")))
+hl.bind(mod .. " + SHIFT + 0",          hl.dsp.exec_cmd(string.format(fz, "reset")))
 
 -- media keys
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })

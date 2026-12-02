@@ -65,7 +65,7 @@ Singleton {
         function close(): void { root.close(); }
         // Super+Shift+scroll: zoom the live fractal wallpaper out / back in; reset
         function fzoom(what: string): void { if (what === "out") FractalZoom.out(); else if (what === "in") FractalZoom.inn(); else FractalZoom.reset(); }
-        function fzoomLevel(): string { return FractalZoom.level.toFixed(4) + " " + FractalZoom.target.toFixed(4); }
+        function fzoomLevel(): string { return FractalZoom.level.toFixed(4) + " " + FractalZoom.target.toFixed(4) + " " + FractalZoom.vel.toFixed(4); }
         function lock(): void { Lock.lock(); }
         function dnd(): void { root.dnd = !root.dnd; }
     }
