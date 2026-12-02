@@ -28,12 +28,14 @@ PanelWindow {
     Pic { id: a; z: w.flip ? 0 : 1; onReady: if (w.flip) w.flip = false }
     Pic { id: b; z: w.flip ? 1 : 0; onReady: if (!w.flip) w.flip = true }
 
+    // The ASCII wallpaper stays loaded while it fades out (AsciiWall fades itself in and out, also between two packs)
+    property bool lingering: false
+    onAsciiChanged: { lingering = !ascii; if (!ascii) drop.restart(); else drop.stop(); }
+    Timer { id: drop; interval: 1100; onTriggered: w.lingering = false }
     Loader {
         anchors.fill: parent
         z: 2
-        active: w.ascii || opacity > 0
-        opacity: w.ascii ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: 700; easing.type: Easing.InOutQuad } }
+        active: w.ascii || w.lingering
         sourceComponent: AsciiWall { pack: w.ascii ? w.path : ""; screenName: w.modelData.name }
     }
 

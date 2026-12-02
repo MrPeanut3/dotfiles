@@ -15,7 +15,7 @@ layout(std140, binding = 0) uniform buf {
     float frame;
     float frames;
     float gain;
-    float mirror;    // 1: past the canvas edge the picture is mirrored (endless), 0: the edge cells repeat
+    float edge;      // 0: the edge cells repeat, 1: mirrored past the edge, 2: wraps round (tiling art)
     vec4 bg;
 };
 layout(binding = 1) uniform sampler2D glyphs;
@@ -27,12 +27,18 @@ void main() {
     vec2 canvas = (px - screenPx * 0.5) / scale + offsetPx;
     vec2 c = canvas / cellPx;
     vec2 ci = floor(c);
-    // mirrored: cell numbers run 0..N-1, N-1..0, 0..N-1 ... (only which cell is read, so glyphs are never drawn flipped)
-    vec2 m = mod(ci, 2.0 * grid);
-    vec2 mi = mix(m, 2.0 * grid - 1.0 - m, step(grid, m));
-    vec2 cell = mix(clamp(ci, vec2(0.0), grid - 1.0), mi, mirror);
+    // past the canvas edge: 0 repeats the edge cells, 1 mirrors (cell numbers run 0..N-1, N-1..0, ...; only which cell is read,
+    // so glyphs are never drawn flipped), 2 wraps. The renderer normally keeps the view inside the canvas ("soft" edge).
+    vec2 cell = clamp(ci, vec2(0.0), grid - 1.0);
+    if (edge > 1.5) {
+        cell = mod(ci, grid);
+    } else if (edge > 0.5) {
+        vec2 m = mod(ci, 2.0 * grid);
+        cell = mix(m, 2.0 * grid - 1.0 - m, step(grid, m));
+    }
     vec2 f = fract(c);
-    vec2 guv = vec2((cell.x + 0.5) / grid.x, (cell.y + frame * grid.y + 0.5) / (grid.y * frames));
+    float fr = mod(floor(frame + 0.5), max(frames, 1.0));   // never past the last frame, whatever the pack before had
+    vec2 guv = vec2((cell.x + 0.5) / grid.x, (cell.y + fr * grid.y + 0.5) / (grid.y * frames));
     float idx = floor(texture(glyphs, guv).r * 255.0 + 0.5);
     // stay half a texel inside the tile so a neighbour glyph never bleeds in
     vec2 e = 0.5 / tilePx;
