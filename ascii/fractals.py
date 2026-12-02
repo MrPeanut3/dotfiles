@@ -5,6 +5,8 @@ baked into a pack every part of the (3 screens wide) canvas is busy. Views are w
 Families (`FAMILIES`):
   formula      RANDOM: a new formula z -> F(z) + c invented from random operations (see "random formulas" below), coloured by escape time or
                by a random orbit trap: no two are alike
+  deep         deep zooms into the boundary of a Mandelbrot-like set (spirals, seahorse tails, little copies of the whole set), or the Julia
+               set of a point found there; Random is one of these about as often as not (DEEP_SHARE)
   julia        a Julia set of z^2 + c
   mandelbrot   a wide view of the Mandelbrot set's boundary
   multibrot    the same for z^3 + c / z^4 + c
@@ -27,10 +29,11 @@ import math
 import numpy as np
 
 W, H = 1920, 1080
-FAMILIES = ["formula", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
-LIVE = ["formula", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]      # sinejulia is not live: a thin row of lace on black, or dust, as a wallpaper
+FAMILIES = ["formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
+LIVE = ["formula", "deep", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]      # sinejulia is not live: a thin row of lace on black, or dust, as a wallpaper
 KALI_N = 6
 SINE_R = 40.0
+DEEP_SHARE = 0.5       # how often Random (`formula`) is a deep zoom instead of an invented formula
 
 
 def hex_rgb(s):
@@ -219,7 +222,7 @@ def f_formula(p, P, c=None):
         return val.reshape(p.shape), np.zeros(p.shape, bool)
     inside = np.zeros(z.shape, bool)
     inside[alive] = True
-    return (np.log1p(mu) * P.get("vscale", 1.0)).reshape(p.shape), inside.reshape(p.shape)
+    return (np.maximum(np.log1p(np.maximum(mu, 0.0)) - P.get("floor", 0.0), 0.0) * P.get("vscale", 1.0)).reshape(p.shape), inside.reshape(p.shape)
 
 
 # ---- the fields: (p complex plane, params) -> (value, inside) ------------------------------------------------------
@@ -333,8 +336,183 @@ def f_flow(p, P):
 
 
 FIELD = {"formula": f_formula, "julia": f_julia, "juliapow": f_juliapow, "newtonsin": f_newtonsin, "smoke": None, "mandelbrot": f_mandelbrot, "multibrot": f_mandelbrot, "newton": f_newton, "sinejulia": f_sinejulia,
-         "kali": f_kali, "flow": f_flow}
+         "kali": f_kali, "flow": f_flow, "deep": f_formula}
 FIELD["smoke"] = f_flow
+
+
+# ---- deep zooms -------------------------------------------------------------------------------------------------
+# The spirals and seahorse tails of the classic zoom videos only show up far inside the boundary. A deep zoom starts at a known region (or the
+# whole set) and steps inwards, each time onto a random point that is close to the set, until a random depth. The formula is z^2 + c or a
+# relative of it (so not only the one set everybody knows), written as a program, so it gets a compiled shader like any random formula.
+DEEP_SPOTS = [(-0.75, 0.1), (-0.745, 0.186), (0.28, 0.008), (-0.088, 0.654), (-1.25, 0.02), (-0.16, 1.035), (-1.768, 0.002), (0.36, 0.1)]
+DEEP_MIN_SPAN = 8e-4                    # the shader's float32 turns blocky not far below this
+
+
+def deep_program(rng):
+    """z^2 + c mostly; sometimes z^3 + c, or z^2 plus a small random extra term (the same shapes, bent into new ones)."""
+    sq = [["z", 0, 0], ["sq", 0, 0]]
+    r = rng.random()
+    if r < 0.5:
+        body = sq
+    elif r < 0.62:
+        body = [["z", 0, 0], ["cube", 0, 0]]
+    else:
+        m, a = rng.uniform(0.03, 0.22), rng.uniform(0, 2 * math.pi)
+        k = ["k", round(m * math.cos(a) * Q) / Q, round(m * math.sin(a) * Q) / Q]
+        extra = str(rng.choice(["cube", "pow4", "sin", "exp"]))
+        body = sq + [["z", 0, 0], [extra, 0, 0], k, ["mul", 0, 0], ["add", 0, 0]]
+    return body + [["c", 0, 0], ["add", 0, 0]]
+
+
+def deep_dive(prog, rng, target):
+    """-> (cx, cy) of a view `target` tall on the boundary of the program's Mandelbrot-like set, or None where the dive found nothing."""
+    plain = len(prog) == 4 and prog[1][0] == "sq"
+    if plain and rng.random() < 0.85:
+        x, y = DEEP_SPOTS[int(rng.integers(len(DEEP_SPOTS)))]
+        y *= float(rng.choice([-1, 1]))
+        span = 0.12
+    else:
+        x, y, span = (-0.5 if plain else 0.0), 0.0, 3.0
+    P = {"prog": prog, "mode": "mandel", "z0": [0.0, 0.0], "R": 16.0}
+    while True:
+        pts = view(x, y, span, 0.0, 64, 36)
+        P["maxit"] = deep_iterations(span)
+        val, inside = f_formula(pts, P)
+        out = val[~inside]
+        if out.size < 50:
+            return None
+        near = (~inside) & (val >= np.quantile(out, 0.93))      # the slowest to escape: right by the set
+        ys, xs = np.nonzero(near)
+        if not len(xs):
+            return None
+        k = int(rng.integers(len(xs)))
+        x, y = float(pts[ys[k], xs[k]].real), float(pts[ys[k], xs[k]].imag)
+        if span <= target:
+            return x, y
+        span = max(target, span * 0.35)
+
+
+def spiral_point(rng):
+    """-> c where z^2 + c has a spiral: a point whose orbit lands on a repelling cycle (a Misiurewicz point) that turns much more than it
+    grows, found by Newton's method from near the neck of a bulb of the main cardioid (seahorse valley and its sisters). The picture round it
+    winds into that point, at every depth. None: no luck."""
+    for _ in range(300):
+        q = int(rng.choice([2, 3, 4, 5, 6, 7], p=[0.32, 0.22, 0.16, 0.12, 0.1, 0.08]))
+        p = int(rng.choice([n for n in range(1, q) if math.gcd(n, q) == 1]))
+        t = 2 * math.pi * p / q + float(rng.uniform(-0.12, 0.12)) / q
+        d = 10 ** float(rng.uniform(-2.6, -1.3))
+        edge = np.exp(1j * t) / 2 - np.exp(2j * t) / 4
+        normal = np.exp(1j * t) * (1 - np.exp(1j * t))                       # outwards from the cardioid
+        c = complex(edge + d * normal / max(abs(normal), 1e-9))
+        per = 1 if rng.random() < 0.6 else q
+        k = int(rng.integers(3, 28))
+        start, step = c, 1.0
+        for _ in range(30):
+            z, dz, zk, dk = 0j, 0j, 0j, 0j
+            for n in range(1, k + per + 1):
+                z, dz = z * z + c, 2 * z * dz + 1
+                if n == k:
+                    zk, dk = z, dz
+                if abs(z) > 1e3:
+                    break
+            if abs(z) > 1e3 or abs(dz - dk) < 1e-12:
+                step = 1.0
+                break
+            step = (z - zk) / (dz - dk)
+            c -= step
+            if abs(step) < 1e-12:
+                break
+        if abs(step) > 1e-9 or abs(c - start) > 0.03:
+            continue
+        z, orbit = 0j, []
+        for _ in range(k + per):
+            z = z * z + c
+            orbit.append(z)
+        if abs(orbit[k - 2] - orbit[k - 2 + per]) < 1e-6:            # it lands earlier than asked (or c is a nucleus): no spiral here
+            continue
+        lam = 1 + 0j
+        for z in orbit[k - 1:k - 1 + per]:
+            lam *= 2 * z
+        grow, turn = math.log(max(abs(lam), 1e-9)), abs(math.atan2(lam.imag, lam.real))
+        if 0.02 < grow < 0.8 and turn / grow > 3.0:
+            return c
+    return None
+
+
+def deep_iterations(span):
+    return int(min(500, max(120, 130 - 110 * math.log10(span))))
+
+
+def deep_params(rng):
+    """-> (params, view) of one deep zoom, or None."""
+    spiral = rng.random() < 0.5                  # half of them wind round a spiral point of z^2 + c
+    prog = [["z", 0, 0], ["sq", 0, 0], ["c", 0, 0], ["add", 0, 0]] if spiral else deep_program(rng)
+    span = float(10 ** rng.uniform(math.log10(DEEP_MIN_SPAN), -1.5 if spiral else -1.2))
+    if spiral:
+        c = spiral_point(rng)
+        at = None if c is None else (c.real, c.imag)
+    else:
+        at = deep_dive(prog, rng, span)
+    if at is None:
+        return None
+    P = {"prog": prog, "R": 16.0, "vmode": 0, "trap": [0.0, 0.0, 1.0], "vscale": 1.0, "c": [0.0, 0.0], "maxit": deep_iterations(span)}
+    theta = float(rng.uniform(0, 2 * math.pi))
+    if rng.random() < 0.25:                      # the Julia set of the point found: the same spirals, all over the plane
+        P.update(mode="julia", c=[round(at[0] * Q * 64) / (Q * 64), round(at[1] * Q * 64) / (Q * 64)], maxit=300)
+        span = float(rng.uniform(0.35, 1.6))
+        v = (float(rng.uniform(-0.4, 0.4)), float(rng.uniform(-0.4, 0.4)), span, theta)
+        if spiral:                               # the same spiral is at z = c in its Julia set
+            span = float(10 ** rng.uniform(-1.8, -0.6))
+            v = (at[0] + span * float(rng.uniform(-0.3, 0.3)), at[1] + span * float(rng.uniform(-0.2, 0.2)), span, theta)
+    else:
+        P.update(mode="mandel", z0=[0.0, 0.0])
+        off = span * 0.3 if spiral else 0.0      # a spiral a little off the middle
+        v = (at[0] + off * float(rng.uniform(-1, 1)), at[1] + off * 0.6 * float(rng.uniform(-1, 1)), span, theta)
+    # as in the zoom videos: the far field is calm (the ground, flat), the colour bands crowd round the set. `floor` is where they start
+    val, inside = f_formula(view(*v, 112, 63), P)
+    out = val[~inside]
+    if out.size < 200:
+        return None
+    lo, hi = np.quantile(out, [float(rng.uniform(0.04, 0.25)), 0.97])
+    if hi - lo < 0.02:
+        return None
+    P["floor"], P["vscale"] = round(float(lo), 5), round(float(rng.uniform(2.6, 4.2) / (hi - lo)), 4)
+    return P, v
+
+
+def shapely(val, inside):
+    """How much a deep zoom looks like the classic ones: shapes in every quarter, a good share of calm field, little static, not mostly
+    the set's inside."""
+    frac_in = float(inside.mean())
+    if frac_in > 0.2:
+        return 0.0
+    m = np.where(inside, 0.0, val).astype(np.float32)
+    blur = (np.roll(m, 1, 0) + np.roll(m, -1, 0) + np.roll(m, 1, 1) + np.roll(m, -1, 1)) / 4
+    static = float((np.abs(m - blur) > 0.25).mean())
+    drawn = (m > 0.05) | inside
+    h, w = drawn.shape
+    quarters = [drawn[:h // 2, :w // 2], drawn[:h // 2, w // 2:], drawn[h // 2:, :w // 2], drawn[h // 2:, w // 2:]]
+    calm = 1.0 - float(drawn.mean())
+    return float(min(q.mean() for q in quarters)) * max(0.05, 1.0 - abs(calm - 0.2) * 2.0) * max(0.05, 1.0 - static * 2.5) * (1.0 - frac_in * 2.0)
+
+
+def pick_deep(rng, tries=12):
+    """The deep zoom, of a few, that looks most like one of the classic ones (`shapely`)."""
+    best, best_s, found = None, -1.0, 0
+    for _ in range(tries * 4):
+        d = deep_params(rng)
+        if d is None:
+            continue
+        found += 1
+        s = shapely(*f_formula(view(*d[1], 160, 90), d[0]))
+        if s > best_s:
+            best, best_s = d, s
+        if found >= tries:
+            break
+    if best is None:                             # practically never: a plain seahorse valley
+        best = ({"prog": [["z", 0, 0], ["sq", 0, 0], ["c", 0, 0], ["add", 0, 0]], "mode": "mandel", "z0": [0.0, 0.0], "c": [0.0, 0.0], "R": 16.0,
+                 "vmode": 0, "trap": [0.0, 0.0, 1.0], "floor": 4.2, "vscale": 2.0, "maxit": 320}, (-0.7453, 0.1127, 0.012, 0.0))
+    return best
 
 
 # ---- picking a view ----------------------------------------------------------------------------------------------
@@ -431,6 +609,8 @@ def live_view(kind, P, v, rng):
 
 
 def pick(kind, rng, tries=16, live=False):
+    if kind == "deep":
+        return pick_deep(rng)
     best, best_s = None, -1.0
     if kind == "formula":
         tries = 60                                                   # random formulas are mostly dull: look at many, keep the best
@@ -456,9 +636,9 @@ def pick(kind, rng, tries=16, live=False):
 
 def colour_params(rng, kind):
     """The banding: how fast the value cycles and where it starts (the live shader gets the same numbers)."""
-    lo, hi = {"formula": (0.7, 2.0), "flow": (1.2, 2.4), "smoke": (0.8, 1.6), "kali": (0.6, 1.4), "newton": (1.0, 2.0), "newtonsin": (1.0, 2.0)}.get(kind, (0.9, 1.6))
+    lo, hi = {"formula": (0.7, 2.0), "deep": (1.2, 1.9), "flow": (1.2, 2.4), "smoke": (0.8, 1.6), "kali": (0.6, 1.4), "newton": (1.0, 2.0), "newtonsin": (1.0, 2.0)}.get(kind, (0.9, 1.6))
     # filament fractals glow on a dark ground (steep curve); the ones that fill the whole picture need a flatter one or they come out dim
-    return {"bands": float(rng.uniform(lo, hi)) * 0.6, "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind == "formula" else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
+    return {"bands": float(rng.uniform(lo, hi)) * 0.6, "phase": float(rng.uniform(0, 6.28)), "gamma": float(rng.uniform(1.1, 1.8)) if kind in ("formula", "deep") else 1.1 if kind in ("flow", "kali", "smoke") else 2.2}
 
 
 # ---- palettes: five colours made round the colour you pick ---------------------------------------------------------
@@ -551,7 +731,10 @@ def shade(val, inside, rgb, cp):
 def bright_colour_params(kind, rng, P, v, rgb):
     """The banding and the palette of one fractal."""
     harmony = int(rng.integers(0, 10 ** 6)) % len(HARMONIES)
-    return dict(colour_params(rng, kind), palette=make_palette(rgb, harmony), harmony=harmony)
+    cp = dict(colour_params(rng, kind), palette=make_palette(rgb, harmony), harmony=harmony)
+    if kind == "deep":
+        cp["phase"] = math.pi                   # a value of 0 (the calm far field) is the ground
+    return cp
 
 
 def render(kind, P, v, rgb, cp, w=W, h=H):
@@ -559,11 +742,18 @@ def render(kind, P, v, rgb, cp, w=W, h=H):
     return shade(val, inside, rgb, cp)
 
 
+def roll(kind, rng):
+    """Random (no kind, or `formula`) is either an invented formula or a deep zoom."""
+    if kind in (None, "formula"):
+        return "deep" if rng.random() < DEEP_SHARE else "formula"
+    return kind
+
+
 def make_picture(rgb, seed=None, kind=None):
     """-> (RGB uint8 array H x W x 3, kind, seed). Same colour + seed = same picture."""
     seed = int(seed) if seed is not None else int(np.random.default_rng().integers(1, 10 ** 6))
     rng = np.random.default_rng(seed)
-    kind = kind or "formula"
+    kind = roll(kind, rng)
     P, v = pick(kind, rng)
     cp = bright_colour_params(kind, rng, P, v, rgb)
     return render(kind, P, v, rgb, cp), kind, seed
@@ -577,10 +767,12 @@ def live_spec(rgb, seed=None, kind=None):
     """What a LIVE pack's manifest stores: everything the shader needs to draw the fractal for ever (and the numpy preview: `render_spec`)."""
     seed = int(seed) if seed is not None else int(np.random.default_rng().integers(1, 10 ** 6))
     rng = np.random.default_rng(seed)
-    kind = kind or "formula"
+    kind = roll(kind, rng)
     P, v = pick(kind, rng, live=True)
     cp = bright_colour_params(kind, rng, P, v, rgb)
-    return {"kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"],
+    # a deep zoom's cells are big, so the home screen shows the zoom itself, unblended; its neighbours are turned copies of it
+    world = {"world": round(float(v[2]) * 1.9, 8)} if kind == "deep" else {}
+    return {**world, "kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"],
             "palette": [hexs(c) for c in cp["palette"]], "colour": hexs(rgb), "harmony": cp["harmony"]}
 
 
@@ -725,7 +917,7 @@ def formula_shader(P):
     else:
         c, z0 = "cc", "pz"
     val = ("    float val = sqrt(min(trap, 50.0)) * %.10f;\n    bool inside = false;" % P["vscale"]) if vmode else \
-          ("    float val = esc ? log(1.0 + mu) * %.10f : 0.0;\n    bool inside = !esc;" % P["vscale"])
+          ("    float val = esc ? max(log(1.0 + max(mu, 0.0)) - %.10f, 0.0) * %.10f : 0.0;\n    bool inside = !esc;" % (P.get("floor", 0.0), P["vscale"]))
     return (FORMULA_FRAG.replace("@BODY@", glsl_program(P["prog"])).replace("@TRAP@", trap_body).replace("@C@", c).replace("@Z0@", z0)
             .replace("@MAXIT@", str(int(P.get("maxit", 100)))).replace("@R@", "%.4f" % P.get("R", 16.0))
             .replace("@TRAPSTEP@", "        trap = min(trap, trapd(z));" if vmode else "").replace("@VAL@", val))
@@ -756,7 +948,7 @@ def base_constant(spec):
         return complex(P["r"] * np.exp(1j * P["t"]))
     if kind == "newtonsin":
         return complex(P["h"], 0)
-    if kind in ("sinejulia", "formula"):
+    if kind in ("sinejulia", "formula", "deep"):
         return complex(*P["c"])
     return 0j
 

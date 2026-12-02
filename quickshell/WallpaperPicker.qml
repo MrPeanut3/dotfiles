@@ -52,8 +52,8 @@ PanelWindow {
     property string fcol: "#3aa0ff"
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
     property string fKind: ""           // "" = random
-    readonly property var allKinds: ["julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
-    readonly property var liveKinds: ["formula", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]
+    readonly property var allKinds: ["deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
+    readonly property var liveKinds: ["formula", "deep", "julia", "juliapow", "newtonsin", "kali", "flow", "smoke"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)
@@ -319,7 +319,7 @@ PanelWindow {
         Rectangle {
             visible: win.fractalMode
             x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
-            T { x: 16; y: 12; height: 22; text: win.recolor ? "Pick the main colour: the palette is made from it, the fractal does not change" : "A fractal in the colour you pick. Random formula invents a new one every time"; font.pixelSize: 13; font.weight: Font.Medium }
+            T { x: 16; y: 12; height: 22; text: win.recolor ? "Pick the main colour: the palette is made from it, the fractal does not change" : "A fractal in the colour you pick. Random invents a new one every time"; font.pixelSize: 13; font.weight: Font.Medium }
             Grid {
                 x: 16; y: 44; columns: 6; spacing: 10
                 Repeater {
@@ -369,7 +369,7 @@ PanelWindow {
                 Flow {
                     x: 46; width: parent.width - 46; spacing: 6
                     Repeater {
-                        model: [["", "Random formula"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
+                        model: [["", "Random"], ["deep", "Deep zoom"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
                                 ["sinejulia", "Sine"], ["newtonsin", "Newton sine"], ["kali", "Kali"], ["flow", "Flow"], ["smoke", "Smoke"]]
                         Btn {
                             required property var modelData

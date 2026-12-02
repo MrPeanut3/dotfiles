@@ -2,7 +2,7 @@
 """asciiwall: bake an image or GIF into a detailed ASCII wallpaper pack.
 
     python asciiwall.py make <image|gif> [-o name.asciiwall] [--style match|ramp|halftone]
-    python asciiwall.py fractal --color '#3aa0ff' [--seed N] [--kind julia|mandelbrot|flow]   a random endless fractal in one colour
+    python asciiwall.py fractal --color '#3aa0ff' [--seed N] [--kind deep|julia|...]   a random endless fractal in one colour
 
 A pack is a folder:
     manifest.json   size, style, parallax, frame rate ...
@@ -28,7 +28,7 @@ RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$
 # glyphs for "match": symbols and a few dense characters. Letters are left out on purpose: in flat
 # areas the matcher would fill whole fields with the same letter (rows of "mmmm") and it reads as text
 MATCH_CHARS = list(" .'`^\",:;-_~=+*!|/\\()[]{}<>?1lIiTvxXYZ0OQ#%&8$@")
-JITTER = {"formula": 0.06, "julia": 0.03, "juliapow": 0.04, "newtonsin": 0.2, "sinejulia": 0.1}   # how far each cell of a live world strays from the base constant
+JITTER = {"formula": 0.06, "deep": 0.0, "julia": 0.03, "juliapow": 0.04, "newtonsin": 0.2, "sinejulia": 0.1}   # how far each cell of a live world strays from the base constant
 SYMBOLS = " .'`,:;~-=+*!|/\\()[]{}<>?#%&$@"   # a ramp without letters: it reads as ASCII art, not as text
 GAIN = 1.7  # glyph strokes cover about half a cell, so the renderer brightens them by this much
 BIG = 2  # the atlas is drawn this many times bigger than a cell: at 1:1 the shader's bilinear sample is then an exact 2x2 average
@@ -335,7 +335,7 @@ def upgrade_live(pack):
     if m.get("live_version", 0) >= LIVE_VERSION:
         print(f"{pack}: already up to date")
         return 0
-    m["world"] = round(m["view"][2] * 0.75, 3)
+    m["world"] = m.get("world") or round(m["view"][2] * 0.75, 3)
     m["jitter"] = JITTER.get(m["kind"], 0.1)
     m["parallax"] = 0.3
     if m.get("live_version", 0) < 5:                                   # 5: the softer colours
@@ -350,7 +350,7 @@ def upgrade_live(pack):
     if m.get("live_version", 0) < 8:                                   # 8: empty space is black
         m["palette"] = ["#000000"] + m["palette"][1:]
     m["gain"] = LIVE_GAIN                                              # 7: coloured characters on a dark ground, not filled cells
-    if m["kind"] == "formula":
+    if m["kind"] in ("formula", "deep"):
         m["shader"] = compile_formula_shader(m["params"], pack)
     m["live_version"] = LIVE_VERSION
     mf.write_text(json.dumps(m, indent=2) + "\n")
@@ -408,14 +408,14 @@ def live_pack(args, rgb):
         Image.fromarray(np.hstack(tiles), "L").save(out / "atlas.png", optimize=True)
         # the preview is the shell's own picture of this pack at home (the same pipeline as the shaders), not the converter's guess
         small = np.stack([t.reshape(t.shape[0] // 2, 2, t.shape[1] // 2, 2).mean(axis=(1, 3)) for t in tiles])
-        world_spec = dict(spec, world=round(spec["view"][2] * 0.75, 3), jitter=JITTER.get(spec["kind"], 0.1))
+        world_spec = dict(spec, world=spec.get("world") or round(spec["view"][2] * 0.75, 3), jitter=JITTER.get(spec["kind"], 0.1))
         shot = fractals.render_live_preview(world_spec, small)
         Image.fromarray(shot).save(out / "preview.png")
         thumb = Image.fromarray(shot)
         thumb.thumbnail((960, 960))
         thumb.save(out / "source.png")
     shader = None
-    if spec["kind"] == "formula":                                      # a random formula gets its own shader, compiled now
+    if spec["kind"] in ("formula", "deep"):                                      # a random formula gets its own shader, compiled now
         shader = compile_formula_shader(spec["params"], out)
     manifest = {"format": 1, "name": out.stem, "live": "fractal", "cell": m["cell"], "glyphs": m["glyphs"], "tile": m["tile"],
                 "frames": 1, "fps": 0.0, "gain": LIVE_GAIN, "parallax": 0.3, "background": "#000000",

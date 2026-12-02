@@ -3,7 +3,7 @@
 #   hc-ascii convert <image> [--stage]    turn an image into a pack
 #   hc-ascii fractal <#rrggbb> [--live] [--kind K] [--stage]
 #                                         a random fractal in that colour (fractal-<colour>-<seed>). --live: no picture, the shell computes
-#                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: julia,
+#                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: deep, julia,
 #                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (live: all but mandelbrot, multibrot, newton, sinejulia)
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case "$kind" in ""|formula|julia|juliapow|mandelbrot|multibrot|newton|sinejulia|newtonsin|kali|flow|smoke) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
+case "$kind" in ""|formula|deep|julia|juliapow|mandelbrot|multibrot|newton|sinejulia|newtonsin|kali|flow|smoke) ;; *) echo "unknown fractal kind: $kind" >&2; exit 1 ;; esac
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
 staging="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-config/ascii-staging"

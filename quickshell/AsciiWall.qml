@@ -204,6 +204,7 @@ Item {
         case "kali":
             return { centre: [x, y], c: [P.c[0] + 0.06 * (Math.sin(0.37 * x) - Math.sin(0.37 * v[0])), P.c[1] + 0.06 * (Math.cos(0.29 * y) - Math.cos(0.29 * v[1]))] };
         case "formula":
+        case "deep":
             return { centre: [x, y], c: [P.c[0], P.c[1]] };
         case "juliapow":
             return { centre: [x, y], c: [P.r * Math.cos(P.t), P.r * Math.sin(P.t)] };
@@ -217,7 +218,7 @@ Item {
     // the pack's five colours (manifest `palette`: ground, shadow, the picked colour, light, pale)
     function pal(i) { return live && meta.palette ? meta.palette[i] : "#000000"; }
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
-    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6 })[meta.kind] : 0
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6 })[meta.kind] : 0
 
     ShaderEffect {
         id: fractalGen
