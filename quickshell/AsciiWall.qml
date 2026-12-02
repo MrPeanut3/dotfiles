@@ -63,11 +63,8 @@ Item {
         running: root.ready && !root.still
         onTriggered: {
             const k = 1 - Math.exp(-Math.min(frameTime, 0.05) / root.tau);   // a long hitch must not jump the picture
-            const ox = root.panX, oy = root.panY;
             root.panX = Math.abs(root.view.x - root.panX) < 0.05 ? root.view.x : root.panX + (root.view.x - root.panX) * k;
             root.panY = Math.abs(root.view.y - root.panY) < 0.05 ? root.view.y : root.panY + (root.view.y - root.panY) * k;
-            root.offX = root.soften(root.offX, (root.panX - ox) * root.par, root.room(root.canvasW, root.width));
-            root.offY = root.soften(root.offY, (root.panY - oy) * root.par, root.room(root.canvasH, root.height));
         }
     }
     Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -97,51 +94,27 @@ Item {
     readonly property real cover: Math.max(1, width / canvasW, height / canvasH)
     readonly property real zoomK: 0.3
     readonly property real scale: cover * (1 + (zoom - 1) * zoomK)
-    readonly property real par: meta && meta.parallax !== undefined ? meta.parallax : 0.25
-    // What happens at the picture's edge (manifest `edge`):
-    //   soft (default): the wallpaper slows down towards the edge and never reaches it, so no second copy ever shows
-    //   clamp: it stops dead at the edge   wrap: it tiles (art that repeats)   mirror: it is mirrored past the edge
-    readonly property string edge: meta && meta.edge ? meta.edge : "soft"
+    readonly property real par: meta && meta.parallax !== undefined ? meta.parallax : 0.12
+    // What happens past the picture's edge (manifest `edge`): wrap (default, endless: packs are made seamless by the converter),
+    // clamp (stops dead at the edge), mirror (mirrored past the edge). Old "soft" manifests behave as clamp.
+    readonly property string edge: meta && meta.edge ? (meta.edge === "soft" ? "clamp" : meta.edge) : "wrap"
     readonly property real edgeMode: edge === "mirror" ? 1 : edge === "wrap" ? 2 : 0
-    // How far the middle may move from the canvas middle before the picture's edge is on screen
-    function room(canvasSize, screenSize) { return Math.max(0, canvasSize / 2 - screenSize / root.scale / 2); }
-    // Soft edge, one way only: moving towards the edge the picture slows down (1 - (distance/room)^2, which is the slope of room*tanh,
-    // and 0 at the edge, so it never gets there); moving back it follows at full speed at once. That is why this is a state that
-    // is fed the pan's changes and not a function of the pan.
-    function soften(off, d, room) {
-        if (room <= 0) return 0;
-        const p = Math.min(1, Math.abs(off) / room);
-        const f = d * off > 0 ? 1 - p * p : 1;
-        return Math.max(-room, Math.min(room, off + d * f));
-    }
-    property real offX: 0
-    property real offY: 0
-    // Where `off` belongs once the pan stands still: the symmetric curve of the pan (0 at home). Without this the one-way slowdown left the
-    // wallpaper off centre after a trip to the edge and back (Super+H). It settles there slowly, so nothing visibly jumps.
-    function rest(pan, room) { return room > 0 ? room * Math.tanh(pan * root.par / room) : 0; }
-    readonly property real restX: rest(panX, room(canvasW, width))
-    readonly property real restY: rest(panY, room(canvasH, height))
-    readonly property bool settling: edge === "soft" && (Math.abs(offX - restX) > 0.05 || Math.abs(offY - restY) > 0.05)
-    FrameAnimation {
-        running: root.ready && root.still && root.settling
-        onTriggered: {
-            const k = 1 - Math.exp(-Math.min(frameTime, 0.05) / 0.3);
-            root.offX += (root.restX - root.offX) * k;
-            root.offY += (root.restY - root.offY) * k;
+    // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax. A pure function of the pan, so
+    // Super+H lands exactly home and going back is as fast as going out. wrap (default): endless, the picture tiles; the number is
+    // kept inside one canvas so it stays precise however far you pan.
+    function middle(canvasSize, screenSize, pan) {
+        const wanted = pan * root.par;
+        if (edge === "clamp") {
+            const room = Math.max(0, canvasSize / 2 - screenSize / root.scale / 2);
+            return canvasSize / 2 + Math.max(-room, Math.min(room, wanted));
         }
-    }
-    onMetaChanged: { offX = 0; offY = 0; if (meta) { offX = soften(0, panX * par, room(canvasW, width)); offY = soften(0, panY * par, room(canvasH, height)); } }
-    // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax (soft: plus `off`, see above)
-    function middle(canvasSize, screenSize, pan, off) {
-        const room = root.room(canvasSize, screenSize);
-        if (edge === "mirror" || edge === "wrap") return canvasSize / 2 + pan * root.par;
-        if (edge === "clamp") return canvasSize / 2 + Math.max(-room, Math.min(room, pan * root.par));
-        return canvasSize / 2 + Math.max(-room, Math.min(room, off));
+        if (edge === "wrap") return ((canvasSize / 2 + wanted) % canvasSize + canvasSize) % canvasSize;
+        return canvasSize / 2 + wanted;     // mirror: the shader folds it
     }
     // whole pixels when still (sharp glyphs), exact while moving (no 1 px steps in the slow tail)
     readonly property vector2d offsetNow: Qt.vector2d(
-        root.still && !root.settling ? Math.round(middle(canvasW, width, panX, offX)) : middle(canvasW, width, panX, offX),
-        root.still && !root.settling ? Math.round(middle(canvasH, height, panY, offY)) : middle(canvasH, height, panY, offY))
+        root.still ? Math.round(middle(canvasW, width, panX)) : middle(canvasW, width, panX),
+        root.still ? Math.round(middle(canvasH, height, panY)) : middle(canvasH, height, panY))
 
     // ---- debugging: HC_ASCII_DEBUG=1 logs a blocked QML thread (a 16 ms timer ran late) and frames that came late while moving ----
     readonly property bool debug: Quickshell.env("HC_ASCII_DEBUG") === "1"
@@ -149,7 +122,7 @@ Item {
     property double lastBeat: 0
     property bool wasMoving: false
     function where() {
-        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX, root.offX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY, root.offY) / root.ch)
+        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY) / root.ch)
             + " frame=" + root.frame + " streaming=" + Pan.streaming;
     }
     Timer {
