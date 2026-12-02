@@ -9,6 +9,7 @@ layout(std140, binding = 0) uniform buf {
     vec2 centre;     // the point of the plane under the middle of the texture
     vec2 cpar;       // julia / sinejulia constant, kali's c
     float span;      // plane units top to bottom
+    float spanBase;  // the same at home (span / spanBase = how far zoomed out)
     float theta;     // the plane is turned by this
     float aspect;    // texture width / height
     float kind;      // 0 julia, 1 sinejulia, 2 kali, 3 flow / smoke, 4 julia z^n + c, 5 newton on sin(z) (cpar.x = the relaxation)
@@ -126,11 +127,8 @@ vec2 hash22(vec2 p) {
     return fract((p3.xx + p3.yz) * p3.zy);
 }
 
-void main() {
-    vec2 uv = qt_TexCoord0;
-    vec2 q = vec2((uv.x - 0.5) * span * aspect, (uv.y - 0.5) * span);
-    vec2 rot = vec2(cos(theta), sin(theta));
-    vec2 p = centre + vec2(q.x * rot.x - q.y * rot.y, q.x * rot.y + q.y * rot.x);
+// the whole world at plane point p: the plain plane (kali, flow), or the endless world of cells; (val, inside)
+vec2 world(vec2 p) {
     int k = int(kind + 0.5);
     float val = 0.0;
     bool inside = false;
@@ -170,6 +168,25 @@ void main() {
         val = v;
         inside = ins > 0.5;
     }
+    return vec2(val, inside ? 1.0 : 0.0);
+}
+
+void main() {
+    vec2 uv = qt_TexCoord0;
+    vec2 q = vec2((uv.x - 0.5) * span * aspect, (uv.y - 0.5) * span);
+    vec2 rot = vec2(cos(theta), sin(theta));
+    vec2 p = centre + vec2(q.x * rot.x - q.y * rot.y, q.x * rot.y + q.y * rot.x);
+    // Zooming out (Super+Shift+scroll) is endless: two octaves of the same world are blended, each scaled about the home view, so as the
+    // blobs of one shrink the original fractal fades in again at a larger scale. Never static, at any zoom.
+    float lz = log(span / max(spanBase, 1e-6)) / log(4.0);
+    float kk = floor(lz);
+    float fr = lz - kk;
+    vec2 wa = world(home + (p - home) / pow(4.0, kk));
+    vec2 wb = wa;
+    float wt = smoothstep(0.0, 1.0, fr);
+    if (wt > 0.002) wb = world(home + (p - home) / pow(4.0, kk + 1.0));
+    float val = mix(wa.x, wb.x, wt);
+    bool inside = mix(wa.y, wb.y, wt) > 0.5;
     float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
     i = pow(i, gamma);
     float lo = clamp(i * 1.8, 0.0, 1.0);

@@ -63,6 +63,8 @@ Singleton {
             else root.toggle(what);
         }
         function close(): void { root.close(); }
+        // Super+Shift+scroll: zoom the live fractal wallpaper out / back in; reset
+        function fzoom(what: string): void { if (what === "out") FractalZoom.out(); else if (what === "in") FractalZoom.inn(); else FractalZoom.reset(); }
         function lock(): void { Lock.lock(); }
         function dnd(): void { root.dnd = !root.dnd; }
     }

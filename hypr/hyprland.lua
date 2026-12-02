@@ -115,6 +115,11 @@ hl.bind(mod .. " + SLASH", hl.dsp.exec_cmd(qs .. "toggle keys"))
 hl.bind(mod .. " + TAB", hl.dsp.exec_cmd(qs .. "toggle overview"))
 hl.bind(mod .. " + M", hl.dsp.exit())
 
+-- the live fractal wallpaper: Super+Shift+scroll zooms it out (endlessly) / back in, Super+Shift+0 resets (Super+scroll is the desktop's zoom)
+hl.bind(mod .. " + SHIFT + mouse_down", hl.dsp.exec_cmd(qs .. "fzoom out"))
+hl.bind(mod .. " + SHIFT + mouse_up",   hl.dsp.exec_cmd(qs .. "fzoom in"))
+hl.bind(mod .. " + SHIFT + 0",          hl.dsp.exec_cmd(qs .. "fzoom reset"))
+
 -- media keys
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"), { locked = true, repeating = true })

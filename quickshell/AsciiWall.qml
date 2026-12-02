@@ -175,7 +175,8 @@ Item {
     // `parallax` times as far as the windows. Nothing is drawn again while the pan stands still.
     readonly property int gcols: Math.ceil(width / cw)
     readonly property int grows: Math.ceil(height / ch)
-    readonly property real liveSpan: live ? meta.view[2] / (1 + (zoom - 1) * zoomK) : 1
+    // Super+Shift+scroll zooms the fractal out (FractalZoom.level = ln of the factor), far beyond the desktop zoom
+    readonly property real liveSpan: live ? meta.view[2] * Math.exp(FractalZoom.level) / (1 + (zoom - 1) * zoomK) : 1
     readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
     readonly property real ux: panX * unitsPerPx
     readonly property real uy: panY * unitsPerPx
@@ -219,6 +220,7 @@ Item {
         property vector2d centre: Qt.vector2d(root.eff.centre[0], root.eff.centre[1])
         property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
         property real span: root.liveSpan
+        property real spanBase: root.live ? meta.view[2] : 1
         property real theta: root.live ? meta.view[3] : 0
         property vector2d home: root.live ? Qt.vector2d(meta.view[0], meta.view[1]) : Qt.vector2d(0, 0)
         property real cellsz: root.live && meta.world ? meta.world : 0
