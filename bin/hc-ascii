@@ -1,0 +1,26 @@
+#!/bin/bash
+# Turn an image into an ASCII wallpaper pack, for the wallpaper picker (Super+W, ASCII, Convert image).
+#   hc-ascii convert <image>     writes <wallpaper folder>/ASCII/<name>.asciiwall, prints "done <pack>" last
+# The converter is ascii-wallpaper's asciiwall.py (needs python-pillow and python-numpy). Found in, in this order:
+# $HC_ASCIIWALL, the vault's Projects/apps/ascii-wallpaper/.code, ~/src/ascii-wallpaper.
+set -euo pipefail
+[ "${1:-}" = convert ] && [ $# -eq 2 ] || { echo "usage: hc-ascii convert <image>" >&2; exit 2; }
+img="$(readlink -f "$2")"
+[ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
+conv=""
+for c in "${HC_ASCIIWALL:-}" "$HOME/vault/Projects/apps/ascii-wallpaper/.code/asciiwall.py" "$HOME/src/ascii-wallpaper/asciiwall.py"; do
+    [ -n "$c" ] && [ -f "$c" ] && { conv="$c"; break; }
+done
+[ -n "$conv" ] || { echo "the converter (asciiwall.py) is not installed" >&2; exit 1; }
+python -c "import PIL, numpy" 2>/dev/null || { echo "needs python-pillow and python-numpy" >&2; exit 1; }
+dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
+mkdir -p "$dir"
+name="$(basename "${img%.*}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//')"
+[ -n "$name" ] || name=wallpaper
+out="$dir/$name.asciiwall"; n=2
+while [ -e "$out" ]; do out="$dir/$name-$n.asciiwall"; n=$((n + 1)); done
+# an animated GIF has many frames: "match" is far too slow for those, "ramp" is fine
+style=match
+case "${img,,}" in *.gif) style=ramp ;; esac
+python "$conv" make "$img" -o "$out" --style "$style" >/dev/null
+echo "done $out"

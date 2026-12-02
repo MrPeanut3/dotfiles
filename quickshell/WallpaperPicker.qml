@@ -6,7 +6,8 @@ import Quickshell.Hyprland
 
 // The wallpaper picker (Super+W): floats under the bar's middle. Rounded thumbnails of ~/Pictures/Wallpapers
 // (the picked one lifts and gets an accent ring; the wheel scrolls), and the 5 colours it will make.
-// A double click or Enter sets it on this monitor.
+// A double click or Enter sets it on this monitor. A switch at the top (or Tab) flips between Normal (images) and ASCII (the
+// .asciiwall packs); in ASCII, "Convert image" lists the images and turns the picked one into a pack (bin/hc-ascii).
 PanelWindow {
     id: win
     screen: Shell.targetScreen
@@ -26,34 +27,74 @@ PanelWindow {
 
     HyprlandFocusGrab { active: true; windows: Shell.grabWindows(win); onCleared: Shell.close() }
 
-    property var files: []
+    property var files: []              // everything found: images and .asciiwall packs
+    property bool ascii: false          // the switch: ASCII packs instead of images
+    property bool converting: false     // in ASCII: choosing an image to convert
+    property string busy: ""            // name of the image being converted now
+    property string error: ""
+    property string pendingPick: ""     // a pack to select once the folder has been scanned again
+    readonly property var shown: (ascii && !converting) ? files.filter(f => f.endsWith(".asciiwall")) : files.filter(f => !f.endsWith(".asciiwall"))
     property int sel: 0
     property var palette: null    // { bg, fg, muted, accent, onAccent } of the selected image
     readonly property string current: Wallpapers.of(Shell.screenName)
 
     function set() {
-        const f = files[sel];
-        if (!f) return;
+        const f = shown[sel];
+        if (!f || busy) return;
         Wallpapers.set(Shell.screenName, f);
         Shell.close();
     }
+    function pickMode(a) {
+        if (busy) return;
+        ascii = a; converting = false; error = "";
+        sel = Math.max(0, shown.indexOf(current));
+    }
+    function convert() {
+        const f = shown[sel];
+        if (!f || busy) return;
+        error = "";
+        busy = f.split("/").pop();
+        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f];
+        conv.running = true;
+    }
+    // hc-ascii: the last line is "done <pack>", or the reason it failed
+    Process {
+        id: conv
+        stdout: StdioCollector { id: convOut }
+        stderr: StdioCollector { id: convErr }
+        onExited: code => {
+            const line = (code === 0 ? convOut.text : convErr.text).trim().split("\n").pop();
+            win.busy = "";
+            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); scan.running = true; }
+            else win.error = "Conversion failed: " + (line || "unknown error");
+        }
+    }
 
     Process {
+        id: scan
         running: true
         // images, and ASCII wallpaper packs (folders ending in .asciiwall, not looked into)
         command: ["sh", "-c", "find -L \"$1\" -maxdepth 2 \\( -type d -iname '*.asciiwall' -print -prune \\) -o \\( -type f \\( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \\) -print \\) | sort", "sh", Wallpapers.dir]
         stdout: StdioCollector {
             onStreamFinished: {
+                const first = win.files.length === 0;
                 win.files = text.split("\n").filter(l => l);
-                win.sel = Math.max(0, win.files.indexOf(win.current));
+                if (win.pendingPick) {           // a pack was just made: show the ASCII list with it picked
+                    win.ascii = true; win.converting = false;
+                    win.sel = Math.max(0, win.shown.indexOf(win.pendingPick));
+                    win.pendingPick = "";
+                } else if (first) {              // opened: start in the mode of the wallpaper that is set now
+                    win.ascii = win.current.endsWith(".asciiwall");
+                    win.sel = Math.max(0, win.shown.indexOf(win.current));
+                }
             }
         }
     }
 
     // the palette the selected image will make (same steps as bin/hc-wallpaper, without applying it)
     onSelChanged: preview.restart()
-    onFilesChanged: preview.restart()
-    Timer { id: preview; interval: 150; onTriggered: if (win.files[win.sel]) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", win.files[win.sel].endsWith(".asciiwall") ? win.files[win.sel] + "/source.png" : win.files[win.sel]]; pal.running = true; } }
+    onShownChanged: preview.restart()
+    Timer { id: preview; interval: 150; onTriggered: if (win.shown[win.sel]) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", win.shown[win.sel].endsWith(".asciiwall") ? win.shown[win.sel] + "/source.png" : win.shown[win.sel]]; pal.running = true; } }
     Process {
         id: pal
         stdout: StdioCollector {
@@ -66,9 +107,10 @@ PanelWindow {
         inset: 0
         focus: true
         Keys.onPressed: e => {
-            const n = win.files.length;
-            if (e.key === Qt.Key_Escape) Shell.close();
-            else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.set();
+            const n = win.shown.length;
+            if (e.key === Qt.Key_Escape) { if (win.converting && !win.busy) win.converting = false; else Shell.close(); }
+            else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) win.pickMode(!win.ascii);
+            else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.converting) win.convert(); else win.set(); }
             else if (e.key === Qt.Key_Right) win.sel = Math.min(n - 1, win.sel + 1);
             else if (e.key === Qt.Key_Left) win.sel = Math.max(0, win.sel - 1);
             else if (e.key === Qt.Key_Down) win.sel = Math.min(n - 1, win.sel + win.cols);
@@ -76,9 +118,19 @@ PanelWindow {
         }
 
         T { x: 18; height: 52; text: "Wallpaper"; font.pixelSize: 16; font.weight: Font.Medium }
-        T { x: 120; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
+        // Normal | ASCII
+        Row {
+            x: 116; y: 11; spacing: 4
+            Btn { text: "Normal"; on: !win.ascii; onClicked: win.pickMode(false) }
+            Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(true) }
+        }
+        T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
+        Btn { visible: win.ascii && !win.converting; anchors.right: parent.right; anchors.rightMargin: 100; y: 11
+            text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
+        T { visible: win.converting; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
+            text: "Pick the image to convert" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
-            text: win.files.length ? (win.sel + 1) + " of " + win.files.length : "No images in ~/Pictures/Wallpapers" }
+            text: win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
 
         // every image, 3 across; 2 rows show at once, the wheel scrolls (one row per notch)
         GridView {
@@ -86,7 +138,7 @@ PanelWindow {
             x: 8; y: 44
             width: win.cols * (win.tw + 16); height: win.rows * (win.th + 16)
             cellWidth: win.tw + 16; cellHeight: win.th + 16
-            model: win.files
+            model: win.shown
             currentIndex: win.sel
             interactive: false
             clip: true
@@ -110,15 +162,9 @@ PanelWindow {
                     }
                     Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: Theme.raised }
                     RoundImage { anchors.fill: parent; source: "file://" + t.modelData + (t.modelData.endsWith(".asciiwall") ? "/preview.png" : ""); sourceSize: Qt.size(win.tw * 2, win.th * 2) }
-                    // ASCII wallpapers are marked
-                    Rectangle {
-                        visible: t.modelData.endsWith(".asciiwall")
-                        x: 8; y: 8; width: tag.width + 14; height: 22; color: Theme.surface; border.width: 1; border.color: Theme.line
-                        T { id: tag; anchors.centerIn: parent; text: "ASCII"; font.pixelSize: 11; color: Theme.fg }
-                    }
                     // a click picks it (the colours below update), a double click sets it
                     MouseArea { id: m; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: win.sel = t.index; onDoubleClicked: { win.sel = t.index; win.set(); } }
+                        onClicked: win.sel = t.index; onDoubleClicked: { win.sel = t.index; if (win.converting) win.convert(); else win.set(); } }
                 }
             }
         }
@@ -130,13 +176,28 @@ PanelWindow {
             height: Math.max(24, (grid.height - 16) * grid.height / Math.max(1, grid.contentHeight))
         }
 
+        // converting: the grid is covered while hc-ascii works (a few seconds)
+        Rectangle {
+            visible: win.busy !== ""
+            x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg; opacity: 0.88
+            MouseArea { anchors.fill: parent; hoverEnabled: true }
+            T { anchors.centerIn: parent; text: "Converting " + win.busy + " to ASCII…"; font.pixelSize: 14; font.weight: Font.Medium }
+            Rectangle { id: track; anchors.horizontalCenter: parent.horizontalCenter; y: parent.height / 2 + 24; width: 220; height: 3; color: Theme.line
+                Rectangle { id: slug; width: 60; height: 3; color: Theme.accent
+                    SequentialAnimation on x { running: win.busy !== ""; loops: Animation.Infinite
+                        NumberAnimation { from: 0; to: track.width - slug.width; duration: 700; easing.type: Easing.InOutQuad }
+                        NumberAnimation { from: track.width - slug.width; to: 0; duration: 700; easing.type: Easing.InOutQuad } } } }
+        }
+        T { visible: win.error !== ""; x: 18; y: 44 + win.rows * (win.th + 16) - 20; width: parent.width - 36; elide: Text.ElideRight
+            text: win.error; color: Theme.accent; font.pixelSize: 12 }
+
         Item {
             y: 44 + win.rows * (win.th + 16) + 4
             width: parent.width; height: 110
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: "Double-click or Enter to set · scroll or arrows to browse" }
+                text: win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {

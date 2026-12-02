@@ -23,6 +23,7 @@ libqalculate
 jq
 python
 python-pillow
+python-numpy
 imagemagick
 libnotify
 xdg-utils
