@@ -34,7 +34,7 @@ Item {
         root.t0 = Date.now();
         root.frame = 0;
     }
-    Component.onCompleted: if (pack) swap()
+    Component.onCompleted: { panX = view.x; panY = view.y; if (pack) swap(); }
 
     FileView {
         path: root.applied ? root.applied + "/manifest.json" : ""
@@ -53,8 +53,9 @@ Item {
     // way to the target (an exponential ease-out, about the windows' glide, independent of the frame rate). Not a Behavior: that
     // restarted with each update of a drag and dropped about 1 frame in 12. Dragging follows tighter.
     readonly property var view: Pan.of(root.screenName)
-    property real panX: view.x
-    property real panY: view.y
+    // plain values, set once at the start: as bindings (`: view.x`) they followed the daemon at once and only glided by an accident of the order bindings update in
+    property real panX: 0
+    property real panY: 0
     property real zoom: view.zoom
     readonly property real tau: Pan.streaming ? 0.035 : 0.075   // seconds
     readonly property bool still: panX === view.x && panY === view.y
@@ -62,8 +63,11 @@ Item {
         running: root.ready && !root.still
         onTriggered: {
             const k = 1 - Math.exp(-Math.min(frameTime, 0.05) / root.tau);   // a long hitch must not jump the picture
+            const ox = root.panX, oy = root.panY;
             root.panX = Math.abs(root.view.x - root.panX) < 0.05 ? root.view.x : root.panX + (root.view.x - root.panX) * k;
             root.panY = Math.abs(root.view.y - root.panY) < 0.05 ? root.view.y : root.panY + (root.view.y - root.panY) * k;
+            root.offX = root.soften(root.offX, (root.panX - ox) * root.par, root.room(root.canvasW, root.width));
+            root.offY = root.soften(root.offY, (root.panY - oy) * root.par, root.room(root.canvasH, root.height));
         }
     }
     Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -99,19 +103,31 @@ Item {
     //   clamp: it stops dead at the edge   wrap: it tiles (art that repeats)   mirror: it is mirrored past the edge
     readonly property string edge: meta && meta.edge ? meta.edge : "soft"
     readonly property real edgeMode: edge === "mirror" ? 1 : edge === "wrap" ? 2 : 0
-    // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax
-    function middle(canvasSize, screenSize, pan) {
-        const half = screenSize / root.scale / 2;
-        const room = Math.max(0, canvasSize / 2 - half);     // how far the middle may move from the canvas middle
-        const wanted = pan * root.par;
-        if (edge === "mirror" || edge === "wrap") return canvasSize / 2 + wanted;
-        if (edge === "clamp") return canvasSize / 2 + Math.max(-room, Math.min(room, wanted));
-        return room > 0 ? canvasSize / 2 + room * Math.tanh(wanted / room) : canvasSize / 2;   // slope 1 at the middle: the parallax is the same until you near the edge
+    // How far the middle may move from the canvas middle before the picture's edge is on screen
+    function room(canvasSize, screenSize) { return Math.max(0, canvasSize / 2 - screenSize / root.scale / 2); }
+    // Soft edge, one way only: moving towards the edge the picture slows down (1 - (distance/room)^2, which is the slope of room*tanh,
+    // and 0 at the edge, so it never gets there); moving back it follows at full speed at once. That is why this is a state that
+    // is fed the pan's changes and not a function of the pan.
+    function soften(off, d, room) {
+        if (room <= 0) return 0;
+        const p = Math.min(1, Math.abs(off) / room);
+        const f = d * off > 0 ? 1 - p * p : 1;
+        return Math.max(-room, Math.min(room, off + d * f));
+    }
+    property real offX: 0
+    property real offY: 0
+    onMetaChanged: { offX = 0; offY = 0; if (meta) { offX = soften(0, panX * par, room(canvasW, width)); offY = soften(0, panY * par, room(canvasH, height)); } }
+    // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax (soft: plus `off`, see above)
+    function middle(canvasSize, screenSize, pan, off) {
+        const room = root.room(canvasSize, screenSize);
+        if (edge === "mirror" || edge === "wrap") return canvasSize / 2 + pan * root.par;
+        if (edge === "clamp") return canvasSize / 2 + Math.max(-room, Math.min(room, pan * root.par));
+        return canvasSize / 2 + Math.max(-room, Math.min(room, off));
     }
     // whole pixels when still (sharp glyphs), exact while moving (no 1 px steps in the slow tail)
     readonly property vector2d offsetNow: Qt.vector2d(
-        root.still ? Math.round(middle(canvasW, width, panX)) : middle(canvasW, width, panX),
-        root.still ? Math.round(middle(canvasH, height, panY)) : middle(canvasH, height, panY))
+        root.still ? Math.round(middle(canvasW, width, panX, offX)) : middle(canvasW, width, panX, offX),
+        root.still ? Math.round(middle(canvasH, height, panY, offY)) : middle(canvasH, height, panY, offY))
 
     // ---- debugging: HC_ASCII_DEBUG=1 logs a blocked QML thread (a 16 ms timer ran late) and frames that came late while moving ----
     readonly property bool debug: Quickshell.env("HC_ASCII_DEBUG") === "1"
@@ -119,7 +135,7 @@ Item {
     property double lastBeat: 0
     property bool wasMoving: false
     function where() {
-        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY) / root.ch)
+        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX, root.offX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY, root.offY) / root.ch)
             + " frame=" + root.frame + " streaming=" + Pan.streaming;
     }
     Timer {
