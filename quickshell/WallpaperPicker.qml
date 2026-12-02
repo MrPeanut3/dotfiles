@@ -32,6 +32,9 @@ PanelWindow {
     property bool converting: false     // in ASCII: choosing an image to convert
     property string busy: ""            // what hc-ascii is working on now ("" = idle)
     property string busyText: ""
+    property string staged: ""          // a pack just made, waiting in the cache folder for Keep or Delete
+    property string stagedKind: ""      // "fractal" or "convert" (what made it)
+    property bool acting: false         // keep / delete running
     property bool fractalMode: false    // in ASCII: choosing the colour of a new fractal
     property string fcol: "#3aa0ff"
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
@@ -50,7 +53,7 @@ PanelWindow {
         Shell.close();
     }
     function pickMode(a) {
-        if (busy) return;
+        if (busy || staged) return;
         ascii = a; converting = false; fractalMode = false; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
@@ -60,7 +63,8 @@ PanelWindow {
         error = "";
         busy = f.split("/").pop();
         busyText = "Converting " + busy + " to ASCII…";
-        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f];
+        stagedKind = "convert";
+        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f, "--stage"];
         conv.running = true;
     }
     function makeFractal() {
@@ -68,9 +72,35 @@ PanelWindow {
         error = "";
         busy = "fractal";
         busyText = "Making a " + fcol + " fractal…";
-        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol];
+        stagedKind = "fractal";
+        conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
         conv.running = true;
     }
+    // the preview's buttons: Keep moves the pack into the wallpapers, Delete removes it, Another deletes it and makes a new fractal
+    property string finish: ""
+    function end(what) {
+        if (!staged || acting) return;
+        finish = what; acting = true; error = "";
+        fin.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", what === "keep" ? "keep" : "discard", staged];
+        fin.running = true;
+    }
+    Process {
+        id: fin
+        stdout: StdioCollector { id: finOut }
+        stderr: StdioCollector { id: finErr }
+        onExited: code => {
+            const line = (code === 0 ? finOut.text : finErr.text).trim().split("\n").pop();
+            win.acting = false;
+            if (code !== 0) { win.error = "Could not " + (win.finish === "keep" ? "keep" : "delete") + " it: " + line; return; }
+            win.staged = "";
+            if (win.finish === "keep") {
+                win.pendingPick = line.slice(5); win.fractalMode = false; win.converting = false;
+                livescan.running = true; scan.running = true;
+            } else if (win.finish === "another") win.makeFractal();
+        }
+    }
+    // closing the picker with something still waiting deletes it
+    Component.onDestruction: if (staged) Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/hc-ascii", "discard", staged])
     // hc-ascii: the last line is "done <pack>", or the reason it failed
     Process {
         id: conv
@@ -79,7 +109,8 @@ PanelWindow {
         onExited: code => {
             const line = (code === 0 ? convOut.text : convErr.text).trim().split("\n").pop();
             win.busy = "";
-            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); win.fractalMode = false; livescan.running = true; scan.running = true; }
+            if (code === 0 && line.indexOf("staged ") === 0) win.staged = line.slice(7);     // made in the cache folder: show it first
+            else if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); win.fractalMode = false; livescan.running = true; scan.running = true; }
             else win.error = "Conversion failed: " + (line || "unknown error");
         }
     }
@@ -114,8 +145,9 @@ PanelWindow {
 
     // the palette the selected image will make (same steps as bin/hc-wallpaper, without applying it)
     onSelChanged: preview.restart()
+    onStagedChanged: preview.restart()
     onShownChanged: preview.restart()
-    Timer { id: preview; interval: 150; onTriggered: if (win.shown[win.sel]) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", win.shown[win.sel].endsWith(".asciiwall") ? win.shown[win.sel] + "/source.png" : win.shown[win.sel]]; pal.running = true; } }
+    Timer { id: preview; interval: 150; onTriggered: { const f = win.staged || win.shown[win.sel]; if (f) { pal.command = [Quickshell.env("HOME") + "/.local/bin/hc-palette", f.endsWith(".asciiwall") ? f + "/source.png" : f]; pal.running = true; } } }
     Process {
         id: pal
         stdout: StdioCollector {
@@ -129,6 +161,7 @@ PanelWindow {
         focus: true
         Keys.onPressed: e => {
             const n = win.shown.length;
+            if (win.staged) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.end("keep"); else if (e.key === Qt.Key_Escape || e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) win.end("discard"); return; }
             if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; } else Shell.close(); }
             else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) win.pickMode(!win.ascii);
             else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.fractalMode) win.makeFractal(); else if (win.converting) win.convert(); else win.set(); }
@@ -146,14 +179,16 @@ PanelWindow {
             Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(true) }
         }
         T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
-        Row { visible: win.ascii && !win.converting && !win.fractalMode; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
+        Row { visible: win.ascii && !win.converting && !win.fractalMode && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
             Btn { text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
             Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.fractalMode = true; win.error = ""; } } }
         }
-        T { visible: win.converting || win.fractalMode; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
+        T { visible: (win.converting || win.fractalMode) && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
+        T { visible: win.staged !== ""; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
+            text: "Preview: keep it?" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
-            text: win.fractalMode ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
+            text: win.fractalMode || win.staged ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
 
         // every image, 3 across; 2 rows show at once, the wheel scrolls (one row per notch)
         GridView {
@@ -239,6 +274,24 @@ PanelWindow {
                 T { height: 36; text: win.fcolOk ? "" : "use #rrggbb"; color: Theme.muted; font.pixelSize: 12 }
             }
         }
+        // the new pack, waiting for a decision (it is in the cache folder, not in the wallpapers yet)
+        Rectangle {
+            visible: win.staged !== ""
+            x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
+            MouseArea { anchors.fill: parent }
+            Image { id: pv; x: 16; y: 12; height: parent.height - 24; width: height * 16 / 9; fillMode: Image.PreserveAspectFit; cache: false; asynchronous: true
+                source: win.staged ? "file://" + win.staged + "/preview.png" : "" }
+            Column {
+                x: pv.x + pv.width + 24; y: 12; spacing: 10; width: parent.width - x - 16
+                T { text: win.stagedKind === "fractal" ? "A new " + win.fcol + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
+                T { width: parent.width; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
+                    text: "This is about a third of the wallpaper, as it will look on screen. It is not saved to your wallpapers until you keep it." }
+                Item { width: 1; height: 8 }
+                Btn { text: "Keep"; on: true; onClicked: win.end("keep") }
+                Btn { visible: win.stagedKind === "fractal"; text: "Another one"; onClicked: win.end("another") }
+                Btn { text: "Delete"; onClicked: win.end("discard") }
+            }
+        }
         // converting: the grid is covered while hc-ascii works (a few seconds)
         Rectangle {
             visible: win.busy !== ""
@@ -260,7 +313,7 @@ PanelWindow {
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
+                text: win.staged ? "Enter keeps it · Esc deletes it" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {

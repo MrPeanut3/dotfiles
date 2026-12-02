@@ -1,33 +1,67 @@
 #!/bin/bash
-# Turn an image into an ASCII wallpaper pack, for the wallpaper picker (Super+W, ASCII, Convert image).
-#   hc-ascii convert <image>     writes <wallpaper folder>/ASCII/<name>.asciiwall, prints "done <pack>" last
-#   hc-ascii fractal <#rrggbb>   a random endless fractal in that colour, the same way (fractal-<colour>-<seed>.asciiwall)
-# The converter is ascii-wallpaper's asciiwall.py (needs python-pillow and python-numpy). Found in, in this order:
-# $HC_ASCIIWALL, the vault's Projects/apps/ascii-wallpaper/.code, ~/src/ascii-wallpaper.
+# Make ASCII wallpaper packs, for the wallpaper picker (Super+W, ASCII, Convert image / Fractal).
+#   hc-ascii convert <image> [--stage]    turn an image into a pack
+#   hc-ascii fractal <#rrggbb> [--stage]  a random endless fractal in that colour (fractal-<colour>-<seed>)
+#     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
+#     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
+#   hc-ascii keep <staged pack>           move it into <wallpaper folder>/ASCII/ (prints "done <pack>")
+#   hc-ascii discard <staged pack>        delete it
+# Only one pack is ever staged: making a new one clears the folder. The converter is ascii-wallpaper's asciiwall.py
+# (needs python-pillow and python-numpy); found in $HC_ASCIIWALL, the vault's Projects/apps/ascii-wallpaper/.code, ~/src/ascii-wallpaper.
 set -euo pipefail
-mode="${1:-}"
-{ [ "$mode" = convert ] || [ "$mode" = fractal ]; } && [ $# -eq 2 ] || { echo "usage: hc-ascii convert <image> | fractal <#rrggbb>" >&2; exit 2; }
-if [ "$mode" = convert ]; then
-    img="$(readlink -f "$2")"
-    [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
-else
-    col="${2#\#}"
-    [[ "$col" =~ ^[0-9a-fA-F]{6}$ ]] || { echo "not a colour (use #rrggbb): $2" >&2; exit 1; }
-    col="${col,,}"
-fi
+usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--stage] | keep <pack> | discard <pack>" >&2; exit 2; }
+mode="${1:-}"; arg="${2:-}"; stage=0
+[ $# -ge 2 ] || usage
+if [ "${3:-}" = --stage ]; then stage=1; elif [ $# -ge 3 ]; then usage; fi
+dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
+staging="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-config/ascii-staging"
+
+# keep / discard touch only what is inside the staging folder
+inside_staging() {
+    local p; p="$(readlink -f "$1")"
+    [ -d "$p" ] && [ "$(dirname "$p")" = "$(readlink -f "$staging")" ] && case "$p" in *.asciiwall) true ;; *) false ;; esac
+}
+case "$mode" in
+keep)
+    inside_staging "$arg" || { echo "not a staged pack: $arg" >&2; exit 1; }
+    mkdir -p "$dir"
+    name="$(basename "$arg" .asciiwall)"; out="$dir/$name.asciiwall"; n=2
+    while [ -e "$out" ]; do out="$dir/$name-$n.asciiwall"; n=$((n + 1)); done
+    mv "$(readlink -f "$arg")" "$out"
+    echo "done $out"; exit 0 ;;
+discard)
+    inside_staging "$arg" || { echo "not a staged pack: $arg" >&2; exit 1; }
+    rm -rf "$(readlink -f "$arg")"
+    echo "discarded"; exit 0 ;;
+convert)
+    img="$(readlink -f "$arg")"
+    [ -f "$img" ] || { echo "no such image: $arg" >&2; exit 1; } ;;
+fractal)
+    col="${arg#\#}"
+    [[ "$col" =~ ^[0-9a-fA-F]{6}$ ]] || { echo "not a colour (use #rrggbb): $arg" >&2; exit 1; }
+    col="${col,,}" ;;
+*) usage ;;
+esac
+
 conv=""
 for c in "${HC_ASCIIWALL:-}" "$HOME/vault/Projects/apps/ascii-wallpaper/.code/asciiwall.py" "$HOME/src/ascii-wallpaper/asciiwall.py"; do
     [ -n "$c" ] && [ -f "$c" ] && { conv="$c"; break; }
 done
 [ -n "$conv" ] || { echo "the converter (asciiwall.py) is not installed" >&2; exit 1; }
 python -c "import PIL, numpy" 2>/dev/null || { echo "needs python-pillow and python-numpy" >&2; exit 1; }
-dir="${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}/ASCII"
+
+if [ "$stage" = 1 ]; then
+    dir="$staging"
+    rm -rf "$staging"
+fi
 mkdir -p "$dir"
+verb=done; [ "$stage" = 1 ] && verb=staged
+
 if [ "$mode" = fractal ]; then
     seed=$((RANDOM * 32768 + RANDOM))
     out="$dir/fractal-$col-$seed.asciiwall"
     python "$conv" fractal --color "#$col" --seed "$seed" -o "$out" >/dev/null
-    echo "done $out"
+    echo "$verb $out"
     exit 0
 fi
 name="$(basename "${img%.*}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//')"
@@ -38,4 +72,4 @@ while [ -e "$out" ]; do out="$dir/$name-$n.asciiwall"; n=$((n + 1)); done
 style=match
 case "${img,,}" in *.gif) style=ramp ;; esac
 python "$conv" make "$img" -o "$out" --style "$style" >/dev/null
-echo "done $out"
+echo "$verb $out"
