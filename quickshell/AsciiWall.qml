@@ -196,13 +196,19 @@ Item {
             const x = v[0] + ux, y = v[1] + uy;
             return { centre: [x, y], c: [P.c[0] + 0.06 * (Math.sin(0.37 * x) - Math.sin(0.37 * v[0])), P.c[1] + 0.06 * (Math.cos(0.29 * y) - Math.cos(0.29 * v[1]))] };
         }
-        default:                             // flow: waves of incommensurate frequencies, endless as they are
+        case "juliapow": {                   // z^n + c: the pan walks the constant round a circle (and breathes its size)
+            const t = P.t + 0.6 * ux, r = P.r * (1 + 0.12 * Math.sin(0.5 * uy));
+            return { centre: [v[0], v[1]], c: [r * Math.cos(t), r * Math.sin(t)] };
+        }
+        case "newtonsin":                    // an endless row of roots sideways; the pan up and down changes the relaxation (the pattern's character)
+            return { centre: [v[0] + ux, v[1]], c: [P.h + 0.3 * Math.sin(0.5 * uy), 0] };
+        default:                             // flow / smoke: waves of incommensurate frequencies, endless as they are
             return { centre: [v[0] + ux, v[1] + uy], c: [0, 0] };
         }
     }
     readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
-    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3 })[meta.kind] : 0
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5 })[meta.kind] : 0
 
     ShaderEffect {
         id: fractalGen
@@ -215,6 +221,7 @@ Item {
         property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
         property real kind: root.kindIndex
         property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60
+        property real power: root.live && meta.params.power ? meta.params.power : 2
         property real scale: root.live && meta.params.scale ? meta.params.scale : 1
         property real bands: root.live ? meta.bands : 1
         property real phase: root.live ? meta.phase : 0

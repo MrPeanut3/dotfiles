@@ -11,7 +11,8 @@ layout(std140, binding = 0) uniform buf {
     float span;      // plane units top to bottom
     float theta;     // the plane is turned by this
     float aspect;    // texture width / height
-    float kind;      // 0 julia, 1 sinejulia, 2 kali, 3 flow
+    float kind;      // 0 julia, 1 sinejulia, 2 kali, 3 flow / smoke, 4 julia z^n + c, 5 newton on sin(z) (cpar.x = the relaxation)
+    float power;     // juliapow's n
     float maxit;
     float scale;     // kali's grid size
     float bands;
@@ -66,7 +67,7 @@ void main() {
         vec2 z = abs(mod(s, 2.0) - 1.0);
         float m = 0.0;
         float prev = length(z);
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 6; i++) {
             float d = max(dot(z, z), 1e-4);
             z = abs(z) / d - cpar;
             float ln = length(z);
@@ -74,6 +75,41 @@ void main() {
             prev = ln;
         }
         val = log(1.0 + m) * 0.7;
+    } else if (k == 4) {
+        vec2 z = p;
+        float mu = 0.0;
+        bool esc = false;
+        int n = int(power + 0.5);
+        for (int i = 0; i < 160; i++) {
+            if (float(i) >= maxit) break;
+            vec2 zp = z;
+            for (int j = 1; j < 6; j++) { if (j >= n) break; zp = cmul(zp, z); }
+            z = zp + cpar;
+            float r2 = dot(z, z);
+            if (r2 > 256.0) { mu = float(i) + 1.0 - log(max(log(max(sqrt(r2), 1.0001)), 1e-6)) / log(float(n)); esc = true; break; }
+        }
+        val = esc ? log(1.0 + mu) : 0.0;
+        inside = !esc;
+    } else if (k == 5) {
+        vec2 z = p;
+        float root = 0.0;
+        float its = maxit;
+        bool done = false;
+        for (int i = 0; i < 64; i++) {
+            if (float(i) >= maxit) break;
+            if (!done) {
+                float y2 = clamp(2.0 * z.y, -60.0, 60.0);
+                vec2 t = vec2(sin(2.0 * z.x), sinh(y2)) / (cos(2.0 * z.x) + cosh(y2));
+                z = z - cpar.x * t;
+                float yy = clamp(z.y, -60.0, 60.0);
+                if (length(vec2(sin(z.x) * cosh(yy), cos(z.x) * sinh(yy))) < 1e-3) {
+                    root = mod(floor(z.x / 3.14159265359 + 0.5), 4.0);
+                    its = float(i);
+                    done = true;
+                }
+            }
+        }
+        val = (root + 1.0 - exp(-0.2 * its)) * 0.9;
     } else {
         float a0 = wave(w0, p) + wave(w1, p) + wave(w2, p);
         float a1 = wave(w3, p.yx) + wave(w4, p.yx) + wave(w5, p.yx);
