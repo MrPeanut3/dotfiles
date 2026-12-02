@@ -32,6 +32,7 @@ PanelWindow {
     property bool converting: false     // in ASCII: choosing an image to convert
     property string busy: ""            // name of the image being converted now
     property string error: ""
+    property var live: []               // the packs that animate (manifest frames > 1)
     property string pendingPick: ""     // a pack to select once the folder has been scanned again
     readonly property var shown: (ascii && !converting) ? files.filter(f => f.endsWith(".asciiwall")) : files.filter(f => !f.endsWith(".asciiwall"))
     property int sel: 0
@@ -65,11 +66,18 @@ PanelWindow {
         onExited: code => {
             const line = (code === 0 ? convOut.text : convErr.text).trim().split("\n").pop();
             win.busy = "";
-            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); scan.running = true; }
+            if (code === 0 && line.indexOf("done ") === 0) { win.pendingPick = line.slice(5); livescan.running = true; scan.running = true; }
             else win.error = "Conversion failed: " + (line || "unknown error");
         }
     }
 
+    // animated packs: the manifests that say more than one frame (grep lists the file; its folder is the pack)
+    Process {
+        id: livescan
+        running: true
+        command: ["grep", "-rlE", "--include=manifest.json", "\"frames\": *([2-9]|[0-9]{2,})", Wallpapers.dir]
+        stdout: StdioCollector { onStreamFinished: win.live = text.split("\n").filter(l => l).map(l => l.replace(/\/manifest\.json$/, "")) }
+    }
     Process {
         id: scan
         running: true
@@ -162,6 +170,13 @@ PanelWindow {
                     }
                     Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: Theme.raised }
                     RoundImage { anchors.fill: parent; source: "file://" + t.modelData + (t.modelData.endsWith(".asciiwall") ? "/preview.png" : ""); sourceSize: Qt.size(win.tw * 2, win.th * 2) }
+                    // animated packs are marked
+                    Rectangle {
+                        visible: win.live.indexOf(t.modelData) >= 0
+                        x: 8; y: 8; width: tag.width + 25; height: 22; color: Theme.surface; border.width: 1; border.color: Theme.line
+                        Rectangle { x: 8; anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: Theme.accent }
+                        T { id: tag; x: 19; anchors.verticalCenter: parent.verticalCenter; text: "LIVE"; font.pixelSize: 11; color: Theme.fg }
+                    }
                     // a click picks it (the colours below update), a double click sets it
                     MouseArea { id: m; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: win.sel = t.index; onDoubleClicked: { win.sel = t.index; if (win.converting) win.convert(); else win.set(); } }
