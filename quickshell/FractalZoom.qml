@@ -2,42 +2,62 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Hyprland
 
-// How far the live fractal wallpaper is zoomed out (Super+Shift+scroll). `level` is the natural log of the view's span: 0 = as made,
-// each notch adds `step`; the renderer blends octaves of the world, so there is no limit where it turns to static (cap 20: about 5*10^8).
-// It stays until you zoom back in (scroll the other way) or reset (Super+Shift+0).
+// How far the live fractal wallpaper is zoomed out (Super+Shift+scroll), SEPARATELY for each monitor: a notch zooms the monitor that
+// has the focus (the one under the mouse). A level is the natural log of the view's span: 0 = as made, each notch adds `step`; the
+// renderer blends octaves of the world, so there is no limit where it turns to static (cap 20: about 5*10^8). It stays until you zoom
+// back in (scroll the other way) or reset (Super+Shift+0).
 //
 // Smooth, in two parts:
-//  - Motion: `level` follows `target` as a critically damped spring, integrated exactly every frame. A notch moves the target; the speed
-//    never jumps (a plain exponential glide kicks the speed at every notch and stopped and started when notches came unevenly; a
-//    Behavior restarted on each notch). The same spring is used however fast or slowly the notches arrive.
-//  - Input: the key binds append a word to $XDG_RUNTIME_DIR/hc-fzoom (a shell `echo`, a few ms) and this singleton reads that file as it
-//    grows. Calling `qs ipc call` per notch cost a whole Qt process (100-250 ms, and uneven), which made the notches arrive in bunches.
-//    The IPC calls (`fzoom out|in|reset`) still work.
+//  - Motion: each level follows its target as a critically damped spring, integrated exactly every frame, so the speed never jumps
+//    however unevenly the notches arrive.
+//  - Input: the key binds append a word (out / in / reset, optionally followed by a monitor name) to $XDG_RUNTIME_DIR/hc-fzoom (a shell
+//    `echo`, a few ms) and this singleton follows that file. A `qs ipc call` per notch cost a whole Qt process. IPC still works.
 Singleton {
     id: root
     readonly property real step: 0.45
     readonly property real max: 20
     readonly property real omega: 8           // spring stiffness: settles in about half a second
-    property real target: 0
-    property real level: 0
-    property real vel: 0
-    function out() { target = Math.min(max, target + step); }
-    function inn() { target = Math.max(0, target - step); }
-    function reset() { target = 0; }
+    property var state: ({})                  // monitor -> { target, level, vel }
+    property var levels: ({})                 // monitor -> level, replaced on every change so bindings follow
+    property bool moving: false
+
+    function levelOf(name) { return levels[name] || 0; }
+    function focused() { return Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""; }
+    function at(name) { if (!state[name]) state[name] = { target: 0, level: 0, vel: 0 }; return state[name]; }
+    function move(what, name) {
+        const s = at(name || focused());
+        if (what === "out") s.target = Math.min(max, s.target + step);
+        else if (what === "in") s.target = Math.max(0, s.target - step);
+        else if (what === "reset") s.target = 0;
+        else return;
+        moving = true;
+    }
+    function publish() {
+        const l = {};
+        for (const n in state) l[n] = state[n].level;
+        levels = l;
+    }
     // a new wallpaper starts at home (the preview shows home), at once: no glide, the old picture has faded out by then
-    function snap() { target = 0; level = 0; vel = 0; }
-    function word(w) { if (w === "out") out(); else if (w === "in") inn(); else if (w === "reset") reset(); }
+    function snap(name) { const s = at(name); s.target = 0; s.level = 0; s.vel = 0; publish(); }
+    function describe(name) { const s = at(name || focused()); return s.level.toFixed(4) + " " + s.target.toFixed(4) + " " + s.vel.toFixed(4); }
 
     FrameAnimation {
-        running: Math.abs(root.target - root.level) > 0.0003 || Math.abs(root.vel) > 0.0003
+        running: root.moving
         onTriggered: {
             const dt = Math.min(frameTime, 0.05), w = root.omega, e = Math.exp(-w * dt);
-            const x = root.level - root.target, t = root.vel + w * x;
-            let nx = (x + t * dt) * e, nv = (root.vel - w * t * dt) * e;
-            if (Math.abs(nx) < 0.0003 && Math.abs(nv) < 0.0003) { nx = 0; nv = 0; }
-            root.level = Math.max(0, root.target + nx);
-            root.vel = nv;
+            let busy = false;
+            for (const n in root.state) {
+                const s = root.state[n];
+                const x = s.level - s.target, t = s.vel + w * x;
+                let nx = (x + t * dt) * e, nv = (s.vel - w * t * dt) * e;
+                if (Math.abs(nx) < 0.0003 && Math.abs(nv) < 0.0003) { nx = 0; nv = 0; } else busy = true;
+                s.level = Math.max(0, s.target + nx);
+                s.vel = nv;
+            }
+            root.publish();
+            root.moving = busy;
         }
     }
 
@@ -45,6 +65,6 @@ Singleton {
     Process {
         running: true
         command: ["sh", "-c", "f=\"${XDG_RUNTIME_DIR:-/tmp}/hc-fzoom\"; : > \"$f\"; exec tail -n0 -F \"$f\""]
-        stdout: SplitParser { onRead: line => root.word(line.trim()) }
+        stdout: SplitParser { onRead: line => { const w = line.trim().split(/\s+/); root.move(w[0], w[1] || ""); } }
     }
 }

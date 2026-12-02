@@ -7,16 +7,19 @@
 #                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (live: all but mandelbrot, multibrot, newton, sinejulia)
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
+#   hc-ascii recolor <pack> <#rrggbb|shuffle>   new colours for a fractal pack, the fractal stays as it is (shuffle: the same colour,
+#                                         the next palette harmony); redoes the desktop colours if it is the primary wallpaper
 #   hc-ascii keep <staged pack>           move it into <wallpaper folder>/ASCII/ (prints "done <pack>")
 #   hc-ascii discard <staged pack>        delete it
 # Only one pack is ever staged: making a new one clears the folder. The converter is ascii-wallpaper's asciiwall.py
 # (needs python, python-pillow and python-numpy; live random formulas also qt6-shadertools). It ships in this repo (ascii/), so every
 # install has it; $HC_ASCIIWALL overrides it (for working on the converter itself).
 set -euo pipefail
-usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | keep <pack> | discard <pack>" >&2; exit 2; }
-mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""
+usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | recolor <pack> <#rrggbb|shuffle> | keep <pack> | discard <pack>" >&2; exit 2; }
+mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""; how=""
 [ $# -ge 2 ] || usage
 shift 2
+if [ "$mode" = recolor ]; then [ $# -eq 1 ] || usage; how="$1"; shift; fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --stage) stage=1 ;;
@@ -54,6 +57,12 @@ fractal)
     col="${arg#\#}"
     [[ "$col" =~ ^[0-9a-fA-F]{6}$ ]] || { echo "not a colour (use #rrggbb): $arg" >&2; exit 1; }
     col="${col,,}" ;;
+recolor)
+    pack="$(readlink -f "$arg")"
+    [ -f "$pack/manifest.json" ] && case "$pack" in *.asciiwall) true ;; *) false ;; esac || { echo "not a pack: $arg" >&2; exit 1; }
+    if [ "$how" != shuffle ]; then
+        [[ "${how#\#}" =~ ^[0-9a-fA-F]{6}$ ]] || { echo "not a colour (use #rrggbb or shuffle): $how" >&2; exit 1; }
+    fi ;;
 *) usage ;;
 esac
 
@@ -66,6 +75,15 @@ done
 command -v python >/dev/null 2>&1 || { echo "python is not installed: sudo pacman -S python python-pillow python-numpy" >&2; exit 1; }
 python -c "import PIL" 2>/dev/null || { echo "python-pillow is missing: sudo pacman -S python-pillow" >&2; exit 1; }
 python -c "import numpy" 2>/dev/null || { echo "python-numpy is missing: sudo pacman -S python-numpy" >&2; exit 1; }
+
+if [ "$mode" = recolor ]; then
+    if [ "$how" = shuffle ]; then python "$conv" recolor "$pack" --shuffle >/dev/null; else python "$conv" recolor "$pack" --color "#${how#\#}" >/dev/null; fi
+    # the desktop's own colours follow the primary monitor's wallpaper: make them again if this pack is it
+    state="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config/wallpapers.json"
+    if [ -f "$state" ] && grep -qF "\"$pack\"" "$state" && [ -x "$here/hc-wallpaper" ]; then "$here/hc-wallpaper" --recolour >/dev/null 2>&1 || true; fi
+    echo "recoloured $pack"
+    exit 0
+fi
 
 if [ "$stage" = 1 ]; then
     dir="$staging"

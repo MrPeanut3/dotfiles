@@ -42,6 +42,10 @@ PanelWindow {
     }
     property string stagedKind: ""      // "fractal" or "convert" (what made it)
     property bool acting: false         // keep / delete running
+    property string recolor: ""         // a fractal pack whose colours are being changed ("" = making a new one)
+    property var fractalPacks: []       // packs that are fractals (their manifest says so): only those can be recoloured
+    property int recolorRev: 0          // bumped after each change so the previews reload
+    readonly property bool canRecolour: ascii && !converting && !fractalMode && !staged && fractalPacks.indexOf(shown[sel] || "") >= 0
     property bool fractalMode: false    // in ASCII: choosing the colour of a new fractal
     property string fcol: "#3aa0ff"
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
@@ -65,7 +69,7 @@ PanelWindow {
     }
     function pickMode(a) {
         if (busy || staged) return;
-        ascii = a; converting = false; fractalMode = false; error = "";
+        ascii = a; converting = false; fractalMode = false; recolor = ""; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
     function convert() {
@@ -78,7 +82,28 @@ PanelWindow {
         conv.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "convert", f, "--stage"];
         conv.running = true;
     }
+    function openColours() {
+        if (!canRecolour || busy) return;
+        recolor = shown[sel]; fractalMode = true; error = "";
+    }
+    function applyColour(how) {
+        if (busy || !recolor || (how !== "shuffle" && !fcolOk)) return;
+        error = "";
+        busy = "recolour"; busyText = "Changing the colours…";
+        rec.command = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "recolor", recolor, how];
+        rec.running = true;
+    }
+    Process {
+        id: rec
+        stderr: StdioCollector { id: recErr }
+        onExited: code => {
+            win.busy = "";
+            if (code !== 0) win.error = "Could not change the colours: " + recErr.text.trim().split("\n").pop();
+            else { win.recolorRev++; preview.restart(); }
+        }
+    }
     function makeFractal() {
+        if (recolor) { applyColour(fcol); return; }
         if (busy || !fcolOk) return;
         error = "";
         busy = "fractal";
@@ -111,7 +136,7 @@ PanelWindow {
             win.staged = "";
             if (win.finish === "keep") {
                 win.pendingPick = line.slice(5); win.fractalMode = false; win.converting = false;
-                livescan.running = true; scan.running = true;
+                livescan.running = true; fracscan.running = true; scan.running = true;
             } else if (win.finish === "another") win.makeFractal();
         }
     }
@@ -132,6 +157,12 @@ PanelWindow {
     }
 
     // animated packs: the manifests that say more than one frame (grep lists the file; its folder is the pack)
+    Process {
+        id: fracscan
+        running: true
+        command: ["grep", "-rlE", "--include=manifest.json", "\"(live|fractal)\":", Wallpapers.dir]
+        stdout: StdioCollector { onStreamFinished: win.fractalPacks = text.split("\n").filter(l => l).map(l => l.replace(/\/manifest\.json$/, "")) }
+    }
     Process {
         id: livescan
         running: true
@@ -178,7 +209,8 @@ PanelWindow {
         Keys.onPressed: e => {
             const n = win.shown.length;
             if (win.staged) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.end("keep"); else if (e.key === Qt.Key_Escape || e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) win.end("discard"); return; }
-            if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; } else Shell.close(); }
+            if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; win.recolor = ""; } else Shell.close(); }
+            else if (e.key === Qt.Key_C && !win.fractalMode) win.openColours();
             else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) win.pickMode(!win.ascii);
             else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.fractalMode) win.makeFractal(); else if (win.converting) win.convert(); else win.set(); }
             else if (e.key === Qt.Key_Right) win.sel = Math.min(n - 1, win.sel + 1);
@@ -196,11 +228,12 @@ PanelWindow {
         }
         T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
         Row { visible: win.ascii && !win.converting && !win.fractalMode && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
+            Btn { visible: win.canRecolour; text: "Colours"; onClicked: win.openColours() }
             Btn { text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
-            Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.fractalMode = true; win.error = ""; } } }
+            Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.recolor = ""; win.fractalMode = true; win.error = ""; } } }
         }
         T { visible: (win.converting || win.fractalMode) && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
-            text: win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
+            text: win.recolor ? "New colours, same fractal" : win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
         T { visible: win.staged !== ""; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: "Preview: keep it?" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
@@ -235,7 +268,7 @@ PanelWindow {
                         opacity: t.on ? 1 : 0; Behavior on opacity { NumberAnimation { duration: Theme.fast } }
                     }
                     Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: Theme.raised }
-                    RoundImage { anchors.fill: parent; source: "file://" + t.modelData + (t.modelData.endsWith(".asciiwall") ? "/preview.png" : ""); sourceSize: Qt.size(win.tw * 2, win.th * 2) }
+                    RoundImage { anchors.fill: parent; source: "file://" + t.modelData + (t.modelData.endsWith(".asciiwall") ? "/preview.png?" + win.recolorRev : ""); sourceSize: Qt.size(win.tw * 2, win.th * 2) }
                     // animated packs are marked
                     Rectangle {
                         visible: win.live.indexOf(t.modelData) >= 0
@@ -261,7 +294,7 @@ PanelWindow {
         Rectangle {
             visible: win.fractalMode
             x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
-            T { x: 16; y: 12; height: 22; text: "A fractal in the colour you pick. Random formula invents a new one every time"; font.pixelSize: 13; font.weight: Font.Medium }
+            T { x: 16; y: 12; height: 22; text: win.recolor ? "Pick the main colour: the palette is made from it, the fractal does not change" : "A fractal in the colour you pick. Random formula invents a new one every time"; font.pixelSize: 13; font.weight: Font.Medium }
             Grid {
                 x: 16; y: 44; columns: 6; spacing: 10
                 Repeater {
@@ -284,19 +317,28 @@ PanelWindow {
                         text: win.fcol; color: Theme.fg; selectionColor: Theme.accent; font.pixelSize: 14; maximumLength: 7; selectByMouse: true
                         onTextEdited: win.fcol = text.charAt(0) === "#" ? text : "#" + text
                         onAccepted: win.makeFractal()
-                        Keys.onEscapePressed: { hex.focus = false; win.fractalMode = false; } }
+                        Keys.onEscapePressed: { hex.focus = false; win.fractalMode = false; win.recolor = ""; } }
                 }
-                Btn { y: 3; text: "Make fractal"; on: win.fcolOk; onClicked: win.makeFractal() }
+                Btn { y: 3; text: win.recolor ? "Apply colour" : "Make fractal"; on: win.fcolOk; onClicked: win.makeFractal() }
+                Btn { y: 3; visible: win.recolor !== ""; text: "Shuffle"; onClicked: win.applyColour("shuffle") }
                 T { height: 36; text: win.fcolOk ? "" : "use #rrggbb"; color: Theme.muted; font.pixelSize: 12 }
             }
             // live (never ends, computed as you pan) or a picture; and which fractal
             Row {
+                visible: !win.recolor
                 x: 16; y: 224; spacing: 6
                 T { height: 30; text: "Type"; color: Theme.muted; font.pixelSize: 12; width: 40 }
                 Btn { text: "Live · never ends"; on: win.fLive; onClicked: { win.fLive = !win.fLive; if (win.fLive && win.fKind && win.liveKinds.indexOf(win.fKind) < 0) win.fKind = ""; } }
                 Btn { text: "Picture"; on: !win.fLive; onClicked: win.fLive = false }
             }
+            // while recolouring: the pack as it looks now
+            Image {
+                visible: win.recolor !== ""
+                x: parent.width - width - 16; y: 44; width: 384; height: 216; cache: false; asynchronous: true
+                source: win.recolor ? "file://" + win.recolor + "/preview.png?" + win.recolorRev : ""
+            }
             Item {
+                visible: !win.recolor
                 x: 16; y: 260; width: parent.width - 32; height: 80
                 T { height: 28; text: "Fractal"; color: Theme.muted; font.pixelSize: 12; width: 46 }
                 Flow {
@@ -359,7 +401,7 @@ PanelWindow {
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: win.staged ? "Enter keeps it · Esc deletes it" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
+                text: win.staged ? "Enter keeps it · Esc deletes it" : win.recolor ? "Apply colour (or Enter) · Shuffle: another palette of the same colour · Esc goes back" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {

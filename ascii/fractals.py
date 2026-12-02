@@ -550,7 +550,8 @@ def shade(val, inside, rgb, cp):
 
 def bright_colour_params(kind, rng, P, v, rgb):
     """The banding and the palette of one fractal."""
-    return dict(colour_params(rng, kind), palette=make_palette(rgb, int(rng.integers(0, 10 ** 6))))
+    harmony = int(rng.integers(0, 10 ** 6)) % len(HARMONIES)
+    return dict(colour_params(rng, kind), palette=make_palette(rgb, harmony), harmony=harmony)
 
 
 def render(kind, P, v, rgb, cp, w=W, h=H):
@@ -580,7 +581,7 @@ def live_spec(rgb, seed=None, kind=None):
     P, v = pick(kind, rng, live=True)
     cp = bright_colour_params(kind, rng, P, v, rgb)
     return {"kind": kind, "seed": seed, "params": P, "view": [float(x) for x in v], "bands": cp["bands"], "phase": cp["phase"],
-            "palette": [hexs(c) for c in cp["palette"]], "colour": hexs(rgb)}
+            "palette": [hexs(c) for c in cp["palette"]], "colour": hexs(rgb), "harmony": cp["harmony"]}
 
 
 def render_spec(spec, w=W, h=H):

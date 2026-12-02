@@ -238,9 +238,68 @@ def fractal_pack(args):
     mf = Path(args.output or name + ".asciiwall") / "manifest.json"
     m = json.loads(mf.read_text())
     m["fractal"], m["seed"] = kind, seed                           # which family Random picked (the picker shows it)
+    m["colour"] = "#" + tag
     mf.write_text(json.dumps(m, indent=2) + "\n")
     print(f"fractal: {kind}, seed {seed}")
     return 0
+
+
+def recolor_pack(pack, color=None, shuffle=False):
+    """Change a fractal pack's colours and nothing else. A live pack's colours are shader settings (the manifest; previews redrawn). A
+    picture pack keeps every glyph where it is and repaints each cell from the new palette by how dense (bright) its glyph is."""
+    import fractals
+    mf = pack / "manifest.json"
+    m = json.loads(mf.read_text())
+    live = m.get("live") == "fractal"
+    if not live and not m.get("fractal") and not pack.name.startswith("fractal-"):
+        sys.exit("not a fractal pack: only fractals can be recoloured")
+    old = color or m.get("colour")
+    if not old:                                                        # picture packs made before the colour was stored: it is in the name
+        old = "#" + pack.name.split("-")[1] if pack.name.startswith("fractal-") else "#3aa0ff"
+    rgb = fractals.hex_rgb(old)
+    harmony = m.get("harmony")
+    if harmony is None:                                                # not stored yet: which one gives the palette it has?
+        have = m.get("palette", [])
+        harmony = next((h for h in range(3) if [fractals.hexs(c) for c in fractals.make_palette(rgb, h)] == have), 0)
+    if shuffle:
+        harmony = (harmony + 1) % len(fractals.HARMONIES)
+    pal = fractals.make_palette(rgb, harmony)
+    m.update(colour=fractals.hexs(rgb), harmony=harmony, palette=[fractals.hexs(c) for c in pal])
+    if live:
+        mf.write_text(json.dumps(m, indent=2) + "\n")                 # the shell watches it: the screen changes at once
+        redo_preview(pack, m)
+    else:
+        repaint_cells(pack, m, pal)
+        m["rev"] = m.get("rev", 0) + 1                                 # so the shell reloads the rewritten colours
+        mf.write_text(json.dumps(m, indent=2) + "\n")
+    print(f"recoloured: {m['colour']}, harmony {fractals.HARMONIES[harmony]}")
+    return 0
+
+
+def repaint_cells(pack, m, pal):
+    glyphs = np.asarray(Image.open(pack / "glyphs.png"))
+    atlas = np.asarray(Image.open(pack / "atlas.png"))
+    tw, th = m["tile"]
+    tiles = np.stack([atlas[:, i * tw:(i + 1) * tw] for i in range(m["glyphs"])])
+    density = tiles.reshape(len(tiles), -1).mean(axis=1)
+    rank = (density - density.min()) / max(float(np.ptp(density)), 1e-6)    # 0 the emptiest glyph .. 1 the densest
+    stops = np.array(pal[1:], np.float32)                                  # shadow, your colour, light, pale
+    x = np.interp(rank, [0.0, 0.45, 0.78, 1.0], [0, 1, 2, 3])
+    k = np.clip(x.astype(int), 0, 2)
+    per_glyph = stops[k] + (stops[k + 1] - stops[k]) * (x - k)[:, None]
+    # the picture renderer shows the glyph in its cell's colour at the glyph's own density: use the colour at full strength
+    per_glyph = per_glyph / np.maximum(per_glyph.max(axis=1, keepdims=True), 1e-4) * np.maximum(per_glyph.max(axis=1, keepdims=True), 0.55)
+    colours = (np.clip(per_glyph[glyphs], 0, 1) * 255).round().astype(np.uint8)
+    Image.fromarray(colours, "RGB").save(pack / "colours.png", optimize=True)
+    cw, ch = m["cell"]
+    cells = shrink(tiles, cw, ch)
+    cols, rows = m["cols"], m["rows"]
+    pc, pr = min(cols, 1920 // cw), min(rows, 1080 // ch)
+    prev = draw_crop(glyphs[:rows], colours[:rows], cells, (cols - pc) // 2, (rows - pr) // 2, pc, pr, cw, ch)
+    prev.save(pack / "preview.png")
+    thumb = prev.copy()
+    thumb.thumbnail((960, 960))
+    thumb.save(pack / "source.png")
 
 
 def redo_preview(pack, m):
@@ -418,11 +477,17 @@ def main(argv=None):
     fr.add_argument("-o", "--output", help="pack folder (default: fractal-<colour>-<seed>.asciiwall here)")
     up = sub.add_parser("upgrade", help="bring a live fractal pack made earlier up to date (new shader, endless world, zoom-out)")
     up.add_argument("pack", nargs="+")
+    rc = sub.add_parser("recolor", help="new colours for a fractal pack; the fractal itself stays exactly as it is")
+    rc.add_argument("pack")
+    rc.add_argument("--color", help="the new main colour, e.g. '#34d399' (default: keep it)")
+    rc.add_argument("--shuffle", action="store_true", help="the next harmony of the same colour (drift, mono, accent)")
     sm = sub.add_parser("seamless", help="make an existing pack endless (blend its edges, edge: wrap)")
     sm.add_argument("pack")
     args = p.parse_args(argv)
     if args.cmd == "seamless":
         return seamless_pack(Path(args.pack))
+    if args.cmd == "recolor":
+        return recolor_pack(Path(args.pack), args.color, args.shuffle)
     if args.cmd == "upgrade":
         return sum(upgrade_live(Path(p)) for p in args.pack)
     if args.cmd == "fractal":

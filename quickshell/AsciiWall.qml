@@ -16,6 +16,7 @@ Item {
     property string applied: ""         // the pack whose files are loaded now (follows `pack` after a fade-out)
     property var meta: null             // its manifest.json
     readonly property string base: "file://" + applied
+    readonly property string rev: meta && meta.rev ? "?" + meta.rev : ""     // a rewritten picture pack must not come from the image cache
     // a live pack ("live": "fractal") has no picture: the fractal is computed on the GPU (see below); a baked one has glyphs.png + colours.png
     readonly property bool live: meta !== null && meta.live === "fractal"
     readonly property bool ready: meta !== null && atlasImg.status === Image.Ready && (live || (glyphImg.status === Image.Ready && colourImg.status === Image.Ready))
@@ -32,7 +33,7 @@ Item {
     function swap() {
         if (root.pack === root.applied) return;     // (the manifest would not reload for an unchanged path)
         root.meta = null;
-        if (root.pack) FractalZoom.snap();          // a new wallpaper opens at home zoom, as its preview shows it
+        if (root.pack) FractalZoom.snap(root.screenName);          // a new wallpaper opens at home zoom, as its preview shows it
         root.applied = root.pack;
         root.t0 = Date.now();
         root.frame = 0;
@@ -42,13 +43,15 @@ Item {
     FileView {
         path: root.applied ? root.applied + "/manifest.json" : ""
         printErrors: false
+        watchChanges: true                 // recoloured packs (hc-ascii recolor) update on screen at once
+        onFileChanged: reload()
         onLoaded: {
-            try { const m = JSON.parse(text()); root.meta = m && m.glyphs > 0 && (m.live === "fractal" || (m.cols > 0 && m.rows > 0)) ? m : null; } catch (e) { root.meta = null; }
+            try { const m = JSON.parse(text()); if (m && m.glyphs > 0 && (m.live === "fractal" || (m.cols > 0 && m.rows > 0))) root.meta = m; } catch (e) {}   // half written: the next change reads it
         }
     }
     // cache: true, so both monitors showing the same pack decode its images once and share one GPU texture each
-    Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/glyphs.png" : "" }
-    Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/colours.png" : "" }
+    Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/glyphs.png" + root.rev : "" }
+    Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/colours.png" + root.rev : "" }
     Image { id: atlasImg;  visible: false; asynchronous: true; smooth: true;  source: root.meta ? root.base + "/atlas.png" : "" }
 
     // ---- the view, smoothed ----
@@ -177,7 +180,7 @@ Item {
     readonly property int gcols: Math.ceil(width / cw)
     readonly property int grows: Math.ceil(height / ch)
     // Super+Shift+scroll zooms the fractal out (FractalZoom.level = ln of the factor), far beyond the desktop zoom
-    readonly property real liveSpan: live ? meta.view[2] * Math.exp(FractalZoom.level) / (1 + (zoom - 1) * zoomK) : 1
+    readonly property real liveSpan: live ? meta.view[2] * Math.exp(FractalZoom.levelOf(screenName)) / (1 + (zoom - 1) * zoomK) : 1
     readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
     readonly property real ux: panX * unitsPerPx
     readonly property real uy: panY * unitsPerPx
