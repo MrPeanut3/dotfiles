@@ -166,7 +166,7 @@ vec2 world(vec2 p) {
             ins += wgt * fv.y;
         }
         val = v;
-        inside = ins > 0.5;
+        return vec2(val, ins);                 // the blended weight of 'inside', not a yes/no: no hard edges between cells
     }
     return vec2(val, inside ? 1.0 : 0.0);
 }
@@ -186,13 +186,13 @@ void main() {
     float wt = smoothstep(0.0, 1.0, fr);
     if (wt > 0.002) wb = world(home + (p - home) / pow(4.0, kk + 1.0));
     float val = mix(wa.x, wb.x, wt);
-    bool inside = mix(wa.y, wb.y, wt) > 0.5;
+    float insideW = mix(wa.y, wb.y, wt);
     float i = 0.5 + 0.5 * sin(val * bands * 6.28318530718 + phase);
     i = pow(i, gamma);
     float lo = clamp(i * 1.8, 0.0, 1.0);
     float hi = clamp(i * 2.2 - 1.2, 0.0, 1.0);
     vec3 col = dark.rgb + (base.rgb - dark.rgb) * lo;
     col = col + (pale.rgb - col) * hi * 0.85;
-    if (inside) col = dark.rgb * 0.5;
+    col = mix(col, dark.rgb * 0.5, smoothstep(0.3, 0.7, insideW));
     fragColor = vec4(col, 1.0) * qt_Opacity;
 }
