@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 
@@ -11,6 +12,7 @@ Item {
     id: root
     property string pack: ""            // folder of the pack that should show (may change at any time)
     property string screenName: ""
+    property bool saver: false          // the screen saver's copy: no panning or mouse, it dives into the fractal instead
 
     // ---- loading: one pack at a time, swapped while invisible ----
     property string applied: ""         // the pack whose files are loaded now (follows `pack` after a fade-out)
@@ -33,10 +35,11 @@ Item {
     function swap() {
         if (root.pack === root.applied) return;     // (the manifest would not reload for an unchanged path)
         root.meta = null;
-        if (root.pack) FractalZoom.snap(root.screenName);          // a new wallpaper opens at home zoom, as its preview shows it
+        if (root.pack && !root.saver) FractalZoom.snap(root.screenName);          // a new wallpaper opens at home zoom, as its preview shows it
         root.applied = root.pack;
         root.t0 = Date.now();
         root.frame = 0;
+        root.mt = 0;
     }
     Component.onCompleted: { panX = view.x; panY = view.y; if (pack) swap(); }
 
@@ -63,14 +66,29 @@ Item {
     property real panX: 0
     property real panY: 0
     property real zoom: view.zoom
+    // The mouse alone moves the picture too, by a little: up to `reach` screen pixels with the pointer at the screen's edge, glided the same
+    // way as a pan (it is added to the pan's target). A monitor the mouse has left keeps its last place.
+    readonly property real reach: Effects.mouseReach
+    readonly property var scr: Quickshell.screens.find(s => s.name === root.screenName) || null
+    readonly property point cursor: Cursor.pos
+    property real nudgeX: 0                 // -1 .. 1 from the screen's middle
+    property real nudgeY: 0
+    onCursorChanged: {
+        if (!scr) return;
+        const x = (cursor.x - scr.x) / scr.width * 2 - 1, y = (cursor.y - scr.y) / scr.height * 2 - 1;
+        if (Math.abs(x) <= 1 && Math.abs(y) <= 1) { nudgeX = x; nudgeY = y; }
+    }
+    readonly property real nudgePan: Effects.mouseOn ? reach / Math.max(0.01, par) : 0     // in pan units: the picture moves `par` of the pan
+    readonly property real targetX: view.x + nudgeX * nudgePan
+    readonly property real targetY: view.y + nudgeY * nudgePan
     readonly property real tau: Pan.streaming ? 0.035 : 0.075   // seconds
-    readonly property bool still: panX === view.x && panY === view.y
+    readonly property bool still: panX === targetX && panY === targetY
     FrameAnimation {
         running: root.ready && !root.still
         onTriggered: {
             const k = 1 - Math.exp(-Math.min(frameTime, 0.05) / root.tau);   // a long hitch must not jump the picture
-            root.panX = Math.abs(root.view.x - root.panX) < 0.05 ? root.view.x : root.panX + (root.view.x - root.panX) * k;
-            root.panY = Math.abs(root.view.y - root.panY) < 0.05 ? root.view.y : root.panY + (root.view.y - root.panY) * k;
+            root.panX = Math.abs(root.targetX - root.panX) < 0.05 ? root.targetX : root.panX + (root.targetX - root.panX) * k;
+            root.panY = Math.abs(root.targetY - root.panY) < 0.05 ? root.targetY : root.panY + (root.targetY - root.panY) * k;
         }
     }
     Behavior on zoom { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -149,6 +167,9 @@ Item {
         }
     }
 
+    // the pincushion effect (both ASCII passes): how far a corner pixel's source is pulled in, as a share of its distance from the middle
+    readonly property real bend: Effects.bendOn ? Effects.bend : 0
+
     // ---- drawing: every pixel looks up its cell, the cell's character and its colour (three texture reads, no image of the canvas).
     // Nothing is drawn, and nothing re-rendered, while the picture stands still and no animation runs. ----
     ShaderEffect {
@@ -169,8 +190,49 @@ Item {
         property real edge: root.edgeMode
         property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
         property color bg: root.meta ? root.meta.background : "#000000"
+        property real bend: root.bend
         fragmentShader: Qt.resolvedUrl("shaders/ascii.frag.qsb")
     }
+
+    // ---- a live fractal's own motion ----
+    // Small and slow, so it stays a wallpaper: the colour bands flow out and back along the fractal's contours, and the view breathes,
+    // drifts round a tiny circle and rocks by under a degree. Every wave starts at zero, so a new wallpaper opens exactly as its preview,
+    // and none leaves the calm black field of a deep zoom (the phase swings by less than the ground band is wide). The periods share no
+    // simple ratio, so it doesn't visibly loop. Speed and off: Effects.qml.
+    property real mt: 0                       // seconds of motion since the pack came up
+    property double lastTick: 0
+    Timer {
+        running: !root.saver && root.ready && root.live && root.opacity > 0 && Effects.motionOn
+        interval: 50; repeat: true            // 20 steps a second: the picture is characters, more is not seen
+        onRunningChanged: root.lastTick = Date.now()
+        onTriggered: {
+            const t = Date.now();
+            root.mt += Math.min(0.2, (t - root.lastTick) / 1000) * Effects.motionSpeed;     // after a sleep it goes on, it doesn't jump
+            root.lastTick = t;
+        }
+    }
+    // The screen saver dives in for ever: one "octave" (4x) every 45 s. The shader blends the world with itself at a quarter of the size,
+    // so after exactly one octave the picture is the one it started with and the level can wrap round unseen (it never runs out of
+    // precision). It turns slowly as it goes, so the same dive never looks quite the same.
+    readonly property real octave: Math.log(4)
+    property real dived: 0                    // octaves so far
+    property real turned: 0
+    FrameAnimation {
+        running: root.saver && root.ready && root.live
+        onTriggered: {
+            const dt = Math.min(frameTime, 0.05);
+            root.dived = (root.dived + dt / 45 * Effects.saverSpeed) % 1;
+            root.turned += dt * 0.02;
+            root.mt += dt;
+        }
+    }
+    function wave(period) { return Math.sin(2 * Math.PI * mt / period); }
+    function cowave(period) { return 1 - Math.cos(2 * Math.PI * mt / period); }
+    readonly property real flow: 0.4 * wave(14)                        // radians of the colour phase
+    readonly property real breathe: 1 + 0.025 * wave(23)               // times the span
+    readonly property real driftX: saver ? 0 : 0.012 * wave(31)                    // in view heights
+    readonly property real driftY: saver ? 0 : 0.008 * cowave(43)
+    readonly property real rock: saver ? turned : 0.012 * wave(37)      // radians
 
     // ---- a live fractal ----
     // Two passes. 1: fractal.frag draws the fractal into a small texture, 2x2 texels per character cell. 2: ascii_live.frag turns it into
@@ -180,10 +242,11 @@ Item {
     readonly property int gcols: Math.ceil(width / cw)
     readonly property int grows: Math.ceil(height / ch)
     // Super+Shift+scroll zooms the fractal out (FractalZoom.level = ln of the factor), far beyond the desktop zoom
-    readonly property real liveSpan: live ? meta.view[2] * Math.exp(FractalZoom.levelOf(screenName)) / (1 + (zoom - 1) * zoomK) : 1
+    readonly property real liveSpan: !live ? 1 : saver ? meta.view[2] * Math.exp(-dived * octave)
+        : meta.view[2] * Math.exp(FractalZoom.levelOf(screenName)) / (1 + (zoom - 1) * zoomK)
     readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
-    readonly property real ux: panX * unitsPerPx
-    readonly property real uy: panY * unitsPerPx
+    readonly property real ux: saver ? 0 : panX * unitsPerPx
+    readonly property real uy: saver ? 0 : panY * unitsPerPx
     // the view as the shader needs it: { centre: [x, y], c: [re, im] }. The pan only MOVES the view over the fractal's plane (nothing is
     // regenerated or morphed): `centre` is the home view plus the pan. The constant `c` is the pack's own, fixed (kali alone lets it
     // drift slowly with the place, so that its mirrored grid never repeats exactly). Nothing ends: the shader turns the plane into an
@@ -224,11 +287,11 @@ Item {
         id: fractalGen
         width: root.gcols * 2; height: root.grows * 2
         visible: root.live
-        property vector2d centre: Qt.vector2d(root.eff.centre[0], root.eff.centre[1])
+        property vector2d centre: Qt.vector2d(root.eff.centre[0] + root.driftX * root.liveSpan, root.eff.centre[1] + root.driftY * root.liveSpan)
         property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
-        property real span: root.liveSpan
-        property real spanBase: root.live ? meta.view[2] : 1
-        property real theta: root.live ? meta.view[3] : 0
+        property real span: root.liveSpan * root.breathe
+        property real spanBase: root.live ? meta.view[2] * root.breathe : 1       // both breathe, so the zoom octaves stay put
+        property real theta: root.live ? meta.view[3] + root.rock : 0
         property vector2d home: root.live ? Qt.vector2d(meta.view[0], meta.view[1]) : Qt.vector2d(0, 0)
         property real cellsz: root.live && meta.world ? meta.world : 0
         property real jitter: root.live && meta.jitter ? meta.jitter : 0.1
@@ -239,7 +302,7 @@ Item {
         property real power: root.live && (meta.params.power || meta.params.n) ? (meta.params.power || meta.params.n) : 2
         property real scale: root.live && meta.params.scale ? meta.params.scale : 1
         property real bands: root.live ? meta.bands : 1
-        property real phase: root.live ? meta.phase : 0
+        property real phase: root.live ? meta.phase + root.flow : 0
         property real gamma: root.live && meta.gamma ? meta.gamma : 2.2
         property color c0: root.pal(0)
         property color c1: root.pal(1)
@@ -273,6 +336,29 @@ Item {
         property real tiles: root.meta ? root.meta.glyphs : 1
         property real gain: root.meta && root.meta.gain ? root.meta.gain : 1.7
         property color bg: root.meta ? root.meta.background : "#000000"
+        property real bend: root.bend
         fragmentShader: Qt.resolvedUrl("shaders/ascii_live.frag.qsb")
+    }
+
+    // ---- vignette (Effects, off by default): the corners fall off into the dark ----
+    // A circle drawn on a square and stretched to the screen, so it is an ellipse of the screen's shape.
+    Shape {
+        visible: Effects.vignetteOn
+        opacity: Effects.vignette
+        width: 1000; height: 1000
+        transform: Scale { xScale: root.width / 1000; yScale: root.height / 1000 }
+        ShapePath {
+            strokeWidth: -1
+            fillGradient: RadialGradient {
+                centerX: 500; centerY: 500; focalX: 500; focalY: 500
+                centerRadius: 707.2
+                GradientStop { position: 0.38; color: "#00000000" }
+                GradientStop { position: 0.55; color: "#39000000" }
+                GradientStop { position: 0.7; color: "#73000000" }
+                GradientStop { position: 0.85; color: "#bd000000" }
+                GradientStop { position: 1.0; color: "#f3000000" }
+            }
+            PathRectangle { width: 1000; height: 1000 }
+        }
     }
 }

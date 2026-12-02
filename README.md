@@ -51,6 +51,15 @@ The system numbers come from `quickshell/data/stats.py` (test: `python test/test
 
 A recording keeps the area picked: it doesn't follow a window that moves, and reloading or restarting the shell ends it.
 
+## Wallpaper effects and screen saver
+
+In the wallpaper picker (Super+W), **Effects** has a switch and a slider for each effect of the ASCII wallpapers: live fractals moving on their own, the picture following the mouse, the pincushion bend and a vignette (off by default). They are kept in `~/.config/hyprland-config/effects.json`; **Reset to defaults** puts them all back.
+
+The **screen saver** (same page, on by default, after 5 minutes without input) covers every window with a live fractal slowly zooming in; any key, click or mouse move ends it. It needs at least one live fractal (Fractal, Live). A video that keeps the system awake holds it back.
+
+    qs -c hyprland-config ipc call shell saver             # start it now
+    qs -c hyprland-config ipc call shell fmotion toggle    # fractal movement: or off, on, 0.5 (half speed), 2
+
 ## Overview (Super+Tab)
 
 Click a window to go there. Drag a window to move it (into the other monitor's box to send it there); dropped on another window it goes to the nearest free spot. Drag the background to pan, scroll to zoom.

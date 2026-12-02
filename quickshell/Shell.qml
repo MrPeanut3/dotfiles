@@ -66,6 +66,9 @@ Singleton {
         // Super+Shift+scroll: zoom the focused monitor's live fractal out / back in; reset
         function fzoom(what: string): void { FractalZoom.move(what, ""); }
         function fzoomLevel(): string { return FractalZoom.describe(""); }
+        // the live fractals' own motion: toggle, off, on or a speed (kept)
+        function fmotion(what: string): string { return Effects.motion(what); }
+        function saver(): void { Saver.start(); }
         function lock(): void { Lock.lock(); }
         function dnd(): void { root.dnd = !root.dnd; }
     }

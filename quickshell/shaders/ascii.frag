@@ -17,13 +17,22 @@ layout(std140, binding = 0) uniform buf {
     float gain;
     float edge;      // 0: the edge cells repeat, 1: mirrored past the edge, 2: wraps round (tiling art)
     vec4 bg;
+    float bend;      // pincushion strength (0: flat)
 };
 layout(binding = 1) uniform sampler2D glyphs;
 layout(binding = 2) uniform sampler2D colours;
 layout(binding = 3) uniform sampler2D atlas;
 
+// the pincushion: each pixel reads from a point pulled towards the middle, the more the further out, so straight lines bow inwards and the
+// corners stretch away. Never reads outside the screen.
+vec2 pincushion(vec2 px) {
+    vec2 h = screenPx * 0.5;
+    vec2 d = px - h;
+    return h + d * (1.0 - bend * dot(d, d) / dot(h, h));
+}
+
 void main() {
-    vec2 px = qt_TexCoord0 * screenPx;
+    vec2 px = pincushion(qt_TexCoord0 * screenPx);
     vec2 canvas = (px - screenPx * 0.5) / scale + offsetPx;
     vec2 c = canvas / cellPx;
     vec2 ci = floor(c);

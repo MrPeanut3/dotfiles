@@ -49,6 +49,7 @@ PanelWindow {
     property int recolorRev: 0          // bumped after each change so the previews reload
     readonly property bool canRecolour: ascii && !converting && !fractalMode && !staged && fractalPacks.indexOf(shown[sel] || "") >= 0
     property bool fractalMode: false    // in ASCII: choosing the colour of a new fractal
+    property bool effects: false        // the Effects page covers the grid
     property string fcol: "#3aa0ff"
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
     property string fKind: ""           // "" = random
@@ -71,7 +72,7 @@ PanelWindow {
     }
     function pickMode(a) {
         if (busy || staged) return;
-        ascii = a; converting = false; fractalMode = false; recolor = ""; doomed = ""; error = "";
+        ascii = a; effects = false; converting = false; fractalMode = false; recolor = ""; doomed = ""; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
     function convert() {
@@ -230,6 +231,7 @@ PanelWindow {
         focus: true
         Keys.onPressed: e => {
             const n = win.shown.length;
+            if (win.effects) { if (e.key === Qt.Key_Escape) win.effects = false; return; }
             if (win.doomed) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.reallyDelete(); else if (e.key === Qt.Key_Escape) win.doomed = ""; return; }
             if (win.canDelete && e.key === Qt.Key_Delete) { win.askDelete(); return; }
             if (win.staged) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.end("keep"); else if (e.key === Qt.Key_Escape || e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) win.end("discard"); return; }
@@ -251,18 +253,19 @@ PanelWindow {
             Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(true) }
         }
         T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
-        Row { visible: win.ascii && !win.converting && !win.fractalMode && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
-            Btn { visible: win.canRecolour; text: "Colours"; onClicked: win.openColours() }
-            Btn { text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
-            Btn { text: "Fractal"; onClicked: { if (!win.busy) { win.recolor = ""; win.fractalMode = true; win.error = ""; } } }
-            Btn { visible: win.canDelete; text: "Delete"; onClicked: win.askDelete() }
+        Row { visible: !win.converting && !win.fractalMode && !win.staged && !win.doomed; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
+            Btn { visible: !win.effects && win.canRecolour; text: "Colours"; onClicked: win.openColours() }
+            Btn { visible: !win.effects && win.ascii; text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
+            Btn { visible: !win.effects && win.ascii; text: "Fractal"; onClicked: { if (!win.busy) { win.recolor = ""; win.fractalMode = true; win.error = ""; } } }
+            Btn { visible: !win.effects && win.canDelete; text: "Delete"; onClicked: win.askDelete() }
+            Btn { text: "Effects"; on: win.effects; onClicked: { if (!win.busy) win.effects = !win.effects; } }
         }
         T { visible: (win.converting || win.fractalMode) && !win.staged; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: win.recolor ? "New colours, same fractal" : win.fractalMode ? "Pick the fractal's colour" : "Pick the image to convert" }
         T { visible: win.staged !== ""; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: "Preview: keep it?" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
-            text: win.fractalMode || win.staged ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
+            text: win.fractalMode || win.staged || win.effects ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
 
         // every image, 3 across; 2 rows show at once, the wheel scrolls (one row per notch)
         GridView {
@@ -421,6 +424,12 @@ PanelWindow {
                 Btn { text: "Cancel"; onClicked: win.doomed = "" }
             }
         }
+        Rectangle {
+            visible: win.effects
+            x: 8; y: 44; width: grid.width; height: grid.height; color: Theme.bg
+            MouseArea { anchors.fill: parent; hoverEnabled: true; onWheel: {} }
+            EffectsPage { x: 24; y: 12; width: parent.width - 48 }
+        }
         // converting: the grid is covered while hc-ascii works (a few seconds)
         Rectangle {
             visible: win.busy !== ""
@@ -442,7 +451,7 @@ PanelWindow {
             Rule { x: 16; width: parent.width - 32 }
             T { x: 18; y: 10; height: 24; text: "Colours it makes"; font.pixelSize: 12; font.weight: Font.Medium }
             T { anchors.right: parent.right; anchors.rightMargin: 18; y: 10; height: 24; font.pixelSize: 12; color: Theme.muted
-                text: win.doomed ? "Enter deletes it · Esc cancels" : win.staged ? "Enter keeps it · Esc deletes it" : win.recolor ? "Apply colour (or Enter) · Shuffle: another palette of the same colour · Esc goes back" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
+                text: win.effects ? "Changes apply at once · Esc goes back" : win.doomed ? "Enter deletes it · Esc cancels" : win.staged ? "Enter keeps it · Esc deletes it" : win.recolor ? "Apply colour (or Enter) · Shuffle: another palette of the same colour · Esc goes back" : win.fractalMode ? "Pick a colour, then Make fractal (or Enter) · Esc goes back" : win.converting ? "Double-click or Enter converts it · Esc goes back" : "Double-click or Enter to set · Tab: Normal / ASCII" }
             Row {
                 x: 16; y: 40; spacing: 8
                 Repeater {

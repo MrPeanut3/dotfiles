@@ -13,12 +13,21 @@ layout(std140, binding = 0) uniform buf {
     float tiles;     // glyphs in the atlas
     float gain;
     vec4 bg;
+    float bend;      // pincushion strength (0: flat)
 };
 layout(binding = 1) uniform sampler2D fractal;
 layout(binding = 2) uniform sampler2D atlas;
 
+// the pincushion: each pixel reads from a point pulled towards the middle, the more the further out, so straight lines bow inwards and the
+// corners stretch away. Never reads outside the screen.
+vec2 pincushion(vec2 px) {
+    vec2 h = screenPx * 0.5;
+    vec2 d = px - h;
+    return h + d * (1.0 - bend * dot(d, d) / dot(h, h));
+}
+
 void main() {
-    vec2 px = qt_TexCoord0 * screenPx;
+    vec2 px = pincushion(qt_TexCoord0 * screenPx);
     vec2 ci = floor(px / cellPx);
     vec2 f = fract(px / cellPx);
     vec3 c = texture(fractal, (ci + 0.5) * cellPx / gridPx).rgb;
