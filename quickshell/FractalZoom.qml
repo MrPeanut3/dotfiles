@@ -25,6 +25,8 @@ Singleton {
     function out() { target = Math.min(max, target + step); }
     function inn() { target = Math.max(0, target - step); }
     function reset() { target = 0; }
+    // a new wallpaper starts at home (the preview shows home), at once: no glide, the old picture has faded out by then
+    function snap() { target = 0; level = 0; vel = 0; }
     function word(w) { if (w === "out") out(); else if (w === "in") inn(); else if (w === "reset") reset(); }
 
     FrameAnimation {

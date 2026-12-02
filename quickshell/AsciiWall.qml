@@ -32,6 +32,7 @@ Item {
     function swap() {
         if (root.pack === root.applied) return;     // (the manifest would not reload for an unchanged path)
         root.meta = null;
+        if (root.pack) FractalZoom.snap();          // a new wallpaper opens at home zoom, as its preview shows it
         root.applied = root.pack;
         root.t0 = Date.now();
         root.frame = 0;
