@@ -116,6 +116,20 @@ Item {
     }
     property real offX: 0
     property real offY: 0
+    // Where `off` belongs once the pan stands still: the symmetric curve of the pan (0 at home). Without this the one-way slowdown left the
+    // wallpaper off centre after a trip to the edge and back (Super+H). It settles there slowly, so nothing visibly jumps.
+    function rest(pan, room) { return room > 0 ? room * Math.tanh(pan * root.par / room) : 0; }
+    readonly property real restX: rest(panX, room(canvasW, width))
+    readonly property real restY: rest(panY, room(canvasH, height))
+    readonly property bool settling: edge === "soft" && (Math.abs(offX - restX) > 0.05 || Math.abs(offY - restY) > 0.05)
+    FrameAnimation {
+        running: root.ready && root.still && root.settling
+        onTriggered: {
+            const k = 1 - Math.exp(-Math.min(frameTime, 0.05) / 0.3);
+            root.offX += (root.restX - root.offX) * k;
+            root.offY += (root.restY - root.offY) * k;
+        }
+    }
     onMetaChanged: { offX = 0; offY = 0; if (meta) { offX = soften(0, panX * par, room(canvasW, width)); offY = soften(0, panY * par, room(canvasH, height)); } }
     // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax (soft: plus `off`, see above)
     function middle(canvasSize, screenSize, pan, off) {
@@ -126,8 +140,8 @@ Item {
     }
     // whole pixels when still (sharp glyphs), exact while moving (no 1 px steps in the slow tail)
     readonly property vector2d offsetNow: Qt.vector2d(
-        root.still ? Math.round(middle(canvasW, width, panX, offX)) : middle(canvasW, width, panX, offX),
-        root.still ? Math.round(middle(canvasH, height, panY, offY)) : middle(canvasH, height, panY, offY))
+        root.still && !root.settling ? Math.round(middle(canvasW, width, panX, offX)) : middle(canvasW, width, panX, offX),
+        root.still && !root.settling ? Math.round(middle(canvasH, height, panY, offY)) : middle(canvasH, height, panY, offY))
 
     // ---- debugging: HC_ASCII_DEBUG=1 logs a blocked QML thread (a 16 ms timer ran late) and frames that came late while moving ----
     readonly property bool debug: Quickshell.env("HC_ASCII_DEBUG") === "1"
