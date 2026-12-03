@@ -5,6 +5,8 @@
 #                                         a random fractal in that colour (fractal-<colour>-<seed>). --live: no picture, the shell computes
 #                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: deep, julia,
 #                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (all of them can be live)
+#     --zoom: a deep zoom (zoom-<colour>-<seed>): Super+Shift+scroll dives into the fractal; computed once, seconds to a couple of
+#     minutes. Every --kind but flow, smoke and kali (no new detail further in); none or formula: any of them.
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
 #   hc-ascii recolor <pack> <#rrggbb|shuffle>   new colours for a fractal pack, the fractal stays as it is (shuffle: the same colour,
@@ -16,8 +18,8 @@
 # (needs python, python-pillow and python-numpy; live random formulas also qt6-shadertools). It ships in this repo (ascii/), so every
 # install has it; $HC_ASCIIWALL overrides it (for working on the converter itself).
 set -euo pipefail
-usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live] [--kind K] [--stage] | recolor <pack> <#rrggbb|shuffle> | delete <pack> | keep <pack> | discard <pack>" >&2; exit 2; }
-mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""; how=""
+usage() { echo "usage: hc-ascii convert <image> [--stage] | fractal <#rrggbb> [--live | --zoom] [--kind K] [--stage] | recolor <pack> <#rrggbb|shuffle> | delete <pack> | keep <pack> | discard <pack>" >&2; exit 2; }
+mode="${1:-}"; arg="${2:-}"; stage=0; live=0; kind=""; how=""; zoom=0
 [ $# -ge 2 ] || usage
 shift 2
 if [ "$mode" = recolor ]; then [ $# -eq 1 ] || usage; how="$1"; shift; fi
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --stage) stage=1 ;;
         --live) [ "$mode" = fractal ] || usage; live=1 ;;
+        --zoom) [ "$mode" = fractal ] || usage; zoom=1 ;;
         --kind) [ "$mode" = fractal ] && [ $# -ge 2 ] || usage; kind="$2"; shift ;;
         *) usage ;;
     esac
@@ -121,7 +124,8 @@ if [ "$mode" = fractal ]; then
     args=(fractal --color "#$col" --seed "$seed")
     [ -z "$kind" ] || args+=(--kind "$kind")
     prefix=fractal
-    if [ "$live" = 1 ]; then args+=(--live); prefix=live; fi
+    if [ "$zoom" = 1 ]; then args+=(--zoom); prefix=zoom
+    elif [ "$live" = 1 ]; then args+=(--live); prefix=live; fi
     out="$dir/$prefix-$col-$seed.asciiwall"
     python "$conv" "${args[@]}" -o "$out" >/dev/null
     echo "$verb $out"

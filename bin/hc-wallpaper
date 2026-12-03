@@ -20,7 +20,11 @@ if [ "${1:-}" != "--recolour" ]; then
     img="$(readlink -f "$2")"
     # an image, or an ASCII wallpaper pack (a folder ending in .asciiwall with a manifest.json)
     if [ -d "$img" ]; then
-        case "$img" in *.asciiwall) [ -f "$img/manifest.json" ] || { echo "not a pack (no manifest.json): $2" >&2; exit 1; } ;; *) echo "no such image: $2" >&2; exit 1 ;; esac
+        case "$img" in
+            *.asciiwall) [ -f "$img/manifest.json" ] || { echo "not a pack (no manifest.json): $2" >&2; exit 1; } ;;
+            *.garden) [ -f "$img/settings.json" ] || { echo "not a garden (no settings.json): $2" >&2; exit 1; } ;;     # made by hc-garden
+            *) echo "no such image: $2" >&2; exit 1 ;;
+        esac
     else
         [ -f "$img" ] || { echo "no such image: $2" >&2; exit 1; }
     fi

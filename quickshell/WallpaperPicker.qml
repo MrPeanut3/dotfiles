@@ -7,7 +7,7 @@ import Quickshell.Hyprland
 // The wallpaper picker (Super+W): floats under the bar's middle. Rounded thumbnails of ~/Pictures/Wallpapers
 // (the picked one lifts and gets an accent ring; the wheel scrolls), and the 5 colours it will make.
 // A double click or Enter sets it on this monitor. A switch at the top (or Tab) flips between Normal (images) and ASCII (the
-// .asciiwall packs); in ASCII, "Convert image" lists the images and turns the picked one into a pack (bin/hc-ascii).
+// .asciiwall packs) and Garden (a live flower and its settings, GardenTab.qml); in ASCII, "Convert image" lists the images and turns the picked one into a pack (bin/hc-ascii).
 PanelWindow {
     id: win
     screen: Shell.targetScreen
@@ -29,6 +29,7 @@ PanelWindow {
 
     property var files: []              // everything found: images and .asciiwall packs
     property bool ascii: false          // the switch: ASCII packs instead of images
+    property bool garden: false         // the switch's third place: a live flower
     property bool converting: false     // in ASCII: choosing an image to convert
     property string busy: ""            // what hc-ascii is working on now ("" = idle)
     property string busyText: ""
@@ -53,13 +54,16 @@ PanelWindow {
     property string fcol: "#3aa0ff"
     property bool fLive: true           // live: computed on the GPU, never ends; off: a picture that tiles
     property string fKind: ""           // "" = random
+    property bool fDive: false          // what Super+Shift+scroll does with the new fractal: false = zooms out (normal), true = a deep zoom
+    readonly property var flatKinds: ["kali", "flow", "smoke"]      // no new detail further in: no deep zoom of these
+    function kindOk(k) { return fDive ? flatKinds.indexOf(k) < 0 : !fLive || k === "" || liveKinds.indexOf(k) >= 0; }
     readonly property var allKinds: ["deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
     readonly property var liveKinds: ["formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""
     property var live: []               // the packs that animate (manifest frames > 1)
     property string pendingPick: ""     // a pack to select once the folder has been scanned again
-    readonly property var shown: (ascii && !converting) ? files.filter(f => f.endsWith(".asciiwall")) : files.filter(f => !f.endsWith(".asciiwall"))
+    readonly property var shown: garden ? [] : (ascii && !converting) ? files.filter(f => f.endsWith(".asciiwall")) : files.filter(f => !f.endsWith(".asciiwall"))
     property int sel: 0
     property var palette: null    // { bg, fg, muted, accent, onAccent } of the selected image
     readonly property string current: Wallpapers.of(Shell.screenName)
@@ -70,9 +74,9 @@ PanelWindow {
         Wallpapers.set(Shell.screenName, f);
         Shell.close();
     }
-    function pickMode(a) {
+    function pickMode(m) {           // 0 Normal, 1 ASCII, 2 Garden
         if (busy || staged) return;
-        ascii = a; effects = false; converting = false; fractalMode = false; recolor = ""; doomed = ""; error = "";
+        garden = m === 2; ascii = m === 1; effects = false; converting = false; fractalMode = false; recolor = ""; doomed = ""; error = "";
         sel = Math.max(0, shown.indexOf(current));
     }
     function convert() {
@@ -127,13 +131,17 @@ PanelWindow {
         if (busy || !fcolOk) return;
         error = "";
         busy = "fractal";
-        busyText = "Making a " + (fLive ? "live " : "") + fcol + " fractal…";
+        busyText = fDive ? "Computing a " + fcol + " deep zoom… (up to a couple of minutes, keep this open)" : "Making a " + (fLive ? "live " : "") + fcol + " fractal…";
         stagedKind = "fractal";
         const cmd = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
-        if (fLive) cmd.push("--live");
-        // Random is not a family: it asks for a freshly invented formula every time (no two alike)
-        const kind = fKind || "formula";
-        cmd.push("--kind", kind);
+        if (fDive) {
+            cmd.push("--zoom");
+            if (fKind) cmd.push("--kind", fKind);          // Random: any family that has depth
+        } else {
+            if (fLive) cmd.push("--live");
+            // Random is not a family: it asks for a freshly invented formula every time (no two alike)
+            cmd.push("--kind", fKind || "formula");
+        }
         conv.command = cmd;
         conv.running = true;
     }
@@ -207,6 +215,7 @@ PanelWindow {
                     win.keepSel = -1;
                 } else if (first) {              // opened: start in the mode of the wallpaper that is set now
                     win.ascii = win.current.endsWith(".asciiwall");
+                    win.garden = win.current.endsWith(".garden");
                     win.sel = Math.max(0, win.shown.indexOf(win.current));
                 }
             }
@@ -235,9 +244,17 @@ PanelWindow {
             if (win.doomed) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.reallyDelete(); else if (e.key === Qt.Key_Escape) win.doomed = ""; return; }
             if (win.canDelete && e.key === Qt.Key_Delete) { win.askDelete(); return; }
             if (win.staged) { if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) win.end("keep"); else if (e.key === Qt.Key_Escape || e.key === Qt.Key_Delete || e.key === Qt.Key_Backspace) win.end("discard"); return; }
+            if (win.garden) {
+                if (e.key === Qt.Key_Escape) Shell.close();
+                else if (e.key === Qt.Key_Tab) win.pickMode(0);
+                else if (e.key === Qt.Key_Backtab) win.pickMode(1);
+                else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (gardenLoader.item) gardenLoader.item.apply(); }
+                return;
+            }
             if (e.key === Qt.Key_Escape) { if ((win.converting || win.fractalMode) && !win.busy) { win.converting = false; win.fractalMode = false; win.recolor = ""; } else Shell.close(); }
             else if (e.key === Qt.Key_C && !win.fractalMode) win.openColours();
-            else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) win.pickMode(!win.ascii);
+            else if (e.key === Qt.Key_Tab) win.pickMode(win.ascii ? 2 : 1);
+            else if (e.key === Qt.Key_Backtab) win.pickMode(win.ascii ? 0 : 2);
             else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (win.fractalMode) win.makeFractal(); else if (win.converting) win.convert(); else win.set(); }
             else if (e.key === Qt.Key_Right) win.sel = Math.min(n - 1, win.sel + 1);
             else if (e.key === Qt.Key_Left) win.sel = Math.max(0, win.sel - 1);
@@ -249,11 +266,12 @@ PanelWindow {
         // Normal | ASCII
         Row {
             x: 116; y: 11; spacing: 4
-            Btn { text: "Normal"; on: !win.ascii; onClicked: win.pickMode(false) }
-            Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(true) }
+            Btn { text: "Normal"; on: !win.ascii && !win.garden; onClicked: win.pickMode(0) }
+            Btn { text: "ASCII"; on: win.ascii; onClicked: win.pickMode(1) }
+            Btn { text: "Garden"; on: win.garden; onClicked: win.pickMode(2) }
         }
-        T { x: 262; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
-        Row { visible: !win.converting && !win.fractalMode && !win.staged && !win.doomed; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
+        T { x: 340; height: 52; text: Shell.screenName; color: Theme.muted; font.pixelSize: 12 }
+        Row { visible: !win.garden && !win.converting && !win.fractalMode && !win.staged && !win.doomed; anchors.right: parent.right; anchors.rightMargin: 100; y: 11; spacing: 6
             Btn { visible: !win.effects && win.canRecolour; text: "Colours"; onClicked: win.openColours() }
             Btn { visible: !win.effects && win.ascii; text: "Convert image"; onClicked: { if (!win.busy) { win.converting = true; win.error = ""; win.sel = 0; } } }
             Btn { visible: !win.effects && win.ascii; text: "Fractal"; onClicked: { if (!win.busy) { win.recolor = ""; win.fractalMode = true; win.error = ""; } } }
@@ -265,7 +283,7 @@ PanelWindow {
         T { visible: win.staged !== ""; anchors.right: parent.right; anchors.rightMargin: 100; height: 52; font.pixelSize: 12; color: Theme.accent
             text: "Preview: keep it?" }
         T { anchors.right: parent.right; anchors.rightMargin: 18; height: 52; font.pixelSize: 12; color: Theme.muted
-            text: win.fractalMode || win.staged || win.effects ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
+            text: win.fractalMode || win.staged || win.garden || win.effects ? "" : win.shown.length ? (win.sel + 1) + " of " + win.shown.length : win.ascii && !win.converting ? "No ASCII wallpapers yet" : "No images" }
 
         // every image, 3 across; 2 rows show at once, the wheel scrolls (one row per notch)
         GridView {
@@ -351,10 +369,22 @@ PanelWindow {
                 Btn { y: 3; visible: win.recolor !== ""; text: "Shuffle"; onClicked: win.applyColour("shuffle") }
                 T { height: 36; text: win.fcolOk ? "" : "use #rrggbb"; color: Theme.muted; font.pixelSize: 12 }
             }
-            // live (never ends, computed as you pan) or a picture; and which fractal
+            // a normal fractal or a deep zoom; for a normal one: live (never ends, computed as you pan) or a picture, and which fractal
             Row {
                 visible: !win.recolor
                 x: 16; y: 224; spacing: 6
+                T { height: 30; text: "Zoom"; color: Theme.muted; font.pixelSize: 12; width: 40 }
+                Btn { text: "Normal"; on: !win.fDive; onClicked: win.fDive = false }
+                Btn { text: "Deep zoom"; on: win.fDive; onClicked: { win.fDive = true; if (win.flatKinds.indexOf(win.fKind) >= 0) win.fKind = ""; } }
+            }
+            T {
+                visible: !win.recolor && win.fDive
+                x: 16; y: 266; width: parent.width - 32; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
+                text: "Super+Shift+scroll up dives in, down comes back out. Mandelbrot and Multibrot go deepest and take a minute or two; the rest take seconds."
+            }
+            Row {
+                visible: !win.recolor && !win.fDive
+                x: 16; y: 262; spacing: 6
                 T { height: 30; text: "Type"; color: Theme.muted; font.pixelSize: 12; width: 40 }
                 Btn { text: "Live · never ends"; on: win.fLive; onClicked: { win.fLive = !win.fLive; if (win.fLive && win.fKind && win.liveKinds.indexOf(win.fKind) < 0) win.fKind = ""; } }
                 Btn { text: "Picture"; on: !win.fLive; onClicked: win.fLive = false }
@@ -367,16 +397,16 @@ PanelWindow {
             }
             Item {
                 visible: !win.recolor
-                x: 16; y: 260; width: parent.width - 32; height: 80
+                x: 16; y: 300; width: parent.width - 32; height: 80
                 T { height: 28; text: "Fractal"; color: Theme.muted; font.pixelSize: 12; width: 46 }
                 Flow {
                     x: 46; width: parent.width - 46; spacing: 6
                     Repeater {
-                        model: [["", "Random"], ["deep", "Deep zoom"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
+                        model: [["", "Random"], ["deep", "Spirals"], ["julia", "Julia"], ["juliapow", "Julia n"], ["mandelbrot", "Mandelbrot"], ["multibrot", "Multibrot"], ["newton", "Newton"],
                                 ["sinejulia", "Sine"], ["newtonsin", "Newton sine"], ["kali", "Kali"], ["flow", "Flow"], ["smoke", "Smoke"]]
                         Btn {
                             required property var modelData
-                            readonly property bool ok: !win.fLive || modelData[0] === "" || win.liveKinds.indexOf(modelData[0]) >= 0
+                            readonly property bool ok: win.kindOk(modelData[0])
                             h: 28; text: modelData[1]; on: win.fKind === modelData[0]; opacity: ok ? 1 : 0.35
                             onClicked: { if (ok) win.fKind = modelData[0]; }
                         }
@@ -393,7 +423,7 @@ PanelWindow {
                 source: win.staged ? "file://" + win.staged + "/preview.png" : "" }
             Column {
                 x: pv.x + pv.width + 24; y: 12; spacing: 10; width: parent.width - x - 16
-                T { text: win.stagedKind === "fractal" ? "A new " + (win.stagedMeta && win.stagedMeta.live ? "live " : "") + (win.stagedMeta ? ((win.stagedMeta.kind || win.stagedMeta.fractal || "") === "formula" ? "random formula" : (win.stagedMeta.kind || win.stagedMeta.fractal || "")) : "") + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
+                T { text: win.stagedKind === "fractal" && win.stagedMeta && win.stagedMeta.kind === "zoom" ? "A new deep zoom" + (win.stagedMeta.fractal ? ": " + (win.stagedMeta.fractal === "deep" ? "spirals" : win.stagedMeta.fractal === "formula" ? "random formula" : win.stagedMeta.fractal) : "") : win.stagedKind === "fractal" ? "A new " + (win.stagedMeta && win.stagedMeta.live ? "live " : "") + (win.stagedMeta ? ((win.stagedMeta.kind || win.stagedMeta.fractal || "") === "formula" ? "random formula" : (win.stagedMeta.kind || win.stagedMeta.fractal || "")) : "") + " fractal" : "Converted"; font.pixelSize: 14; font.weight: Font.Medium }
                 T { width: parent.width; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
                     text: "This is about a third of the wallpaper, as it will look on screen. It is not saved to your wallpapers until you keep it." }
                 // the palette made round the colour you picked
@@ -445,7 +475,15 @@ PanelWindow {
         T { visible: win.error !== ""; x: 18; y: 44 + win.rows * (win.th + 16) - 20; width: parent.width - 36; elide: Text.ElideRight
             text: win.error; color: Theme.accent; font.pixelSize: 12 }
 
+        // Garden covers everything under the header: it has no thumbnails and no colour strip
+        Loader {
+            id: gardenLoader
+            x: 8; y: 44; width: grid.width; height: parent.height - 52
+            active: win.garden
+            sourceComponent: GardenTab { current: win.current }
+        }
         Item {
+            visible: !win.garden
             y: 44 + win.rows * (win.th + 16) + 4
             width: parent.width; height: 110
             Rule { x: 16; width: parent.width - 32 }

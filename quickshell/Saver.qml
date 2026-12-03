@@ -5,7 +5,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 
 // The screen saver: after a while without input (or from the Effects page / `ipc call shell saver`) every window is covered by a live
-// fractal slowly zooming in (ScreenSaver.qml). Any key, click or mouse move ends it. A playing video that asks the system to stay
+// fractal slowly zooming in (a deep zoom dives to its bottom and comes back up) (ScreenSaver.qml). Any key, click or mouse move ends it. A playing video that asks the system to stay
 // awake holds it back.
 Singleton {
     id: root
@@ -16,7 +16,7 @@ Singleton {
     // a monitor's own wallpaper if that is a live fractal, else one of the others
     function packFor(screenName) {
         const own = Wallpapers.of(screenName);
-        if (own.split("/").pop().startsWith("live-")) return own;
+        if (/^(live|zoom)-/.test(own.split("/").pop())) return own;
         return packs.length ? packs[Math.floor(Math.random() * packs.length)] : "";
     }
     function start() {
@@ -27,7 +27,7 @@ Singleton {
 
     Process {
         id: scan
-        command: ["find", "-L", Wallpapers.dir, "-maxdepth", "2", "-type", "d", "-name", "live-*.asciiwall"]
+        command: ["find", "-L", Wallpapers.dir, "-maxdepth", "2", "-type", "d", "(", "-name", "live-*.asciiwall", "-o", "-name", "zoom-*.asciiwall", ")"]
         stdout: StdioCollector {
             onStreamFinished: {
                 root.packs = text.split("\n").filter(p => p);

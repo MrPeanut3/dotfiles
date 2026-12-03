@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Garden wallpapers (the wallpaper picker's Garden tab).
+
+    hc-garden atlas                    make the glyph atlases (one per character size), print their folder
+    hc-garden set <monitor> <json>     save that monitor's garden settings and make it its wallpaper
+
+A monitor's garden is a folder <state>/garden/<monitor>.garden with settings.json (the shell watches it) and source.png
+(what the desktop colours are made from). Needs python-pillow and python-numpy.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "hyprland-config" / "garden"
+FLOWERS = ("lily", "rose", "sunflower", "tulip")  # each has quickshell/shaders/<name>.frag
+CELLS = {4: 8, 6: 12, 8: 16}                      # character width: height
+DEFAULTS = {"flower": "lily", "colour": "#e8508a", "bloom": 13, "hold": 0, "wind": 1.0, "winddir": 1, "rain": 0.0, "fireflies": 0.0, "particles": 1.0, "cell": 4, "seed": 3}
+LIMITS = {"bloom": (3, 120), "hold": (0, 86400), "wind": (0, 5), "rain": (0, 3), "fireflies": (0, 3), "particles": (0, 3), "seed": (0, 9999)}
+
+
+def clean(settings):
+    """The settings with every value present and sane (anything odd falls back to its default)."""
+    out = dict(DEFAULTS)
+    if not isinstance(settings, dict):
+        return out
+    if "wind" not in settings and "sway" in settings:       # the old name
+        settings = {**settings, "wind": settings["sway"]}
+    for key, (low, high) in LIMITS.items():
+        value = settings.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value:
+            out[key] = min(high, max(low, value))
+    if settings.get("flower") in FLOWERS:
+        out["flower"] = settings["flower"]
+    if settings.get("winddir") in (-1, 1) and not isinstance(settings["winddir"], bool):
+        out["winddir"] = settings["winddir"]
+    colour = settings.get("colour")
+    if isinstance(colour, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", colour):
+        out["colour"] = colour.lower()
+    if settings.get("cell") in CELLS:
+        out["cell"] = settings["cell"]
+    return out
+
+
+def atlas():
+    """A density-sorted ramp of symbols, then the four edge characters, white on black, drawn twice the cell size."""
+    sys.path.insert(0, str(REPO / "ascii"))
+    import asciiwall
+    import numpy as np
+    from PIL import Image
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    font = None
+    for cw, ch in CELLS.items():
+        out = STATE / f"atlas-{cw}.png"
+        if out.exists():
+            continue
+        font = font or asciiwall.find_font("JetBrains Mono")
+        ramp = sorted(asciiwall.font_glyphs(list(asciiwall.SYMBOLS), cw, ch, font), key=lambda t: float(t.mean()))
+        tiles = ramp + list(asciiwall.font_glyphs(list("-\\|/"), cw, ch, font))
+        Image.fromarray(np.hstack(tiles), "L").save(out)
+    return STATE
+
+
+def source_image(colour, path):
+    """A stand-in picture with the flower's colours, for bin/palette.py: mostly black, the petals, some sage."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (640, 360), "#000000")
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((180, 40, 460, 300), fill=colour)
+    draw.rectangle((305, 290, 335, 360), fill="#5c7850")
+    img.save(path)
+
+
+def set_garden(monitor, text):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", monitor) or monitor.startswith("."):
+        sys.exit(f"not a monitor name: {monitor}")
+    try:
+        settings = clean(json.loads(text))
+    except ValueError:
+        sys.exit("settings are not JSON")
+    atlas()
+    folder = STATE / f"{monitor}.garden"
+    folder.mkdir(parents=True, exist_ok=True)
+    source_image(settings["colour"], folder / "source.png")
+    tmp = folder / "settings.json.tmp"
+    tmp.write_text(json.dumps(settings) + "\n")
+    tmp.replace(folder / "settings.json")
+    subprocess.run([str(REPO / "bin" / "hc-wallpaper"), monitor, str(folder)], check=True)
+
+
+def main(argv):
+    if argv == ["atlas"]:
+        print(atlas())
+    elif len(argv) == 3 and argv[0] == "set":
+        set_garden(argv[1], argv[2])
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

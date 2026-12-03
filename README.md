@@ -27,6 +27,7 @@ No workspaces: windows float where you put them and you move the view.
 - **A whole shell** in Quickshell: bar, launcher with calculator, emoji and clipboard, notifications, calendar, volume, tray, lock screen, power menu, screenshots and screen recording
 - **Colours from the wallpaper:** shell, borders, terminal and GTK apps follow the picture
 - **Live ASCII fractals:** wallpapers computed on the GPU that never end, move with the desktop and follow the mouse
+- **Deep zooms:** scroll into Mandelbrot, Julia, Newton and other fractals, up to 25 powers of ten, as ASCII
 - **Screen saver** that dives into a fractal, and an **Effects** page to tune it all
 - **Animated login screen** (ly), optional
 

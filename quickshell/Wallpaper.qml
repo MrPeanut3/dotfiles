@@ -3,7 +3,8 @@ import Quickshell
 import Quickshell.Wayland
 
 // The wallpaper, drawn by the shell on the background layer. A new one cross-fades over the old.
-// An image is drawn as an image; a folder ending in .asciiwall is an ASCII wallpaper (AsciiWall.qml).
+// An image is drawn as an image; a folder ending in .asciiwall is an ASCII wallpaper (AsciiWall.qml), one ending in .garden
+// a live flower (Garden.qml, settings made by bin/hc-garden).
 PanelWindow {
     id: w
     required property var modelData
@@ -16,7 +17,8 @@ PanelWindow {
 
     readonly property string path: Wallpapers.of(w.modelData.name)
     readonly property bool ascii: path.endsWith(".asciiwall")
-    readonly property string src: path && !ascii ? "file://" + path : ""
+    readonly property bool garden: path.endsWith(".garden")
+    readonly property string src: path && !ascii && !garden ? "file://" + path : ""
     property bool flip: false     // which of the two images is in front
     onSrcChanged: {
         if (!src) return;       // an ASCII wallpaper covers the images, which stay as they were
@@ -37,6 +39,13 @@ PanelWindow {
         z: 2
         active: w.ascii || w.lingering
         sourceComponent: AsciiWall { pack: w.ascii ? w.path : ""; screenName: w.modelData.name }
+    }
+
+    Loader {
+        anchors.fill: parent
+        z: 3
+        active: w.garden
+        sourceComponent: GardenWall { folder: w.path }
     }
 
     component Pic: Image {

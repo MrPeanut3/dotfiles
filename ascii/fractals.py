@@ -1042,6 +1042,12 @@ def render_live_preview(spec, tiles_small, cols=320, rows=90, cell=(6, 12), gain
     p = (complex(cx, cy) + q * np.exp(1j * theta)).astype(np.complex64)
     val, ins = world_value(spec, p)
     tex = np.round(np.clip(shade_world(val, ins, spec), 0, 1) * 255) / 255            # an 8-bit texture
+    return glyph_picture(tex, tiles_small, cols, rows, cell, gain)
+
+
+def glyph_picture(tex, tiles_small, cols, rows, cell, gain):
+    """ascii_live.frag: a texture of 2x2 texels per cell (rows*2, cols*2, 3) -> the screen of characters, uint8."""
+    cw, ch = cell
     c = tex.reshape(rows, 2, cols, 2, 3).mean(axis=(1, 3))                              # the bilinear sample between 4 texels
     lum = c.max(axis=2)
     ink = np.minimum(c * 1.2 + 0.06, 1.0)                                              # the TEXT carries the colour

@@ -1,0 +1,68 @@
+"""bin/hc-garden: settings are cleaned, atlases made, a monitor's garden written. Run: python test/test_garden.py"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "hc-garden"
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("hc_garden", str(SCRIPT))
+spec = importlib.util.spec_from_loader("hc_garden", loader)
+garden = importlib.util.module_from_spec(spec)
+loader.exec_module(garden)
+
+
+class Settings(unittest.TestCase):
+    def test_nonsense_falls_back_to_the_defaults(self):
+        self.assertEqual(garden.clean("no"), garden.DEFAULTS)
+        self.assertEqual(garden.clean({"colour": "red; rm", "cell": 5, "bloom": "fast", "wind": True, "winddir": 0, "rain": "wet"}), garden.DEFAULTS)
+
+    def test_values_are_kept_inside_their_limits(self):
+        got = garden.clean({"bloom": 1, "wind": 99, "colour": "#AABBCC", "cell": 8})
+        self.assertEqual((got["bloom"], got["wind"], got["colour"], got["cell"]), (3, 5, "#aabbcc", 8))
+
+    def test_weather_adds_up(self):
+        got = garden.clean({"wind": 2.5, "winddir": -1, "rain": 1, "fireflies": 2.5, "particles": 1})
+        self.assertEqual((got["wind"], got["winddir"], got["rain"], got["fireflies"], got["particles"]), (2.5, -1, 1, 2.5, 1))
+
+    def test_an_old_sway_setting_becomes_wind(self):
+        self.assertEqual(garden.clean({"sway": 0})["wind"], 0)
+        self.assertEqual(garden.clean({"sway": 2.5, "wind": 1})["wind"], 1)
+        self.assertNotIn("sway", garden.clean({"sway": 2.5}))
+
+    def test_every_flower_can_be_picked(self):
+        for flower in ("lily", "rose", "sunflower", "tulip"):
+            self.assertEqual(garden.clean({"flower": flower})["flower"], flower)
+
+    def test_an_unknown_flower_is_a_lily(self):
+        for odd in ("lavender", "../lily", 3, None):
+            self.assertEqual(garden.clean({"flower": odd})["flower"], "lily")
+
+    def test_every_flower_has_a_built_shader(self):
+        shaders = SCRIPT.parent.parent / "quickshell" / "shaders"
+        for flower in garden.FLOWERS:
+            self.assertTrue((shaders / f"{flower}.frag.qsb").is_file(), flower)
+
+    def test_atlas_tiles_are_whole(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            garden.STATE = Path(tmp)
+            garden.atlas()
+            for cw, ch in garden.CELLS.items():
+                w, h = Image.open(Path(tmp) / f"atlas-{cw}.png").size
+                self.assertEqual((w % (cw * 2), h), (0, ch * 2))
+
+    def test_a_bad_monitor_name_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = subprocess.run([sys.executable, str(SCRIPT), "set", "../x", "{}"], env={**os.environ, "XDG_STATE_HOME": tmp}, capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(list(Path(tmp).rglob("*")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

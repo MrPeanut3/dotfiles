@@ -21,7 +21,9 @@ Item {
     readonly property string rev: meta && meta.rev ? "?" + meta.rev : ""     // a rewritten picture pack must not come from the image cache
     // a live pack ("live": "fractal") has no picture: the fractal is computed on the GPU (see below); a baked one has glyphs.png + colours.png
     readonly property bool live: meta !== null && meta.live === "fractal"
-    readonly property bool ready: meta !== null && atlasImg.status === Image.Ready && (live || (glyphImg.status === Image.Ready && colourImg.status === Image.Ready))
+    // a deep zoom ("kind": "zoom") is a live pack whose depths all come from one baked map (deepzoom.py, shaders/zoom.frag)
+    readonly property bool dive: live && meta.kind === "zoom"
+    readonly property bool ready: meta !== null && atlasImg.status === Image.Ready && (dive ? mapImg.status === Image.Ready : live || (glyphImg.status === Image.Ready && colourImg.status === Image.Ready))
     opacity: ready && pack === applied ? 1 : 0
     visible: opacity > 0
     Behavior on opacity { NumberAnimation { duration: 450; easing.type: Easing.InOutQuad } }
@@ -40,6 +42,7 @@ Item {
         root.t0 = Date.now();
         root.frame = 0;
         root.mt = 0;
+        root.plunge = 0;
     }
     Component.onCompleted: { panX = view.x; panY = view.y; if (pack) swap(); }
 
@@ -55,6 +58,7 @@ Item {
     // cache: true, so both monitors showing the same pack decode its images once and share one GPU texture each
     Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/glyphs.png" + root.rev : "" }
     Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/colours.png" + root.rev : "" }
+    Image { id: mapImg;    visible: false; asynchronous: true; smooth: false; source: root.dive ? root.base + "/map.png" : "" }
     Image { id: atlasImg;  visible: false; asynchronous: true; smooth: true;  source: root.meta ? root.base + "/atlas.png" : "" }
 
     // ---- the view, smoothed ----
@@ -223,6 +227,7 @@ Item {
             const dt = Math.min(frameTime, 0.05);
             root.dived = (root.dived + dt / 45 * Effects.saverSpeed) % 1;
             root.turned += dt * 0.02;
+            if (root.dive) root.plunge += dt * 0.35 * Effects.saverSpeed;     // about x1.4 a second at normal speed
             root.mt += dt;
         }
     }
@@ -242,7 +247,25 @@ Item {
     readonly property int gcols: Math.ceil(width / cw)
     readonly property int grows: Math.ceil(height / ch)
     // Super+Shift+scroll zooms the fractal out (FractalZoom.level = ln of the factor), far beyond the desktop zoom
-    readonly property real liveSpan: !live ? 1 : saver ? meta.view[2] * Math.exp(-dived * octave)
+    // A deep zoom goes the other way too: Super+Shift+scroll up dives in (negative levels), `zoomGain` times as far per notch, down to the
+    // map's deepest span. The screen saver dives to the bottom and comes back up, for ever. The span is kept as a logarithm: the shader
+    // gets that, never the tiny number itself.
+    readonly property real zoomGain: 2.5
+    readonly property real lnHome: dive ? Math.log(meta.view[2]) : 0
+    readonly property real lnDeep: dive ? Math.log(meta.zoom.deep) : 0
+    readonly property real lnWide: dive ? Math.log(meta.zoom.wide) : 0
+    property real plunge: 0                   // the screen saver's way down and up, in e-folds travelled
+    function bounce(x, room) { const m = x % (2 * room); return m < room ? m : 2 * room - m; }
+    readonly property real lnSpan: !dive ? 0 : saver ? lnHome - bounce(plunge, lnHome - lnDeep)
+        : Math.max(lnDeep, Math.min(lnWide, lnHome + FractalZoom.levelOf(screenName) * zoomGain - Math.log(1 + (zoom - 1) * zoomK)))
+    onMetaChanged: if (!saver && screenName) {
+        if (meta && meta.kind === "zoom") FractalZoom.range(screenName, Math.log(meta.zoom.deep / meta.view[2]) / zoomGain, Math.log(meta.zoom.wide / meta.view[2]) / zoomGain);
+        else if (meta) FractalZoom.range(screenName, 0, FractalZoom.max);
+    }
+    // panning only nudges a deep zoom: at most `leash` screen heights off the target, so there is always something to dive into
+    readonly property real leash: 0.35
+    function nudge(pan) { return saver ? 0 : leash * Math.tanh(pan * par / Math.max(1, grows * ch) / leash); }
+    readonly property real liveSpan: !live ? 1 : dive ? Math.exp(lnSpan) : saver ? meta.view[2] * Math.exp(-dived * octave)
         : meta.view[2] * Math.exp(FractalZoom.levelOf(screenName)) / (1 + (zoom - 1) * zoomK)
     readonly property real unitsPerPx: live ? par * liveSpan / Math.max(1, grows * ch) : 0      // fractal units the picture moves per pixel of pan
     readonly property real ux: saver ? 0 : panX * unitsPerPx
@@ -253,6 +276,7 @@ Item {
     // endless world of cells (see fractal.frag), so every place has a fractal in it.
     readonly property var eff: live ? effective() : ({ centre: [0, 0], c: [0, 0] })
     function effective() {
+        if (meta.kind === "zoom") return { centre: [0, 0], c: [0, 0] };
         const P = meta.params, v = meta.view;
         // the pan moves the picture along the SCREEN's axes, whatever angle the view is turned by
         const th = v[3], dx = ux * Math.cos(th) - uy * Math.sin(th), dy = ux * Math.sin(th) + uy * Math.cos(th);
@@ -281,12 +305,12 @@ Item {
     // the pack's five colours (manifest `palette`: ground, shadow, the picked colour, light, pale)
     function pal(i) { return live && meta.palette ? meta.palette[i] : "#000000"; }
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
-    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6, newton: 7, mandelbrot: 8, multibrot: 8 })[meta.kind] : 0
+    readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6, newton: 7, mandelbrot: 8, multibrot: 8, zoom: 0 })[meta.kind] : 0
 
     ShaderEffect {
         id: fractalGen
         width: root.gcols * 2; height: root.grows * 2
-        visible: root.live
+        visible: root.live && !root.dive
         property vector2d centre: Qt.vector2d(root.eff.centre[0] + root.driftX * root.liveSpan, root.eff.centre[1] + root.driftY * root.liveSpan)
         property vector2d cpar: Qt.vector2d(root.eff.c[0], root.eff.c[1])
         property real span: root.liveSpan * root.breathe
@@ -301,8 +325,8 @@ Item {
         property real maxit: root.live && meta.params.maxit ? meta.params.maxit : 60
         property real power: root.live && (meta.params.power || meta.params.n) ? (meta.params.power || meta.params.n) : 2
         property real scale: root.live && meta.params.scale ? meta.params.scale : 1
-        property real bands: root.live ? meta.bands : 1
-        property real phase: root.live ? meta.phase + root.flow : 0
+        property real bands: root.live && meta.bands ? meta.bands : 1
+        property real phase: root.live ? (meta.phase || 0) + root.flow : 0
         property real gamma: root.live && meta.gamma ? meta.gamma : 2.2
         property color c0: root.pal(0)
         property color c1: root.pal(1)
@@ -315,9 +339,29 @@ Item {
         // a random formula ships its own shader (compiled into the pack); the families share fractal.frag
         fragmentShader: root.live && meta.shader ? root.base + "/" + meta.shader : Qt.resolvedUrl("shaders/fractal.frag.qsb")
     }
+    ShaderEffect {
+        id: zoomGen
+        width: root.gcols * 2; height: root.grows * 2
+        visible: root.dive
+        property variant map: mapImg
+        property vector2d mapSize: Qt.vector2d(root.dive ? root.meta.zoom.width : 1, root.dive ? root.meta.zoom.rows : 1)
+        property vector2d offset: Qt.vector2d(root.nudge(root.panX) + root.driftX, root.nudge(root.panY) + root.driftY)
+        property real lnSpan: root.lnSpan + Math.log(root.breathe)
+        property real lnR0: root.dive ? Math.log(root.meta.zoom.r0) : 0
+        property real vmax: root.dive ? root.meta.zoom.vmax : 8
+        property real theta: root.rock
+        property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
+        property real phase: root.flow * 0.3
+        property color c0: root.pal(0)
+        property color c1: root.pal(1)
+        property color c2: root.pal(2)
+        property color c3: root.pal(3)
+        property color c4: root.pal(4)
+        fragmentShader: Qt.resolvedUrl("shaders/zoom.frag.qsb")
+    }
     ShaderEffectSource {
         id: fractalTex
-        sourceItem: fractalGen
+        sourceItem: root.dive ? zoomGen : fractalGen
         textureSize: Qt.size(fractalGen.width, fractalGen.height)
         live: root.live
         hideSource: true

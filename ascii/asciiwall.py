@@ -3,6 +3,7 @@
 
     python asciiwall.py make <image|gif> [-o name.asciiwall] [--style match|ramp|halftone]
     python asciiwall.py fractal --color '#3aa0ff' [--seed N] [--kind deep|julia|...]   a random endless fractal in one colour
+    python asciiwall.py fractal --color "#f98e09" --zoom                              a deep zoom (deepzoom.py; --kind picks the family)
 
 A pack is a folder:
     manifest.json   size, style, parallax, frame rate ...
@@ -224,6 +225,8 @@ def fractal_pack(args):
     import tempfile
     import fractals
     rgb = fractals.hex_rgb(args.color)
+    if args.zoom:
+        return zoom_pack(args, rgb)
     if args.live:
         return live_pack(args, rgb)
     img, kind, seed = fractals.make_picture(rgb, args.seed, args.kind)
@@ -305,6 +308,8 @@ def repaint_cells(pack, m, pal):
 def redo_preview(pack, m):
     """preview.png and source.png of a live pack, drawn by the same pipeline as the shell (see fractals.render_live_preview)."""
     import fractals
+    if m["kind"] == "zoom":
+        return zoom_preview(pack, m)
     atlas = np.asarray(Image.open(pack / "atlas.png"))
     tw = m["tile"][0]
     tiles = [atlas[:, i * tw:(i + 1) * tw] for i in range(m["glyphs"])]
@@ -329,8 +334,8 @@ def upgrade_live(pack):
         print(f"{pack}: no manifest")
         return 1
     m = json.loads(mf.read_text())
-    if m.get("live") != "fractal":
-        print(f"{pack}: not a live pack")
+    if m.get("live") != "fractal" or m.get("kind") == "zoom":
+        print(f"{pack}: not a live pack that needs it")
         return 0
     if m.get("live_version", 0) >= LIVE_VERSION:
         print(f"{pack}: already up to date")
@@ -428,6 +433,56 @@ def live_pack(args, rgb):
     return 0
 
 
+def save_previews(pack, shot):
+    Image.fromarray(shot).save(pack / "preview.png")
+    thumb = Image.fromarray(shot)
+    thumb.thumbnail((960, 960))
+    thumb.save(pack / "source.png")
+
+
+def zoom_preview(pack, m):
+    """A deep zoom at home as the shell draws it (zoom.frag's map lookup, then ascii_live.frag's glyphs)."""
+    import deepzoom
+    import fractals
+    data = np.asarray(Image.open(pack / "map.png"))
+    pal = [fractals.hex_rgb(c) for c in m["palette"]]
+    cols, rows, (cw, ch) = 320, 90, m["cell"]
+    v, u = np.mgrid[0:rows * 2, 0:cols * 2]
+    q = ((u + 0.5) / (cols * 2) - 0.5) * (cols * cw) / (rows * ch) + 1j * ((v + 0.5) / (rows * 2) - 0.5)
+    atlas = np.asarray(Image.open(pack / "atlas.png"))
+    tw = m["tile"][0]
+    tiles = np.stack([atlas[:, i * tw:(i + 1) * tw].astype(float).reshape(ch, 2, cw, 2).mean(axis=(1, 3)) for i in range(m["glyphs"])])
+    tex = np.round(np.clip(deepzoom.sample(data, q, np.log(m["view"][2]), pal), 0, 1) * 255) / 255
+    save_previews(pack, fractals.glyph_picture(tex, tiles, cols, rows, (cw, ch), m.get("gain", LIVE_GAIN)))
+
+
+def zoom_pack(args, rgb):
+    """A deep zoom pack: the whole dive baked into map.png (see deepzoom.py); the shell scrolls into it (Super+Shift+scroll)."""
+    import deepzoom
+    import fractals
+    seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(1, 10 ** 6))
+    tag = args.color.strip().lstrip("#").lower()
+    out = Path(args.output or f"zoom-{tag}-{seed}.asciiwall")
+    try:
+        meta, data = deepzoom.any_spec(seed, args.kind)
+    except (ValueError, RuntimeError) as e:
+        sys.exit(str(e))
+    out.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(data, "L").save(out / "map.png")
+    cw, ch = 6, 12
+    tiles = list(font_glyphs(list(SYMBOLS), cw, ch, find_font("JetBrains Mono")))
+    tiles.sort(key=lambda t: float(t.mean()))                          # dark to light: the shader maps brightness to the index
+    Image.fromarray(np.hstack(tiles), "L").save(out / "atlas.png", optimize=True)
+    harmony = 0                                                        # "drift": shadows turn toward purple, as in the zoom videos (Colours > Shuffle changes it)
+    manifest = {"format": 1, "name": out.stem, "live": "fractal", "cell": [cw, ch], "glyphs": len(tiles), "tile": [cw * BIG, ch * BIG],
+                "frames": 1, "fps": 0.0, "gain": LIVE_GAIN, "parallax": 0.3, "background": "#000000", "colour": fractals.hexs(rgb),
+                "harmony": harmony, "palette": [fractals.hexs(c) for c in fractals.make_palette(rgb, harmony)], **meta}
+    zoom_preview(out, manifest)
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"deep zoom: {meta['fractal']}, seed {seed}, down to {meta['zoom']['deep']:.0e}")
+    return 0
+
+
 def seamless_pack(pack):
     mf = pack / "manifest.json"
     m = json.loads(mf.read_text())
@@ -474,6 +529,7 @@ def main(argv=None):
     fr.add_argument("--seed", type=int, help="same colour + seed = same picture")
     fr.add_argument("--kind", choices=__import__("fractals").FAMILIES, help="default: random")
     fr.add_argument("--live", action="store_true", help="a live pack: the renderer computes the fractal on the GPU and the pan moves through it for ever (julia, juliapow, newtonsin, kali, flow, smoke)")
+    fr.add_argument("--zoom", action="store_true", help="a deep zoom: Super+Shift+scroll dives into the fractal (computed once, seconds to minutes); --kind picks the family (not flow, smoke, kali)")
     fr.add_argument("-o", "--output", help="pack folder (default: fractal-<colour>-<seed>.asciiwall here)")
     up = sub.add_parser("upgrade", help="bring a live fractal pack made earlier up to date (new shader, endless world, zoom-out)")
     up.add_argument("pack", nargs="+")

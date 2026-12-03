@@ -7,7 +7,7 @@ import Quickshell.Hyprland
 // How far the live fractal wallpaper is zoomed out (Super+Shift+scroll), SEPARATELY for each monitor: a notch zooms the monitor that
 // has the focus (the one under the mouse). A level is the natural log of the view's span: 0 = as made, each notch adds `step`; the
 // renderer blends octaves of the world, so there is no limit where it turns to static (cap 20: about 5*10^8). It stays until you zoom
-// back in (scroll the other way) or reset (Super+Shift+0).
+// back in (scroll the other way) or reset (Super+Shift+0). A deep zoom wallpaper also goes below 0: scrolling in dives (see range()).
 //
 // Smooth, in two parts:
 //  - Motion: each level follows its target as a critically damped spring, integrated exactly every frame, so the speed never jumps
@@ -25,11 +25,19 @@ Singleton {
 
     function levelOf(name) { return levels[name] || 0; }
     function focused() { return Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""; }
-    function at(name) { if (!state[name]) state[name] = { target: 0, level: 0, vel: 0 }; return state[name]; }
+    function at(name) { if (!state[name]) state[name] = { target: 0, level: 0, vel: 0, lo: 0, hi: max }; return state[name]; }
+    // how far this monitor's wallpaper can be zoomed: 0 .. max, except a deep zoom, which goes in (negative) as well
+    function range(name, lo, hi) {
+        const s = at(name);
+        s.lo = lo; s.hi = hi;
+        s.target = Math.max(lo, Math.min(hi, s.target));
+        s.level = Math.max(lo, Math.min(hi, s.level));
+        publish();
+    }
     function move(what, name) {
         const s = at(name || focused());
-        if (what === "out") s.target = Math.min(max, s.target + step);
-        else if (what === "in") s.target = Math.max(0, s.target - step);
+        if (what === "out") s.target = Math.min(s.hi, s.target + step);
+        else if (what === "in") s.target = Math.max(s.lo, s.target - step);
         else if (what === "reset") s.target = 0;
         else return;
         moving = true;
@@ -53,7 +61,7 @@ Singleton {
                 const x = s.level - s.target, t = s.vel + w * x;
                 let nx = (x + t * dt) * e, nv = (s.vel - w * t * dt) * e;
                 if (Math.abs(nx) < 0.0003 && Math.abs(nv) < 0.0003) { nx = 0; nv = 0; } else busy = true;
-                s.level = Math.max(0, s.target + nx);
+                s.level = Math.max(s.lo, Math.min(s.hi, s.target + nx));
                 s.vel = nv;
             }
             root.publish();
