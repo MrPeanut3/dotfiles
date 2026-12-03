@@ -9,9 +9,12 @@ qt6-wayland
 qt5-wayland
 qt6-svg
 qt6-imageformats
+qt6-multimedia
+qt6-multimedia-ffmpeg
 polkit
 
 # what the shell runs
+ffmpeg
 grim
 slurp
 wl-clipboard

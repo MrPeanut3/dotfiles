@@ -8,6 +8,7 @@ import Quickshell
 Item {
     id: root
     property var settings: null
+    property bool frozen: false        // fully open and still: thumbnails
     readonly property bool ok: settings !== null && atlas.status === Image.Ready
     function of(key, fallback) { return settings && settings[key] !== undefined ? settings[key] : fallback; }
 
@@ -37,13 +38,13 @@ Item {
     readonly property real period: bloom + hold + fade
     readonly property real inCycle: finite ? now % period : now
     // the shader's bloom runs 0.8 .. 13 whatever the chosen speed; afterwards the age only has to stay large
-    readonly property real age: 0.8 + inCycle * 12.2 / bloom
+    readonly property real age: frozen ? 15 : 0.8 + inCycle * 12.2 / bloom
     readonly property bool settled: !finite && wind === 0 && particles === 0 && rain === 0 && fireflies === 0 && age > 14
     onBloomChanged: replay()
     onHoldChanged: replay()
 
     Timer {
-        running: root.ok && !root.settled && root.visible; repeat: true; interval: 33
+        running: root.ok && !root.frozen && !root.settled && root.visible; repeat: true; interval: 33
         onTriggered: {
             root.now = (Date.now() - root.t0) / 1000;
             if (root.finite) root.round = Math.floor(root.now / root.period);
@@ -66,7 +67,7 @@ Item {
         property real blow: root.blow
         property real rain: root.rain
         property real flies: root.fireflies
-        property real scatter: root.finite ? Math.max(0, Math.min(1, (root.inCycle - root.bloom - root.hold) / root.fade)) : 0
+        property real scatter: root.finite && !root.frozen ? Math.max(0, Math.min(1, (root.inCycle - root.bloom - root.hold) / root.fade)) : 0
         fragmentShader: Qt.resolvedUrl("shaders/" + root.flower + ".frag.qsb")
     }
     ShaderEffectSource { id: tex; sourceItem: gen; textureSize: Qt.size(gen.width, gen.height); hideSource: true; smooth: true; visible: false }

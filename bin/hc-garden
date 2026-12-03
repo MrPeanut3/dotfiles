@@ -3,6 +3,7 @@
 
     hc-garden atlas                    make the glyph atlases (one per character size), print their folder
     hc-garden set <monitor> <json>     save that monitor's garden settings and make it its wallpaper
+    hc-garden save <json> [<folder>]   keep a garden as a wallpaper in <wallpaper folder>/Garden/ (or rewrite that one); prints the folder
 
 A monitor's garden is a folder <state>/garden/<monitor>.garden with settings.json (the shell watches it) and source.png
 (what the desktop colours are made from). Needs python-pillow and python-numpy.
@@ -16,6 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "hyprland-config" / "garden"
+WALLS = Path(os.environ.get("HC_WALLPAPER_DIR") or Path.home() / "Pictures" / "Wallpapers")
 FLOWERS = ("lily", "rose", "sunflower", "tulip")  # each has quickshell/shaders/<name>.frag
 CELLS = {4: 8, 6: 12, 8: 16}                      # character width: height
 DEFAULTS = {"flower": "lily", "colour": "#e8508a", "bloom": 13, "hold": 0, "wind": 1.0, "winddir": 1, "rain": 0.0, "fireflies": 0.0, "particles": 1.0, "cell": 4, "seed": 3}
@@ -93,11 +95,43 @@ def set_garden(monitor, text):
     subprocess.run([str(REPO / "bin" / "hc-wallpaper"), monitor, str(folder)], check=True)
 
 
+def write_garden(folder, settings):
+    folder.mkdir(parents=True, exist_ok=True)
+    source_image(settings["colour"], folder / "source.png")
+    tmp = folder / "settings.json.tmp"
+    tmp.write_text(json.dumps(settings) + "\n")
+    tmp.replace(folder / "settings.json")
+
+
+def save_garden(text, folder=None):
+    try:
+        settings = clean(json.loads(text))
+    except ValueError:
+        sys.exit("settings are not JSON")
+    atlas()
+    home = WALLS / "Garden"
+    if folder:
+        out = Path(folder).resolve()
+        if not (out.name.endswith(".garden") and (out / "settings.json").is_file() and WALLS.resolve() in out.parents):
+            sys.exit(f"not a saved garden: {folder}")
+    else:
+        stem = f"{settings['flower']}-{settings['colour'][1:]}-{int(settings['seed'])}"
+        out, n = home / (stem + ".garden"), 2
+        while out.exists():
+            out, n = home / f"{stem}-{n}.garden", n + 1
+    write_garden(out, settings)
+    if folder:                                                  # the desktop's colours may come from it
+        subprocess.run([str(REPO / "bin" / "hc-wallpaper"), "--recolour"], capture_output=True)
+    print(out)
+
+
 def main(argv):
     if argv == ["atlas"]:
         print(atlas())
     elif len(argv) == 3 and argv[0] == "set":
         set_garden(argv[1], argv[2])
+    elif len(argv) in (2, 3) and argv[0] == "save":
+        save_garden(*argv[1:])
     else:
         sys.exit(__doc__)
 

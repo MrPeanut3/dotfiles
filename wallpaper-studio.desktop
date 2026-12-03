@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Studio
+Comment=Pick, mark and manage wallpapers
+Exec=qs -c hyprland-config ipc call shell studio
+Icon=preferences-desktop-wallpaper
+Categories=Settings;DesktopSettings;

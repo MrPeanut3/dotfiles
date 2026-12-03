@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""The wallpaper library behind Wallpaper Studio and the quick access menu (Super+W).
+
+    hc-library list                       every wallpaper as JSON: path, name, kind, tags, colours, thumb, quick
+    hc-library quick <path> on|off        put a wallpaper in quick access, or take it out
+    hc-library set <path> <group> <json>  change settings: group view, colours or ascii (see DEFAULTS); only the given keys
+    hc-library ascii <path>               make the ASCII version of an image with its settings (flip and rotation included)
+    hc-library atlas <cell>               the glyphs for ASCII drawn live over a video (cell like 6x12); prints "<atlas.png> <glyphs>"
+
+The picture files are never changed: settings live beside the marks, ASCII versions in ~/.local/share/hyprland-config/ascii-variants/.
+
+Wallpapers: images, videos, saved gardens and .asciiwall packs in ~/Pictures/Wallpapers ($HC_WALLPAPER_DIR). Tags: `ascii` (a pack), `live` (a pack that moves:
+computed live or animated), `normal` (neither). `colours`: the strong hues of the picture, or `grey`.
+Marks are kept in ~/.config/hyprland-config/wallpapers/library.json; colours are cached in ~/.cache/hyprland-config/library.json.
+"""
+import colorsys
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+HOME = Path.home()
+IMAGES = (".png", ".jpg", ".jpeg", ".webp")
+VIDEOS = (".mp4", ".webm", ".mkv", ".mov")
+# name -> where its hues begin (degrees); red wraps round
+HUES = [("red", 0), ("orange", 18), ("yellow", 45), ("green", 70), ("teal", 160), ("blue", 200), ("purple", 255), ("pink", 300), ("red", 342)]
+CACHE_VERSION = 4
+# every setting a wallpaper can have: default and what is allowed (a list of choices, or lowest and highest). Keep Looks.qml the same.
+DEFAULTS = {
+    "view": {"mode": "fill", "x": 0.0, "y": 0.0, "zoom": 1.0, "flipH": False, "flipV": False, "rotate": 0, "blur": 0.0, "dim": 0.0, "sat": 1.0},
+    "colours": {"accent": "", "base": "auto"},
+    "ascii": {"on": False, "cell": "6x12", "style": "match", "gain": 1.7, "parallax": 0.12, "pack": ""},
+    "play": {"rate": 1.0, "mute": True},                               # videos
+}
+ALLOWED = {
+    "mode": ["fill", "fit", "stretch", "center", "tile"], "x": (-1, 1), "y": (-1, 1), "zoom": (1, 4), "rotate": [0, 90, 180, 270],
+    "blur": (0, 1), "dim": (0, 0.9), "sat": (0, 2), "base": ["auto", "dark", "light"], "cell": ["4x8", "6x12", "8x16", "12x24"],
+    "style": ["match", "ramp", "symbols", "halftone"], "rate": (0.25, 3), "gain": (0.5, 3), "parallax": (0, 0.6),
+}
+
+
+def wall_dir():
+    return Path(os.environ.get("HC_WALLPAPER_DIR") or HOME / "Pictures" / "Wallpapers")
+
+
+def marks_file():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "hyprland-config" / "wallpapers" / "library.json"
+
+
+def variants_dir():
+    return Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share") / "hyprland-config" / "ascii-variants"
+
+
+def cache_file():
+    return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "hyprland-config" / "library.json"
+
+
+def read(path):
+    try:
+        got = json.loads(path.read_text())
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def find(root):
+    """Images and packs, two folders deep; a pack is not looked into."""
+    out = []
+
+    def walk(folder, depth):
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            return
+        for p in entries:
+            if p.name.startswith("."):
+                continue
+            if p.is_dir():
+                if p.name.endswith(".asciiwall"):
+                    if (p / "manifest.json").is_file():
+                        out.append(p)
+                elif p.name.endswith(".garden"):
+                    if (p / "settings.json").is_file():
+                        out.append(p)
+                elif depth < 1:
+                    walk(p, depth + 1)
+            elif p.suffix.lower() in IMAGES + VIDEOS and p.is_file():
+                out.append(p)
+
+    walk(root, 0)
+    return out
+
+
+def tags(path):
+    if path.suffix == ".garden":
+        return ["live"]
+    if path.suffix.lower() in VIDEOS:
+        return ["live"]
+    if path.suffix != ".asciiwall":
+        return ["normal"]
+    m = read(path / "manifest.json")
+    moves = bool(m.get("live")) or int(m.get("frames", 1) or 1) > 1
+    return ["ascii", "live"] if moves else ["ascii"]
+
+
+def kind(path):
+    """`fractal`: a generated one (the Studio's Fractals page); `wallpaper`: everything else, converted images too (the Normal page)."""
+    if path.suffix == ".garden":
+        return "garden"
+    if path.suffix != ".asciiwall":
+        return "wallpaper"
+    m = read(path / "manifest.json")
+    return "fractal" if m.get("live") == "fractal" or m.get("fractal") or path.name.startswith("fractal-") else "wallpaper"
+
+
+def video_frame(path):
+    """A still of a video (one second in, or its first frame), cached."""
+    st = path.stat()
+    key = hashlib.sha1(f"{path.resolve()} {st.st_mtime_ns} {st.st_size}".encode()).hexdigest()[:16]
+    out = cache_file().parent / "video-thumbs" / (key + ".jpg")
+    if out.is_file():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for at in ("1", "0"):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", at, "-i", str(path), "-frames:v", "1", "-vf", "scale=960:-2", str(out)], capture_output=True, timeout=60)
+        if out.is_file():
+            return out
+    raise OSError(f"no picture in {path}")
+
+
+def atlas(cell):
+    """Symbols sorted dark to light, drawn twice the cell size: what ascii_live.frag draws a video with."""
+    if cell not in ALLOWED["cell"]:
+        raise ValueError(f"no such cell size: {cell}")
+    sys.path.insert(0, str(converter().parent))
+    import asciiwall
+    import numpy as np
+    out = cache_file().parent / f"video-atlas-{cell}.png"
+    if not out.is_file():
+        cw, ch = (int(n) for n in cell.split("x"))
+        tiles = sorted(asciiwall.font_glyphs(list(asciiwall.SYMBOLS), cw, ch, asciiwall.find_font("JetBrains Mono")), key=lambda t: float(t.mean()))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.hstack(tiles), "L").save(out)
+    return out, len(asciiwall.SYMBOLS)
+
+
+def hue_name(degrees):
+    name = HUES[0][0]
+    for n, start in HUES:
+        if degrees >= start:
+            name = n
+    return name
+
+
+def colours(picture):
+    """The strong hues of a picture, most common first (at most 3); ['grey'] when it has next to no colour."""
+    with Image.open(picture) as img:
+        img = img.convert("RGB")
+        img.thumbnail((64, 64))
+        data = img.tobytes()
+    seen, lit, count = 0, 0, {}
+    for i in range(0, len(data), 3):
+        h, s, v = colorsys.rgb_to_hsv(data[i] / 255, data[i + 1] / 255, data[i + 2] / 255)
+        if v < 0.12:                                    # the black round an ASCII picture is no colour of it
+            continue
+        lit += 1
+        if s > 0.25 and v > 0.2:
+            seen += 1
+            n = hue_name(h * 360)
+            count[n] = count.get(n, 0) + 1
+    if not lit or seen < lit * 0.1:
+        return ["grey"]
+    best = sorted(count, key=count.get, reverse=True)
+    return [n for n in best if count[n] >= seen * 0.15][:3]
+
+
+def settings(entry):
+    """One wallpaper's settings, every key present."""
+    return {group: {**keys, **{k: v for k, v in entry.get(group, {}).items() if k in keys}} for group, keys in DEFAULTS.items()}
+
+
+def clean(key, value, default):
+    """The value as it may be stored; ValueError when it can't be."""
+    if key == "accent":
+        v = str(value).lower()
+        if v and not (len(v) == 7 and v[0] == "#" and all(c in "0123456789abcdef" for c in v[1:])):
+            raise ValueError(f"not a colour: {value}")
+        return v
+    if isinstance(default, bool):
+        return bool(value)
+    rule = ALLOWED[key]
+    if isinstance(rule, list):
+        if value not in rule:
+            raise ValueError(f"{key} can't be {value}")
+        return value
+    return max(rule[0], min(rule[1], float(value)))
+
+
+def change(path, group, values):
+    path = str(Path(path).resolve())
+    if group not in DEFAULTS:
+        raise ValueError(f"no such group: {group}")
+    new = {}
+    for k, v in values.items():
+        if k not in DEFAULTS[group] or k == "pack":
+            raise ValueError(f"no such setting: {group}.{k}")
+        new[k] = clean(k, v, DEFAULTS[group][k])
+    marks = read(marks_file())
+    entry = marks.setdefault(path, {})
+    entry.setdefault(group, {}).update(new)
+    write(marks_file(), marks)
+    if group == "ascii" and new.keys() & {"gain", "parallax"}:
+        retune(settings(entry)["ascii"])
+
+
+def retune(a):
+    """Brightness and movement are only numbers in the pack: no new conversion; the shell watches the manifest."""
+    mf = Path(a["pack"]) / "manifest.json" if a["pack"] else None
+    if mf and mf.is_file():
+        m = read(mf)
+        m.update(gain=a["gain"], parallax=a["parallax"], rev=m.get("rev", 0) + 1)
+        write(mf, m)
+
+
+def converter():
+    own = Path(__file__).resolve().parent.parent / "ascii" / "asciiwall.py"
+    return Path(os.environ.get("HC_ASCIIWALL") or own)
+
+
+def screen_width():
+    """The widest monitor, in the pixels the shell draws in (1920 when Hyprland can't be asked)."""
+    try:
+        got = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=5).stdout)
+        return int(max((m["height"] if m.get("transform", 0) % 2 else m["width"]) / m.get("scale", 1) for m in got))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return 1920
+
+
+def make_ascii(path):
+    source = Path(path).resolve()
+    if source.suffix.lower() in VIDEOS:
+        raise ValueError("a video's ASCII is drawn live: nothing to convert")
+    s = settings(read(marks_file()).get(str(source), {}))
+    a, v = s["ascii"], s["view"]
+    out = variants_dir() / (hashlib.sha1(str(source).encode()).hexdigest()[:16] + ".asciiwall")
+    old = read(out / "manifest.json").get("rev", 0)
+    cw, ch = (int(n) for n in a["cell"].split("x"))
+    with tempfile.TemporaryDirectory() as tmp:
+        src = source
+        if v["flipH"] or v["flipV"] or v["rotate"]:
+            with Image.open(source) as img:
+                img = img.convert("RGB")
+                if v["rotate"]:
+                    img = img.rotate(-v["rotate"], expand=True)
+                if v["flipH"]:
+                    img = ImageOps.mirror(img)
+                if v["flipV"]:
+                    img = ImageOps.flip(img)
+                src = Path(tmp) / (source.stem + ".png")
+                img.save(src)
+        style = "ramp" if source.suffix.lower() == ".gif" else a["style"]
+        r = subprocess.run([sys.executable, str(converter()), "make", str(src), "-o", str(out), "--style", style, "--cell", str(cw), str(ch),
+                            "--framed", "--cols", str(round(screen_width() * 1.05 / cw)), "--gain", str(a["gain"])], capture_output=True, text=True)
+        if r.returncode:
+            raise ValueError("the conversion failed: " + (r.stderr.strip().split("\n")[-1] if r.stderr.strip() else "unknown error"))
+    m = read(out / "manifest.json")
+    m.update(parallax=a["parallax"], rev=max(old + 1, int(time.time())))
+    write(out / "manifest.json", m)
+    marks = read(marks_file())
+    marks.setdefault(str(source), {}).setdefault("ascii", {})["pack"] = str(out)
+    write(marks_file(), marks)
+    return out
+
+
+def listing():
+    marks, cache, fresh = read(marks_file()), read(cache_file()), {}
+    out = []
+    for p in find(wall_dir()):
+        pack = p.suffix == ".asciiwall"
+        thumb = p / "preview.png" if pack else p
+        if p.suffix == ".garden":                       # its picture is taken by the Studio when it saves
+            thumb = p / "preview.png" if (p / "preview.png").is_file() else p / "source.png"
+        video = p.suffix.lower() in VIDEOS
+        if video:
+            try:
+                thumb = video_frame(p)
+            except (OSError, subprocess.SubprocessError):         # a broken video is left out
+                continue
+        extra = p / ("manifest.json" if pack else "settings.json")
+        try:
+            stamp = [CACHE_VERSION, thumb.stat().st_mtime_ns, extra.stat().st_mtime_ns if p.is_dir() else 0]
+        except OSError:
+            continue
+        entry = cache.get(str(p))
+        if not entry or entry.get("stamp") != stamp:
+            try:
+                entry = {"stamp": stamp, "kind": kind(p), "tags": tags(p), "colours": colours(thumb)}
+            except (OSError, ValueError):               # a broken picture is left out, not fatal
+                continue
+        fresh[str(p)] = entry
+        full = str(p.resolve())
+        mine = marks.get(full, {})
+        a = settings(mine)["ascii"]
+        shown_tags, shown_thumb, shown_stamp = entry["tags"], thumb, stamp[1]
+        if video and a["on"]:                                   # drawn live: nothing is converted
+            shown_tags = ["ascii", "live"]
+        elif not pack and a["on"] and a["pack"] and (Path(a["pack"]) / "preview.png").is_file():       # an image turned into ASCII
+            shown_tags, shown_thumb = ["ascii"], Path(a["pack"]) / "preview.png"
+            shown_stamp = shown_thumb.stat().st_mtime_ns
+        out.append({"path": full, "name": p.stem, "kind": entry["kind"], "tags": shown_tags, "colours": entry["colours"], "thumb": str(shown_thumb),
+                    "stamp": shown_stamp, "quick": bool(mine.get("quick"))})
+    if fresh != cache:
+        write(cache_file(), fresh)
+    return out
+
+
+def quick(path, on):
+    path = str(Path(path).resolve())
+    marks = read(marks_file())
+    entry = marks.get(path, {})
+    if on:
+        entry["quick"] = True
+    else:
+        entry.pop("quick", None)
+    if entry:
+        marks[path] = entry
+    else:
+        marks.pop(path, None)
+    write(marks_file(), marks)
+
+
+def main(argv):
+    if argv == ["list"]:
+        print(json.dumps(listing()))
+        return 0
+    if len(argv) == 3 and argv[0] == "quick" and argv[2] in ("on", "off"):
+        if argv[2] == "on" and not Path(argv[1]).exists():
+            print(f"no such wallpaper: {argv[1]}", file=sys.stderr)
+            return 1
+        quick(argv[1], argv[2] == "on")
+        return 0
+    try:
+        if len(argv) == 4 and argv[0] == "set":
+            change(argv[1], argv[2], json.loads(argv[3]))
+            return 0
+        if len(argv) == 2 and argv[0] == "atlas":
+            print(*atlas(argv[1]))
+            return 0
+        if len(argv) == 2 and argv[0] == "ascii":
+            print(make_ascii(argv[1]))
+            return 0
+    except (ValueError, OSError, TypeError, AttributeError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    print("usage: hc-library list | quick <path> on|off | set <path> <group> <json> | ascii <path> | atlas <cell>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

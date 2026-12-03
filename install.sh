@@ -29,6 +29,11 @@ links=(
     "$repo/bin/hc-palette|$HOME/.local/bin/hc-palette"
     "$repo/bin/hc-ascii|$HOME/.local/bin/hc-ascii"
     "$repo/bin/hc-garden|$HOME/.local/bin/hc-garden"
+    "$repo/bin/hc-library|$HOME/.local/bin/hc-library"
+    "$repo/bin/hc-fractal|$HOME/.local/bin/hc-fractal"
+    "$repo/bin/hc-orbit|$HOME/.local/bin/hc-orbit"
+    # Wallpaper Studio in the launcher
+    "$repo/wallpaper-studio.desktop|${XDG_DATA_HOME:-$HOME/.local/share}/applications/wallpaper-studio.desktop"
     # GTK 4 / libadwaita apps (Nautilus): bin/palette.py writes the stylesheet (wallpaper colours + gtk/gtk.css)
     "${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config/gtk.css|$cfg/gtk-4.0/gtk.css"
     "${terminal[@]}"

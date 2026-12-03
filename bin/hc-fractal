@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""The fractal generator behind Wallpaper Studio's Fractals page.
+
+    hc-fractal variants <#colour> [--zoom | --picture] [--kind K] [--count 6] [--keep a,b]
+                                    new candidates in a cache folder (cleared first, except --keep: the ticked ones); prints "variant <pack>" as each is ready.
+                                    Deep zooms are rough drafts here: only the one that is kept gets computed fully.
+    hc-fractal palettes <#colour>   the palettes round a colour, as JSON
+    hc-fractal keep <variant> [--palette c0,c1,c2,c3,c4]
+                                    finish it, give it the palette, move it to <wallpaper folder>/ASCII/; prints "done <pack>"
+    hc-fractal paint <pack> --palette c0,...,c4      new colours for a fractal that is already a wallpaper
+"""
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+HOME = Path.home()
+NO_DEPTH = ("kali", "flow", "smoke")
+KINDS = ("formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin") + NO_DEPTH
+
+
+def converter():
+    own = Path(__file__).resolve().parent.parent / "ascii" / "asciiwall.py"
+    return str(Path(os.environ.get("HC_ASCIIWALL") or own))
+
+
+def staging():
+    return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "hyprland-config" / "fractal-variants"
+
+
+def walls():
+    return Path(os.environ.get("HC_WALLPAPER_DIR") or HOME / "Pictures" / "Wallpapers")
+
+
+def run(*args):
+    # (passive: threads of side-by-side bakes that wait must not spin on the cores the others need)
+    r = subprocess.run([sys.executable, converter(), *args], capture_output=True, text=True, env={**os.environ, "OMP_WAIT_POLICY": "passive"})
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip().split("\n")[-1] if r.stderr.strip() else "the generator failed")
+    return r.stdout
+
+
+def clear(keep=""):
+    """Empty the cache folder, leaving the variants named in `keep` (comma separated)."""
+    wanted = {Path(p).resolve() for p in keep.split(",") if p}
+    staging().mkdir(parents=True, exist_ok=True)
+    for p in staging().iterdir():
+        if p.resolve() not in wanted:
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink()
+
+
+def variants(colour, zoom=False, picture=False, kind="", count=6, keep=""):
+    clear(keep)
+    tag = colour.lstrip("#").lower()
+    prefix = "zoom" if zoom else "fractal" if picture else "live"
+
+    def one(seed):
+        out = staging() / f"{prefix}-{tag}-{seed}.asciiwall"
+        args = ["fractal", "--color", "#" + tag, "--seed", str(seed), "-o", str(out)]
+        args += ["--zoom", "--draft"] if zoom else [] if picture else ["--live"]
+        if kind and not (zoom and kind == "formula"):
+            args += ["--kind", kind]
+        elif not zoom and not picture:
+            args += ["--kind", "formula"]                   # Random: a newly invented formula each time
+        run(*args)
+        return out
+
+    seeds = random.sample(range(1, 10 ** 9), count)
+    made, why = 0, ""
+    # a deep draft is mostly the hunt for its target (one core), then a short burst on all of them: several side by side
+    with ThreadPoolExecutor(min(6 if zoom else 3, count)) as pool:
+        for job in as_completed([pool.submit(one, s) for s in seeds]):
+            try:
+                print(f"variant {job.result()}", flush=True)
+                made += 1
+            except RuntimeError as e:
+                why = str(e)
+    if not made:
+        raise RuntimeError(why or "nothing was made")
+
+
+def inside(pack, folder):
+    p = Path(pack).resolve()
+    if not (p.is_dir() and p.name.endswith(".asciiwall") and (p / "manifest.json").is_file() and folder.resolve() in p.parents):
+        raise RuntimeError(f"not a fractal in {folder}: {pack}")
+    return p
+
+
+def keep(pack, palette=""):
+    p = inside(pack, staging())
+    if palette:
+        run("recolor", str(p), "--palette", palette)
+    run("finish", str(p))
+    target = walls() / "ASCII"
+    target.mkdir(parents=True, exist_ok=True)
+    out, n = target / p.name, 2
+    while out.exists():
+        out, n = target / f"{p.stem}-{n}.asciiwall", n + 1
+    shutil.move(str(p), str(out))
+    print(f"done {out}")
+
+
+def main(argv):
+    try:
+        if len(argv) >= 2 and argv[0] == "variants":
+            colour, rest = argv[1], argv[2:]
+            if len(colour.lstrip("#")) != 6 or any(c not in "0123456789abcdefABCDEF" for c in colour.lstrip("#")):
+                raise RuntimeError(f"not a colour (use #rrggbb): {colour}")
+            opts = {"zoom": "--zoom" in rest, "picture": "--picture" in rest}
+            for flag, key, cast in (("--kind", "kind", str), ("--count", "count", int), ("--keep", "keep", str)):
+                if flag in rest:
+                    opts[key] = cast(rest[rest.index(flag) + 1])
+            if opts.get("kind") and opts["kind"] not in KINDS:
+                raise RuntimeError(f"unknown fractal type: {opts['kind']}")
+            if opts["zoom"] and opts.get("kind") in NO_DEPTH:
+                raise RuntimeError(f"{opts['kind']} has no deep zoom")
+            # stopped by the Studio: take the generators down too
+            os.setpgrp()
+            signal.signal(signal.SIGTERM, lambda *_: (signal.signal(signal.SIGTERM, signal.SIG_IGN), os.killpg(0, signal.SIGTERM), os._exit(1)))
+            variants(colour, **opts)
+        elif len(argv) == 2 and argv[0] == "palettes":
+            print(run("palettes", "--color", argv[1]), end="")
+        elif len(argv) in (2, 4) and argv[0] == "keep" and (len(argv) == 2 or argv[2] == "--palette"):
+            keep(argv[1], argv[3] if len(argv) == 4 else "")
+        elif len(argv) == 4 and argv[0] == "paint" and argv[2] == "--palette":
+            run("recolor", str(inside(argv[1], walls())), "--palette", argv[3])
+            print("painted")
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (RuntimeError, OSError, ValueError, IndexError) as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

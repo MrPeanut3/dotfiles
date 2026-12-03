@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 for f in ascii ascii_live fractal zoom; do
     /usr/lib/qt6/bin/qsb --qt6 --glsl "100es,120,150,300es,330" --hlsl 50 --msl 12 -o $f.frag.qsb $f.frag
 done
+/usr/lib/qt6/bin/qsb --glsl "300es,320es,330" -o zoomlive.frag.qsb zoomlive.frag    # texelFetch: not for the old ES --qt6 adds
 for f in lily rose sunflower tulip flower_ascii; do
     /usr/lib/qt6/bin/qsb --qt6 --glsl "300es,330" --hlsl 50 --msl 12 -o $f.frag.qsb $f.frag
 done

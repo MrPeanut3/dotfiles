@@ -13,6 +13,7 @@ Item {
     property string pack: ""            // folder of the pack that should show (may change at any time)
     property string screenName: ""
     property bool saver: false          // the screen saver's copy: no panning or mouse, it dives into the fractal instead
+    property var paletteOverride: null  // five colours to try on a live fractal (Wallpaper Studio's generator)
 
     // ---- loading: one pack at a time, swapped while invisible ----
     property string applied: ""         // the pack whose files are loaded now (follows `pack` after a fade-out)
@@ -59,7 +60,7 @@ Item {
     Image { id: glyphImg;  visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/glyphs.png" + root.rev : "" }
     Image { id: colourImg; visible: false; asynchronous: true; smooth: false; source: root.meta && !root.live ? root.base + "/colours.png" + root.rev : "" }
     Image { id: mapImg;    visible: false; asynchronous: true; smooth: false; source: root.dive ? root.base + "/map.png" : "" }
-    Image { id: atlasImg;  visible: false; asynchronous: true; smooth: true;  source: root.meta ? root.base + "/atlas.png" : "" }
+    Image { id: atlasImg;  visible: false; asynchronous: true; smooth: true;  source: root.meta ? root.base + "/atlas.png" + root.rev : "" }
 
     // ---- the view, smoothed ----
     // The daemon's offset jumps at once while the windows glide, so the wallpaper glides too: every frame it moves a share of the
@@ -82,7 +83,8 @@ Item {
         const x = (cursor.x - scr.x) / scr.width * 2 - 1, y = (cursor.y - scr.y) / scr.height * 2 - 1;
         if (Math.abs(x) <= 1 && Math.abs(y) <= 1) { nudgeX = x; nudgeY = y; }
     }
-    readonly property real nudgePan: Effects.mouseOn ? reach / Math.max(0.01, par) : 0     // in pan units: the picture moves `par` of the pan
+    // (an endless deep zoom stays put under the mouse instead: it dives at it)
+    readonly property real nudgePan: Effects.mouseOn && !endless ? reach / Math.max(0.01, par) : 0     // in pan units: the picture moves `par` of the pan
     readonly property real targetX: view.x + nudgeX * nudgePan
     readonly property real targetY: view.y + nudgeY * nudgePan
     readonly property real tau: Pan.streaming ? 0.035 : 0.075   // seconds
@@ -119,19 +121,28 @@ Item {
     readonly property real canvasW: meta && meta.cols ? meta.cols * cw : 1
     readonly property real canvasH: meta && meta.rows ? meta.rows * ch : 1
     // at least as big as the screen needs, and a little bigger when zoomed in (Super+scroll)
-    readonly property real cover: Math.max(1, width / canvasW, height / canvasH)
+    // A converted picture (not a fractal, not an animation) is seen whole: it never tiles, and the pan only leans it, at most `leash`
+    // screen pixels, easing off towards that. Its pack is about a screen and a margin big (older, wider ones are only held still).
+    readonly property bool framed: meta !== null && !live && (meta.framed === true || (!meta.fractal && !/\/fractal-[^\/]*$/.test(applied) && !(meta.frames > 1)))
+    readonly property real lean: 48
+    readonly property real slack: framed ? 1 + 2 * lean / Math.max(1, width) : 1
+    readonly property real cover: Math.max(1, width * slack / canvasW, height * slack / canvasH)
     readonly property real zoomK: 0.3
     readonly property real scale: cover * (1 + (zoom - 1) * zoomK)
     readonly property real par: meta && meta.parallax !== undefined ? meta.parallax : 0.12
     // What happens past the picture's edge (manifest `edge`): wrap (default, endless: packs are made seamless by the converter),
     // clamp (stops dead at the edge), mirror (mirrored past the edge). Old "soft" manifests behave as clamp.
-    readonly property string edge: meta && meta.edge ? (meta.edge === "soft" ? "clamp" : meta.edge) : "wrap"
+    readonly property string edge: framed ? "clamp" : meta && meta.edge ? (meta.edge === "soft" ? "clamp" : meta.edge) : "wrap"
     readonly property real edgeMode: edge === "mirror" ? 1 : edge === "wrap" ? 2 : 0
     // canvas pixel under the middle of the window: the canvas middle plus the pan times the parallax. A pure function of the pan, so
     // Super+H lands exactly home and going back is as fast as going out. wrap (default): endless, the picture tiles; the number is
     // kept inside one canvas so it stays precise however far you pan.
     function middle(canvasSize, screenSize, pan) {
         const wanted = pan * root.par;
+        if (framed) {
+            const most = Math.min(Math.max(0, canvasSize / 2 - screenSize / root.scale / 2), root.lean / root.scale);
+            return canvasSize / 2 + (most > 0 ? most * Math.tanh(wanted / most) : 0);
+        }
         if (edge === "clamp") {
             const room = Math.max(0, canvasSize / 2 - screenSize / root.scale / 2);
             return canvasSize / 2 + Math.max(-room, Math.min(room, wanted));
@@ -252,14 +263,21 @@ Item {
     // gets that, never the tiny number itself.
     readonly property real zoomGain: 2.5
     readonly property real lnHome: dive ? Math.log(meta.view[2]) : 0
-    readonly property real lnDeep: dive ? Math.log(meta.zoom.deep) : 0
+    // Mandelbrot and Multibrot dives are endless on a real monitor: computed live (DeepLive.qml), pan anywhere, and deeper than the map
+    readonly property bool endless: dive && !saver && meta.zoom.bits !== undefined && Quickshell.screens.some(s => s.name === root.screenName)
+    readonly property real floorSpan: 1e-28                 // where float32 differences stop being enough, with room to spare
+    readonly property real lnDeep: dive ? Math.log(endless ? Math.min(meta.zoom.deep, floorSpan) : meta.zoom.deep) : 0
     readonly property real lnWide: dive ? Math.log(meta.zoom.wide) : 0
     property real plunge: 0                   // the screen saver's way down and up, in e-folds travelled
     function bounce(x, room) { const m = x % (2 * room); return m < room ? m : 2 * room - m; }
     readonly property real lnSpan: !dive ? 0 : saver ? lnHome - bounce(plunge, lnHome - lnDeep)
         : Math.max(lnDeep, Math.min(lnWide, lnHome + FractalZoom.levelOf(screenName) * zoomGain - Math.log(1 + (zoom - 1) * zoomK)))
     onMetaChanged: if (!saver && screenName) {
-        if (meta && meta.kind === "zoom") FractalZoom.range(screenName, Math.log(meta.zoom.deep / meta.view[2]) / zoomGain, Math.log(meta.zoom.wide / meta.view[2]) / zoomGain);
+        if (meta && meta.kind === "zoom") {
+            // worked out from the manifest here: the bindings made from it (endless, lnDeep) may not have caught up yet
+            const roams = meta.zoom.bits !== undefined && Quickshell.screens.some(s => s.name === screenName);
+            FractalZoom.range(screenName, Math.log((roams ? Math.min(meta.zoom.deep, floorSpan) : meta.zoom.deep) / meta.view[2]) / zoomGain, Math.log(meta.zoom.wide / meta.view[2]) / zoomGain);
+        }
         else if (meta) FractalZoom.range(screenName, 0, FractalZoom.max);
     }
     // panning only nudges a deep zoom: at most `leash` screen heights off the target, so there is always something to dive into
@@ -303,7 +321,7 @@ Item {
     }
     readonly property var wflat: live && meta.params.waves ? [].concat(meta.params.waves[0], meta.params.waves[1], meta.params.waves[2]) : []
     // the pack's five colours (manifest `palette`: ground, shadow, the picked colour, light, pale)
-    function pal(i) { return live && meta.palette ? meta.palette[i] : "#000000"; }
+    function pal(i) { return live && paletteOverride ? paletteOverride[i] : live && meta.palette ? meta.palette[i] : "#000000"; }
     function wv(i) { const w = wflat[i]; return w ? Qt.vector4d(w[0], w[1], w[2], w[3]) : Qt.vector4d(0, 0, 0, 0); }
     readonly property int kindIndex: live ? ({ julia: 0, sinejulia: 1, kali: 2, flow: 3, smoke: 3, juliapow: 4, newtonsin: 5, formula: 6, deep: 6, newton: 7, mandelbrot: 8, multibrot: 8, zoom: 0 })[meta.kind] : 0
 
@@ -328,11 +346,11 @@ Item {
         property real bands: root.live && meta.bands ? meta.bands : 1
         property real phase: root.live ? (meta.phase || 0) + root.flow : 0
         property real gamma: root.live && meta.gamma ? meta.gamma : 2.2
-        property color c0: root.pal(0)
-        property color c1: root.pal(1)
-        property color c2: root.pal(2)
-        property color c3: root.pal(3)
-        property color c4: root.pal(4)
+        property color c0: { root.paletteOverride; return root.pal(0); }
+        property color c1: { root.paletteOverride; return root.pal(1); }
+        property color c2: { root.paletteOverride; return root.pal(2); }
+        property color c3: { root.paletteOverride; return root.pal(3); }
+        property color c4: { root.paletteOverride; return root.pal(4); }
         property vector4d w0: root.wv(0); property vector4d w1: root.wv(1); property vector4d w2: root.wv(2); property vector4d w3: root.wv(3)
         property vector4d w4: root.wv(4); property vector4d w5: root.wv(5); property vector4d w6: root.wv(6); property vector4d w7: root.wv(7)
         property vector4d w8: root.wv(8); property vector4d w9: root.wv(9); property vector4d w10: root.wv(10)
@@ -342,7 +360,7 @@ Item {
     ShaderEffect {
         id: zoomGen
         width: root.gcols * 2; height: root.grows * 2
-        visible: root.dive
+        visible: root.dive && !root.roaming
         property variant map: mapImg
         property vector2d mapSize: Qt.vector2d(root.dive ? root.meta.zoom.width : 1, root.dive ? root.meta.zoom.rows : 1)
         property vector2d offset: Qt.vector2d(root.nudge(root.panX) + root.driftX, root.nudge(root.panY) + root.driftY)
@@ -352,16 +370,43 @@ Item {
         property real theta: root.rock
         property real aspect: (root.gcols * root.cw) / Math.max(1, root.grows * root.ch)
         property real phase: root.flow * 0.3
-        property color c0: root.pal(0)
-        property color c1: root.pal(1)
-        property color c2: root.pal(2)
-        property color c3: root.pal(3)
-        property color c4: root.pal(4)
+        property color c0: { root.paletteOverride; return root.pal(0); }
+        property color c1: { root.paletteOverride; return root.pal(1); }
+        property color c2: { root.paletteOverride; return root.pal(2); }
+        property color c3: { root.paletteOverride; return root.pal(3); }
+        property color c4: { root.paletteOverride; return root.pal(4); }
         fragmentShader: Qt.resolvedUrl("shaders/zoom.frag.qsb")
     }
+    Loader {
+        id: roam
+        active: root.endless && root.ready
+        sourceComponent: DeepLive {
+            width: root.gcols * 2; height: root.grows * 2
+            meta: root.meta
+            // no breathing here: every change of the view computes the whole picture again
+            span: Math.exp(root.lnSpan)
+            panX: root.panX; panY: root.panY
+            perPx: root.par / Math.max(1, root.grows * root.ch)
+            screenName: root.screenName
+            mouse: root.aimAt
+            pal: [root.pal(0), root.pal(1), root.pal(2), root.pal(3), root.pal(4)]
+        }
+    }
+    // the mouse on this monitor in the endless dive's own units: view heights from the middle of the texture, through the same
+    // pincushion as the picture (ascii_live.frag). The middle when it is elsewhere.
+    readonly property vector2d aimAt: {
+        if (!endless || !scr) return Qt.vector2d(0, 0);
+        let x = cursor.x - scr.x, y = cursor.y - scr.y;
+        if (x < 0 || y < 0 || x > scr.width || y > scr.height) return Qt.vector2d(0, 0);
+        const hw = width / 2, hh = height / 2, dx = x - hw, dy = y - hh, k = 1 - bend * (dx * dx + dy * dy) / (hw * hw + hh * hh);
+        const gw = gcols * cw, gh = Math.max(1, grows * ch);
+        return Qt.vector2d((hw + dx * k - gw / 2) / gh, (hh + dy * k - gh / 2) / gh);
+    }
+    // until the first reference arrives (or without hc-orbit) the baked map is shown
+    readonly property bool roaming: roam.item !== null && roam.item.shown
     ShaderEffectSource {
         id: fractalTex
-        sourceItem: root.dive ? zoomGen : fractalGen
+        sourceItem: root.roaming ? roam.item : root.dive ? zoomGen : fractalGen
         textureSize: Qt.size(fractalGen.width, fractalGen.height)
         live: root.live
         hideSource: true

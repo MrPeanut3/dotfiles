@@ -131,7 +131,7 @@ PanelWindow {
         if (busy || !fcolOk) return;
         error = "";
         busy = "fractal";
-        busyText = fDive ? "Computing a " + fcol + " deep zoom… (up to a couple of minutes, keep this open)" : "Making a " + (fLive ? "live " : "") + fcol + " fractal…";
+        busyText = fDive ? "Computing a " + fcol + " deep zoom… (usually well under a minute, keep this open)" : "Making a " + (fLive ? "live " : "") + fcol + " fractal…";
         stagedKind = "fractal";
         const cmd = [Quickshell.env("HOME") + "/.local/bin/hc-ascii", "fractal", fcol, "--stage"];
         if (fDive) {
@@ -380,7 +380,7 @@ PanelWindow {
             T {
                 visible: !win.recolor && win.fDive
                 x: 16; y: 266; width: parent.width - 32; wrapMode: Text.WordWrap; color: Theme.muted; font.pixelSize: 12
-                text: "Super+Shift+scroll up dives in, down comes back out. Mandelbrot and Multibrot go deepest and take a minute or two; the rest take seconds."
+                text: "Super+Shift+scroll up dives in, down comes back out. Mandelbrot and Multibrot go deepest."
             }
             Row {
                 visible: !win.recolor && !win.fDive

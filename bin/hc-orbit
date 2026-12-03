@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""The CPU half of the endless deep zoom (Mandelbrot and Multibrot): reference orbits in high precision for shaders/zoomlive.frag.
+
+Runs while a live deep zoom is on screen. One JSON request per line on stdin:
+    {"id": n, "target": [x, y], "from": [x, y], "dx": d, "dy": d, "span": s, "at": [x, y], "power": p, "period": n}
+`target` and `from` are fixed-point integers as strings (deepzoom.B bits). The reference moves from `from` by (dx, dy). The reply, one
+line: {"id", "centre": [x, y], "orbit": png, "length", "periodic", "maxit", "base", "pull": [x, y], "empty"}. `base` is the low end of
+the view's escape counts (colours are measured from it); `pull` is the spot worth zooming into nearest to `at` (the mouse), in view heights from the
+middle (looked for round about when the view is `empty`). The shell keeps the centre; this keeps nothing.
+"""
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ascii"))
+import deepzoom
+
+LIMIT = 16000                                   # the orbit texture's width
+
+
+def steps(span):
+    """How many steps a view this tall needs (measured on dives: about 1500 at 1e-3, 8000 at 1e-26)."""
+    return int(min(LIMIT - 1, 1500 + 250 * max(0.0, -math.log10(span))))
+
+
+def reference(centre, power, most):
+    """The orbit of any point until it escapes (or `most` steps)."""
+    x = y = 0
+    out = [0j]
+    for _ in range(most):
+        x, y = deepzoom._power(x, y, power)
+        x, y = x + centre[0], y + centre[1]
+        z = complex(x / deepzoom.ONE, y / deepzoom.ONE)
+        out.append(z)
+        if abs(z) > 16:
+            break
+    return np.array(out)
+
+
+def look(orbit, periodic, power, span, maxit, w=32, h=18):
+    """A coarse look at the view in float64: smooth escape counts (h, w), -1 inside; and each point's place in view heights."""
+    v, u = np.mgrid[0:h, 0:w]
+    q = ((u + 0.5) / w - 0.5) * 16 / 9 + 1j * ((v + 0.5) / h - 0.5)
+    d0 = (q * span).ravel()
+    n = len(orbit)
+    out, idx, d, m = np.full(d0.size, -1.0), np.arange(d0.size), np.zeros_like(d0), np.zeros(d0.size, np.int64)
+    with np.errstate(all="ignore"):
+        for it in range(maxit):
+            if power == 2:
+                d = (2 * orbit[m] + d) * d + d0
+            else:
+                acc = d + power * orbit[m]
+                for k in range(power - 2, 0, -1):
+                    acc = acc * d + math.comb(power, k) * orbit[m] ** (power - k)
+                d = acc * d + d0
+            m += 1
+            if periodic:
+                m[m == n] = 0
+            z = orbit[m] + d
+            a = np.abs(z)
+            gone = a > 16
+            if gone.any():
+                out[idx[gone]] = it + 2 - np.log(np.log(a[gone])) / math.log(power)
+                keep = ~gone
+                idx, d0, d, m, z, a = idx[keep], d0[keep], d[keep], m[keep], z[keep], a[keep]
+                if not idx.size:
+                    break
+            rebase = a < np.abs(d)
+            if not periodic:
+                rebase |= m == n - 1
+            d = np.where(rebase, z, d)
+            m[rebase] = 0
+    return out.reshape(h, w), q
+
+
+def detail(counts, q, maxit, at=0j):
+    """-> (the point of the view worth diving into, or None): where the picture changes, the nearer to `at` (the mouse) the better."""
+    c = np.log1p(np.where(counts < 0, maxit, counts))
+    change = np.zeros_like(c)
+    dx, dy = np.abs(np.diff(c, axis=1)), np.abs(np.diff(c, axis=0))
+    change[:, :-1] += dx
+    change[:, 1:] += dx
+    change[:-1] += dy
+    change[1:] += dy
+    change[(counts < 0)] = 0                                    # aim beside the set, never into it
+    busy = change > 0.12
+    if busy.mean() < 0.01:
+        return None
+    score = np.where(busy, np.minimum(change, 1.0) / (1.0 + (np.abs(q - at) * 8.0) ** 2), 0.0)
+    return complex(q.ravel()[int(np.argmax(score))])
+
+
+def guide(orbit, periodic, power, span, maxit, at=0j):
+    """-> (base for the colours, pull (x, y) in view heights from the middle: the detail nearest `at`, whether the view is empty)"""
+    counts, q = look(orbit, periodic, power, span, maxit)
+    outside = counts[counts >= 0]
+    base = float(np.percentile(outside, 1)) if outside.size else float(maxit)
+    aim = detail(counts, q, maxit, at)
+    if aim is not None:
+        return base, (aim.real, aim.imag), False
+    counts, q = look(orbit, periodic, power, span * 8, maxit)   # nothing here: look round about
+    aim = detail(counts, q, maxit, at / 8)
+    return base, (aim.real * 8, aim.imag * 8) if aim is not None else (0.0, 0.0), True
+
+
+def save(orbit, path):
+    """float32 re and im over RGB pixels: rows re (3 bytes), re (4th), im (3 bytes), im (4th)."""
+    img = np.zeros((4, len(orbit), 3), np.uint8)
+    for part, row in ((orbit.real, 0), (orbit.imag, 2)):
+        b = part.astype(np.float32).view(np.uint8).reshape(len(orbit), 4)
+        img[row] = b[:, :3]
+        img[row + 1, :, 0] = b[:, 3]
+    Image.fromarray(img, "RGB").save(path, compress_level=1)
+
+
+def answer(q, folder):
+    power, span = int(q.get("power", 2)), float(q["span"])
+    if power not in (2, 3, 4) or not 1e-34 < span < 10:
+        raise ValueError("out of range")
+    centre = (int(q["from"][0]) + deepzoom._fx(float(q["dx"])), int(q["from"][1]) + deepzoom._fx(float(q["dy"])))
+    target = (int(q["target"][0]), int(q["target"][1]))
+    maxit = steps(span)
+    period = int(q.get("period", 0))
+    periodic = centre == target and 0 < period < LIMIT          # at the dive's own minibrot the orbit is a loop
+    if periodic:
+        orbit = deepzoom.orbit(centre, period, power)
+        maxit = max(maxit, min(40000, period * 6))
+    else:
+        orbit = reference(centre, power, maxit)
+    out = folder / f"orbit-{int(q['id'])}.png"
+    save(orbit, out)
+    at = q.get("at", [0, 0])
+    base, pull, empty = guide(orbit, periodic, power, span, maxit, complex(float(at[0]), float(at[1])))
+    return {"id": q["id"], "centre": [str(centre[0]), str(centre[1])], "orbit": str(out), "length": len(orbit), "periodic": periodic,
+            "maxit": maxit, "base": base, "pull": pull, "empty": empty}
+
+
+def main():
+    folder = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "hc-orbit" / str(os.getpid())
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        for line in sys.stdin:
+            try:
+                q = json.loads(line)
+                reply = answer(q, folder)
+            except (ValueError, KeyError, TypeError, OverflowError) as e:
+                reply = {"error": str(e)}
+            print(json.dumps(reply), flush=True)
+            for old in sorted(folder.glob("orbit-*.png"), key=lambda p: p.stat().st_mtime)[:-3]:
+                old.unlink()
+    finally:
+        for p in folder.glob("*"):
+            p.unlink()
+        folder.rmdir()
+
+
+if __name__ == "__main__":
+    main()

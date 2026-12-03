@@ -9,9 +9,12 @@ import Quickshell.Hyprland
 Singleton {
     id: root
 
-    property string open: ""          // "", launcher, power, wallpaper, overview, keys, screenshot, or a menu (below)
+    property string open: ""          // "", launcher, power, wallpaper (quick access), picker (the old one), overview, keys, screenshot, or a menu (below)
     readonly property bool menu: ["clock", "system", "notifications", "volume", "tray"].indexOf(open) >= 0
     property string screenName: ""    // monitor the open panel shows on
+    property bool studio: false       // Wallpaper Studio's window (a window, not a panel: it stays while panels open and close)
+    property string studioScreen: ""  // the monitor it starts out managing
+    function openStudio(onScreen) { root.studioScreen = onScreen || root.focusedScreen; root.close(); root.studio = true; }
     property string launcherMode: "APPS"
     property bool dnd: false          // do not disturb: notifications go straight to the history
     property var trayItem: null       // the tray app whose menu is open (open === "tray")
@@ -63,6 +66,8 @@ Singleton {
             else root.toggle(what);
         }
         function close(): void { root.close(); }
+        // Wallpaper Studio (its launcher entry)
+        function studio(): void { root.openStudio(""); }
         // Super+Shift+scroll: zoom the focused monitor's live fractal out / back in; reset
         function fzoom(what: string): void { FractalZoom.move(what, ""); }
         function fzoomLevel(): string { return FractalZoom.describe(""); }

@@ -17,6 +17,21 @@ garden = importlib.util.module_from_spec(spec)
 loader.exec_module(garden)
 
 
+class Saved(unittest.TestCase):
+    def test_a_garden_is_saved_as_a_wallpaper_and_rewritten(self):
+        root = Path(tempfile.mkdtemp())
+        env = dict(os.environ, XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "cfg"), HC_WALLPAPER_DIR=str(root / "walls"), HOME=str(root))
+        run = lambda *a: subprocess.run([sys.executable, str(SCRIPT), *a], env=env, capture_output=True, text=True)
+        first = run("save", json.dumps({"flower": "rose", "seed": 7, "colour": "#112233"}))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        folder = Path(first.stdout.strip())
+        self.assertEqual((folder.parent, folder.name), ((root / "walls" / "Garden").resolve(), "rose-112233-7.garden"))
+        self.assertNotEqual(run("save", json.dumps({"flower": "rose", "seed": 7, "colour": "#112233"})).stdout.strip(), str(folder))
+        self.assertEqual(run("save", json.dumps({"flower": "tulip"}), str(folder)).returncode, 0)
+        self.assertEqual(json.loads((folder / "settings.json").read_text())["flower"], "tulip")
+        self.assertNotEqual(run("save", "{}", str(root)).returncode, 0)
+
+
 class Settings(unittest.TestCase):
     def test_nonsense_falls_back_to_the_defaults(self):
         self.assertEqual(garden.clean("no"), garden.DEFAULTS)

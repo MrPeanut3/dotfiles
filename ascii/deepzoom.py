@@ -3,14 +3,19 @@
 The shell cannot compute that live (a GPU's float32 turns blocky near 10^-4), so the whole dive is computed ONCE, here:
   1. find a target: a chain of ever smaller copies of the set ("minibrots"), each in the decorations of the one before. Their middles are
      found with high-precision integers (no extra library);
-  2. bake a log-polar map round the last one: across = the angle, down = the distance from the target, in equal RATIOS. Every zoom depth
+  2. bake a log-polar map (the heavy part: in C when gcc is there, see KERNEL) round the last one: across = the angle, down = the distance from the target, in equal RATIOS. Every zoom depth
      is a window into this one picture. Each sample follows the target's own orbit and iterates only the small difference from it
      (perturbation, with rebasing), which ordinary float64 does exactly enough at any depth;
   3. the shell (shaders/zoom.frag) draws any depth and any pan from the map, for next to no GPU work. `preview` is the same maths in numpy.
 """
+import ctypes
+import hashlib
 import math
 import os
+import subprocess
+import tempfile
 from multiprocessing import Pool
+from pathlib import Path
 
 import numpy as np
 
@@ -227,10 +232,140 @@ def _bake(job, rows, width, maxit, jobs):
     return np.concatenate(parts)
 
 
+# ---- the same perturbation in C, many times faster ------------------------------------------------------------------
+# Compiled once per machine with gcc and kept in the cache; without a compiler the numpy loop above does the same, only slower.
+KERNEL = r"""
+#include <math.h>
+#include <omp.h>
+#define LANES 32
+/* out[i]: smooth escape count at offset (dcr[i], dci[i]) from the nucleus whose orbit (re, im; period p) this is; -1: never.
+   LANES points run side by side (their steps don't wait for each other, and the compiler can vectorize them); a finished one
+   makes room for the next. */
+void perturb(const double *re, const double *im, long p, const double *dcr, const double *dci, double *out, long n,
+             long maxit, int power, int threads)
+{
+    #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+    for (long start = 0; start < n; start += 4096) {
+        long next = start, end = start + 4096 < n ? start + 4096 : n;
+        double x[LANES], y[LANES], cr[LANES], ci[LANES], zr[LANES], zi[LANES], r2[LANES];
+        long m[LANES], it[LANES], who[LANES];
+        int live = 0, flag[LANES];
+        for (int l = 0; l < LANES; l++) {
+            who[l] = next < end ? next++ : -1;
+            live += who[l] >= 0;
+            x[l] = y[l] = 0; m[l] = it[l] = 0;
+            cr[l] = who[l] >= 0 ? dcr[who[l]] : 0; ci[l] = who[l] >= 0 ? dci[who[l]] : 0;
+        }
+        while (live) {
+            int any = 0;
+            if (power == 2) {
+                #pragma omp simd reduction(|:any)
+                for (int l = 0; l < LANES; l++) {
+                    double ar = 2 * re[m[l]] + x[l], ai = 2 * im[m[l]] + y[l];
+                    double nx = ar * x[l] - ai * y[l] + cr[l], ny = ar * y[l] + ai * x[l] + ci[l];
+                    long k = m[l] + 1; if (k == p) k = 0;
+                    double a = re[k] + nx, b = im[k] + ny, q = a * a + b * b;
+                    int back = q < nx * nx + ny * ny;                   /* rebase: the difference outgrew the point */
+                    x[l] = back ? a : nx; y[l] = back ? b : ny; m[l] = back ? 0 : k;
+                    zr[l] = a; zi[l] = b; r2[l] = q; it[l] += 1;
+                    flag[l] = (q > 256) | (it[l] >= maxit);
+                    any |= flag[l];
+                }
+            } else {
+                for (int l = 0; l < LANES; l++) {                       /* (Z + dz)^n - Z^n, expanded */
+                    double Zr = re[m[l]], Zi = im[m[l]], pr = 1, pi = 0, hr = x[l] + power * Zr, hi = y[l] + power * Zi;
+                    double comb = power;
+                    for (int j = power - 2, d = 2; j > 0; j--, d++) {
+                        double t = pr * Zr - pi * Zi; pi = pr * Zi + pi * Zr; pr = t;
+                        t = pr * Zr - pi * Zi;
+                        if (d == 2) { pr = Zr * Zr - Zi * Zi; pi = 2 * Zr * Zi; }
+                        else if (d == 3) { double u = (Zr * Zr - Zi * Zi) * Zr - 2 * Zr * Zi * Zi; pi = (Zr * Zr - Zi * Zi) * Zi + 2 * Zr * Zi * Zr; pr = u; }
+                        comb = comb * (power - d + 1) / d;
+                        double ur = hr * x[l] - hi * y[l], ui = hr * y[l] + hi * x[l];
+                        hr = ur + comb * pr; hi = ui + comb * pi;
+                    }
+                    double nx = hr * x[l] - hi * y[l] + cr[l], ny = hr * y[l] + hi * x[l] + ci[l];
+                    long k = m[l] + 1; if (k == p) k = 0;
+                    double a = re[k] + nx, b = im[k] + ny, q = a * a + b * b;
+                    int back = q < nx * nx + ny * ny;
+                    x[l] = back ? a : nx; y[l] = back ? b : ny; m[l] = back ? 0 : k;
+                    zr[l] = a; zi[l] = b; r2[l] = q; it[l] += 1;
+                    flag[l] = (q > 256) | (it[l] >= maxit);
+                    any |= flag[l];
+                }
+            }
+            if (!any) continue;
+            for (int l = 0; l < LANES; l++) {
+                if (!flag[l]) continue;
+                flag[l] = 0;
+                if (who[l] >= 0) {
+                    out[who[l]] = r2[l] > 256 ? it[l] + 1 - log(log(sqrt(r2[l]))) / log((double)power) : -1.0;
+                    live--;
+                }
+                who[l] = next < end ? next++ : -1;
+                live += who[l] >= 0;
+                x[l] = y[l] = 0; m[l] = it[l] = 0;
+                cr[l] = who[l] >= 0 ? dcr[who[l]] : 0; ci[l] = who[l] >= 0 ? dci[who[l]] : 0;
+            }
+        }
+    }
+}
+"""
+_kernel = False                                                          # not tried yet
+
+
+def kernel():
+    """The compiled loop, or None (no compiler, or HC_NO_KERNEL set)."""
+    global _kernel
+    if _kernel is False:
+        _kernel = None
+        if os.environ.get("HC_NO_KERNEL"):
+            return None
+        try:
+            cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "hyprland-config"
+            flags = ["-O3", "-march=native", "-fno-math-errno", "-fno-trapping-math", "-mprefer-vector-width=512", "-fopenmp", "-shared", "-fPIC"]
+            lib = cache / ("deepkernel-%s.so" % hashlib.sha1((KERNEL + " ".join(flags)).encode()).hexdigest()[:16])
+            if not lib.is_file():
+                cache.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                    src, out = Path(tmp) / "kernel.c", Path(tmp) / "kernel.so"
+                    src.write_text(KERNEL)
+                    subprocess.run(["gcc", *flags, "-o", str(out), str(src), "-lm"], check=True, capture_output=True, timeout=120)
+                    out.replace(lib)
+            fn = ctypes.CDLL(str(lib)).perturb
+            arr = np.ctypeslib.ndpointer(np.float64, flags="C")
+            fn.argtypes = [arr, arr, ctypes.c_long, arr, arr, arr, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_int]
+            fn.restype = None
+            _kernel = fn
+        except (OSError, subprocess.SubprocessError, AttributeError):
+            _kernel = None
+    return _kernel
+
+
+def fast_iterate(o, dc, maxit, power=2, threads=1):
+    """`iterate` with the C kernel when there is one."""
+    fn = kernel()
+    if not fn:
+        return iterate(o, dc, maxit, power)
+    flat = np.ascontiguousarray(dc.ravel(), np.complex128)
+    out = np.empty(flat.size)
+    fn(np.ascontiguousarray(o.real), np.ascontiguousarray(o.imag), len(o), np.ascontiguousarray(flat.real), np.ascontiguousarray(flat.imag),
+       out, flat.size, int(maxit), int(power), int(threads))
+    return out.reshape(dc.shape)
+
+
 def raw_map(o, size, width=WIDTH, jobs=None, power=2):
     """The escape counts of the whole dive (rows, width). Row r is at distance R0 * exp(-r * 2 pi / width) from the target."""
     rows = int(math.log(R0 / (size * 0.2)) * width / (2 * math.pi))      # further in is the last minibrot's inside
     maxit = int(min(40000, max(1000, len(o) * 25)))
+    if kernel():
+        threads = jobs or max(1, (os.cpu_count() or 2) - 2)
+        angle = np.exp(1j * np.arange(width) * 2 * math.pi / width)[None, :]
+        parts = []
+        for a in range(0, rows, 512):                                    # in pieces: not the whole map's offsets at once
+            r = R0 * np.exp(-np.arange(a, min(a + 512, rows)) * 2 * math.pi / width)
+            parts.append(fast_iterate(o, r[:, None] * angle, maxit, power, threads).astype(np.float32))
+        return np.concatenate(parts)
     return _bake(("nucleus", o, power), rows, width, maxit, jobs)
 
 
@@ -449,6 +584,25 @@ def detail(data, deep, home):
     return 0.0 if max(shares) > 0.65 else min(shares)                    # edges nearly everywhere is static, not a picture
 
 
+def _pack_params(P):
+    return {k: {"complex": [v.real, v.imag]} if isinstance(v, complex) else v for k, v in P.items()}
+
+
+def _unpack_params(P):
+    return {k: complex(*v["complex"]) if isinstance(v, dict) and "complex" in v else v for k, v in P.items()}
+
+
+def rebake(meta, width=WIDTH, jobs=None):
+    """The full map of a draft: the same dive at full width (nothing is searched again)."""
+    z = meta["zoom"]
+    if "power" in z:                                                     # round a minibrot
+        c = (int(z["centre"][0]), int(z["centre"][1]))
+        return encode(raw_map(orbit(c, z["period"], z["power"]), z["size"], width=width, power=z["power"], jobs=jobs))
+    rows = int(math.log(R0 / (z["deep"] * 0.004)) * width / (2 * math.pi))
+    job = ("plain", meta["fractal"], _unpack_params(z["plain"]), complex(*z["centre"]))
+    return encode(_bake(job, rows, width, z["maxit"], jobs), closed=False)
+
+
 def plain_spec(seed, kind, deep=PLAIN_DEEP, width=WIDTH, jobs=None, tries=60):
     rng = np.random.default_rng([seed, KINDS.index(kind)])
     best = None
@@ -472,14 +626,14 @@ def plain_spec(seed, kind, deep=PLAIN_DEEP, width=WIDTH, jobs=None, tries=60):
         score = detail(data, deep, home)
         baked += 1
         if best is None or score > best[0]:
-            best = (score, data, home, point, maxit)
+            best = (score, data, home, point, maxit, P)
         if score >= 0.18 or baked >= 3:
             break
     if best is None:
         raise RuntimeError(f"no {kind} dive with enough to see, try another seed")
-    score, data, home, point, maxit = best
+    score, data, home, point, maxit, P = best
     return {"zoom": {"r0": R0, "vmax": VMAX, "width": int(data.shape[1]), "rows": int(data.shape[0]), "deep": deep, "wide": 3.0,
-                     "centre": [point.real, point.imag], "maxit": maxit, "detail": round(score, 3)}, "home": home}, data
+                     "centre": [point.real, point.imag], "maxit": maxit, "detail": round(score, 3), "plain": _pack_params(P)}, "home": home}, data
 
 
 def any_spec(seed, kind="mandelbrot", **kw):
@@ -499,12 +653,12 @@ def any_spec(seed, kind="mandelbrot", **kw):
     return {"kind": "zoom", "fractal": kind, "seed": seed, "params": {}, "view": [0.0, 0.0, part["home"], 0.0], "zoom": part["zoom"]}, data
 
 
-def spec(seed, target=None, power=2):
+def spec(seed, target=None, power=2, width=WIDTH):
     """-> (manifest part, map bytes) of one deep zoom. Same seed = same dive."""
     rng = np.random.default_rng([seed, 7])
     target = target or float(10 ** rng.uniform(-26.5, -25.0))
     c, o, size = find_target(seed, target, power=power)
-    data = encode(raw_map(o, size, power=power))
+    data = encode(raw_map(o, size, width=width, power=power))
     deep, wide = limits(size)
     meta = {"kind": "zoom", "seed": seed, "params": {}, "view": [0.0, 0.0, home_span(data, deep), 0.0],
             "zoom": {"r0": R0, "vmax": VMAX, "width": int(data.shape[1]), "rows": int(data.shape[0]), "deep": deep, "wide": wide,

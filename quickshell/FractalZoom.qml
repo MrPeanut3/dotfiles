@@ -23,6 +23,8 @@ Singleton {
     property var levels: ({})                 // monitor -> level, replaced on every change so bindings follow
     property bool moving: false
 
+    signal notched(string name)               // one scroll in or out
+    signal homed(string name)                  // reset: an endless deep zoom goes back to its starting place too
     function levelOf(name) { return levels[name] || 0; }
     function focused() { return Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""; }
     function at(name) { if (!state[name]) state[name] = { target: 0, level: 0, vel: 0, lo: 0, hi: max }; return state[name]; }
@@ -36,12 +38,15 @@ Singleton {
     }
     function move(what, name) {
         const s = at(name || focused());
+        if (what === "out" || what === "in") root.notched(name || focused());
         if (what === "out") s.target = Math.min(s.hi, s.target + step);
         else if (what === "in") s.target = Math.max(s.lo, s.target - step);
-        else if (what === "reset") s.target = 0;
+        else if (what === "reset") { s.target = 0; root.homed(name || focused()); }
         else return;
         moving = true;
     }
+    // a slider: go to this level (within the range)
+    function setTo(name, level) { const s = at(name); s.target = Math.max(s.lo, Math.min(s.hi, level)); moving = true; }
     function publish() {
         const l = {};
         for (const n in state) l[n] = state[n].level;

@@ -16,7 +16,10 @@ The base can also be chosen: ~/.config/hyprland-config/base holds `light`, `dark
 colour (#1b2a3a): the base becomes that colour and the rest follows from it (accent still from the wallpaper).
 """
 import colorsys
+import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -61,6 +64,33 @@ def base_choice():
     return None
 
 
+def still(path):
+    """A picture of the wallpaper: itself, or a frame of a video."""
+    if Path(path).suffix.lower() not in (".mp4", ".webm", ".mkv", ".mov"):
+        return path
+    for at in ("1", "0"):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-ss", at, "-i", str(path), "-frames:v", "1", "-vf", "scale=640:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+                           capture_output=True, timeout=60)
+        if r.stdout:
+            return io.BytesIO(r.stdout)
+    raise SystemExit(f"no picture in {path}")
+
+
+def own_choice(path):
+    """The accent and base picked for this one wallpaper in Wallpaper Studio: (rgb or None, 'light' / 'dark' / None)."""
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    try:
+        c = json.loads((cfg / "hyprland-config" / "wallpapers" / "library.json").read_text())[str(Path(path).resolve())]["colours"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    a = str(c.get("accent", "")).lstrip("#")
+    try:
+        accent = tuple(int(a[i:i + 2], 16) / 255 for i in (0, 2, 4)) if len(a) == 6 else None
+    except ValueError:
+        accent = None
+    return accent, c.get("base") if c.get("base") in ("light", "dark") else None
+
+
 def lighten_for(c, bg, need=3.5):
     """Raise an accent's lightness until it stands out from a dark base."""
     h, l, s = colorsys.rgb_to_hls(*c)
@@ -80,7 +110,7 @@ def darken_for(c, bg, need=3.5):
 
 
 def palette(path):
-    im = Image.open(path).convert("RGB")
+    im = Image.open(still(path)).convert("RGB")
     im.thumbnail((320, 320))
     data = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
     px = [(r / 255, g / 255, b / 255) for r, g, b in data]
@@ -116,9 +146,13 @@ def palette(path):
         light = sorted(l for _, l, _ in mids)[int(len(mids) * 0.8)]
         accent = hls(hue, max(light, 0.62), tint)
 
+    picked, own_base = own_choice(path)
+    if picked:                                          # an accent chosen by hand: the rest follows from its hue
+        h, _, s = colorsys.rgb_to_hls(*picked)
+        accent, hue, tint = picked, h, min(s, 0.9)
     wl = sorted(l for _, l, _ in hl)[len(hl) // 2]  # how bright the wallpaper is, overall
     light = wl > 0.62
-    forced = base_choice()
+    forced = own_base or base_choice()
     bg_hue, bg_tint = hue, tint
     if isinstance(forced, tuple):  # a colour picked as the base: take its hue, saturation and lightness
         bh, bl, bs = colorsys.rgb_to_hls(*forced)

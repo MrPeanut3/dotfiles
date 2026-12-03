@@ -173,7 +173,10 @@ def make(args):
     out = Path(args.output or src.stem.lower().replace(" ", "-") + ".asciiwall")
     cw, ch = args.cell
     w0, h0 = Image.open(src).size
-    cols = args.cols
+    framed = getattr(args, "framed", False)
+    if framed:                                          # a picture to be seen whole: a screen plus a small margin, no tiling
+        args.edge, args.seamless = "clamp", False
+    cols = args.cols or (round(FRAMED_PX / cw) if framed else 960)
     rows = round(cols * cw * h0 / w0 / ch)
     # frames are stacked downwards in one texture, and GPUs allow at most 16384 px: fewer frames for a tall canvas
     frames, fps = load_frames(src, max(1, min(args.max_frames, 16384 // rows)))
@@ -215,6 +218,8 @@ def make(args):
         "frames": len(frames), "fps": round(fps, 3),
         "gain": args.gain, "parallax": 0.12, "edge": args.edge, "seamless": bool(args.edge == "wrap" and args.seamless), "background": "#000000",
     }
+    if framed:
+        manifest["framed"] = True
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     size = sum(p.stat().st_size for p in out.iterdir()) / 1e6
     print(f"\nwrote {out}/ ({size:.1f} MB)")
@@ -247,7 +252,7 @@ def fractal_pack(args):
     return 0
 
 
-def recolor_pack(pack, color=None, shuffle=False):
+def recolor_pack(pack, color=None, shuffle=False, palette=None):
     """Change a fractal pack's colours and nothing else. A live pack's colours are shader settings (the manifest; previews redrawn). A
     picture pack keeps every glyph where it is and repaints each cell from the new palette by how dense (bright) its glyph is."""
     import fractals
@@ -267,6 +272,12 @@ def recolor_pack(pack, color=None, shuffle=False):
     if shuffle:
         harmony = (harmony + 1) % len(fractals.HARMONIES)
     pal = fractals.make_palette(rgb, harmony)
+    if palette:                                                        # five colours picked by hand
+        own = palette.split(",")
+        if len(own) != 5 or not all(len(c) == 7 and c[0] == "#" for c in own):
+            sys.exit("a palette is five #rrggbb colours with commas between")
+        pal = [fractals.hex_rgb(c) for c in own]
+        rgb = pal[2]
     m.update(colour=fractals.hexs(rgb), harmony=harmony, palette=[fractals.hexs(c) for c in pal])
     if live:
         mf.write_text(json.dumps(m, indent=2) + "\n")                 # the shell watches it: the screen changes at once
@@ -321,6 +332,8 @@ def redo_preview(pack, m):
     thumb.save(pack / "source.png")
 
 
+FRAMED_PX = 2016      # a framed picture's width: a 1080p screen and 5 %
+DRAFT_WIDTH = 320     # samples round a draft deep zoom: seconds instead of minutes
 LIVE_GAIN = 1.7        # how much the renderer brightens a live fractal's glyphs
 LIVE_VERSION = 8        # 3: endless world of cells + octave zoom-out (shader uniforms home, cellsz, jitter, seed, spanBase); 4: the preview is the shell's own picture
 
@@ -464,7 +477,7 @@ def zoom_pack(args, rgb):
     tag = args.color.strip().lstrip("#").lower()
     out = Path(args.output or f"zoom-{tag}-{seed}.asciiwall")
     try:
-        meta, data = deepzoom.any_spec(seed, args.kind)
+        meta, data = deepzoom.any_spec(seed, args.kind, **({"width": DRAFT_WIDTH} if args.draft else {}))
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
     out.mkdir(parents=True, exist_ok=True)
@@ -477,9 +490,27 @@ def zoom_pack(args, rgb):
     manifest = {"format": 1, "name": out.stem, "live": "fractal", "cell": [cw, ch], "glyphs": len(tiles), "tile": [cw * BIG, ch * BIG],
                 "frames": 1, "fps": 0.0, "gain": LIVE_GAIN, "parallax": 0.3, "background": "#000000", "colour": fractals.hexs(rgb),
                 "harmony": harmony, "palette": [fractals.hexs(c) for c in fractals.make_palette(rgb, harmony)], **meta}
+    if args.draft:
+        manifest["draft"] = True
     zoom_preview(out, manifest)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"deep zoom: {meta['fractal']}, seed {seed}, down to {meta['zoom']['deep']:.0e}")
+    return 0
+
+
+def finish_pack(pack):
+    """A draft deep zoom becomes the real one (full width). Safe on anything else."""
+    import deepzoom
+    mf = pack / "manifest.json"
+    m = json.loads(mf.read_text())
+    if not m.pop("draft", False):
+        return 0
+    data = deepzoom.rebake(m)
+    Image.fromarray(data, "L").save(pack / "map.png")
+    m["zoom"].update(width=int(data.shape[1]), rows=int(data.shape[0]))
+    zoom_preview(pack, m)
+    mf.write_text(json.dumps(m, indent=2) + "\n")
+    print(f"{pack}: finished")
     return 0
 
 
@@ -513,7 +544,8 @@ def main(argv=None):
     m.add_argument("-o", "--output", help="pack folder (default: <name>.asciiwall here)")
     m.add_argument("--style", choices=["match", "ramp", "symbols", "halftone"], default="match",
                    help="match: best-fitting glyph by shape; ramp: by brightness only; symbols: by brightness, symbols only (no letters); halftone: round dots")
-    m.add_argument("--cols", type=int, default=960, help="canvas width in cells (default 960 = three 1080p screens of 6 px cells)")
+    m.add_argument("--cols", type=int, help="canvas width in cells (default 960 = three 1080p screens of 6 px cells; with --framed one screen and a margin)")
+    m.add_argument("--framed", action="store_true", help="a picture seen whole: about one screen big, moves only a little with the pan, never tiles")
     m.add_argument("--cell", type=int, nargs=2, default=[6, 12], metavar=("W", "H"), help="cell size in pixels at 1:1")
     m.add_argument("--font", help="monospace font file (default: JetBrains Mono)")
     m.add_argument("--gamma", type=float, default=0.8, help="below 1 lifts the shadows (default 0.8)")
@@ -529,6 +561,7 @@ def main(argv=None):
     fr.add_argument("--seed", type=int, help="same colour + seed = same picture")
     fr.add_argument("--kind", choices=__import__("fractals").FAMILIES, help="default: random")
     fr.add_argument("--live", action="store_true", help="a live pack: the renderer computes the fractal on the GPU and the pan moves through it for ever (julia, juliapow, newtonsin, kali, flow, smoke)")
+    fr.add_argument("--draft", action="store_true", help="with --zoom: a rough, quick map; `finish <pack>` computes the full one")
     fr.add_argument("--zoom", action="store_true", help="a deep zoom: Super+Shift+scroll dives into the fractal (computed once, seconds to minutes); --kind picks the family (not flow, smoke, kali)")
     fr.add_argument("-o", "--output", help="pack folder (default: fractal-<colour>-<seed>.asciiwall here)")
     up = sub.add_parser("upgrade", help="bring a live fractal pack made earlier up to date (new shader, endless world, zoom-out)")
@@ -536,14 +569,26 @@ def main(argv=None):
     rc = sub.add_parser("recolor", help="new colours for a fractal pack; the fractal itself stays exactly as it is")
     rc.add_argument("pack")
     rc.add_argument("--color", help="the new main colour, e.g. '#34d399' (default: keep it)")
+    rc.add_argument("--palette", help="all five colours, ground first: #000000,#...")
     rc.add_argument("--shuffle", action="store_true", help="the next harmony of the same colour (drift, mono, accent)")
+    fi = sub.add_parser("finish", help="compute the full map of a draft deep zoom")
+    fi.add_argument("pack")
+    ps = sub.add_parser("palettes", help="the palettes round a colour (one per harmony), as JSON")
+    ps.add_argument("--color", required=True)
     sm = sub.add_parser("seamless", help="make an existing pack endless (blend its edges, edge: wrap)")
     sm.add_argument("pack")
     args = p.parse_args(argv)
     if args.cmd == "seamless":
         return seamless_pack(Path(args.pack))
     if args.cmd == "recolor":
-        return recolor_pack(Path(args.pack), args.color, args.shuffle)
+        return recolor_pack(Path(args.pack), args.color, args.shuffle, args.palette)
+    if args.cmd == "finish":
+        return finish_pack(Path(args.pack))
+    if args.cmd == "palettes":
+        import fractals
+        rgb = fractals.hex_rgb(args.color)
+        print(json.dumps([{"name": n, "colours": [fractals.hexs(c) for c in fractals.make_palette(rgb, i, n)]} for i, n in enumerate(fractals.HARMONIES)]))
+        return 0
     if args.cmd == "upgrade":
         return sum(upgrade_live(Path(p)) for p in args.pack)
     if args.cmd == "fractal":

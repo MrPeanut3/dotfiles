@@ -5,8 +5,8 @@
 #                                         a random fractal in that colour (fractal-<colour>-<seed>). --live: no picture, the shell computes
 #                                         it on the GPU and the pan moves through it for ever (live-<colour>-<seed>); --kind: deep, julia,
 #                                         juliapow, mandelbrot, multibrot, newton, sinejulia, newtonsin, kali, flow, smoke (all of them can be live)
-#     --zoom: a deep zoom (zoom-<colour>-<seed>): Super+Shift+scroll dives into the fractal; computed once, seconds to a couple of
-#     minutes. Every --kind but flow, smoke and kali (no new detail further in); none or formula: any of them.
+#     --zoom: a deep zoom (zoom-<colour>-<seed>): Super+Shift+scroll dives into the fractal; computed once, usually in seconds.
+#     Every --kind but flow, smoke and kali (no new detail further in); none or formula: any of them.
 #     Without --stage the pack goes straight to <wallpaper folder>/ASCII/ and the last line is "done <pack>".
 #     With --stage it is made in a cache folder instead and the last line is "staged <pack>": look at it first, then
 #   hc-ascii recolor <pack> <#rrggbb|shuffle>   new colours for a fractal pack, the fractal stays as it is (shuffle: the same colour,
@@ -55,7 +55,8 @@ delete)
     pack="$(readlink -f "$arg")"
     # only packs inside the wallpaper folder, nothing else
     walls="$(readlink -f "${HC_WALLPAPER_DIR:-$HOME/Pictures/Wallpapers}")"
-    [ -f "$pack/manifest.json" ] && case "$pack" in "$walls"/*.asciiwall) true ;; *) false ;; esac || { echo "not a pack in the wallpaper folder: $arg" >&2; exit 1; }
+    case "$pack" in "$walls"/*.asciiwall) mark=manifest.json ;; "$walls"/*.garden) mark=settings.json ;; *) mark="" ;; esac
+    [ -n "$mark" ] && [ -f "$pack/$mark" ] || { echo "not a pack in the wallpaper folder: $arg" >&2; exit 1; }
     state="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config/wallpapers.json"
     showing="$( [ -f "$state" ] && jq -r --arg p "$pack" 'to_entries[] | select(.value == $p) | .key' "$state" || true)"
     # the trash (gio); where that can't be (another filesystem), a trash folder of our own
@@ -138,5 +139,5 @@ while [ -e "$out" ]; do out="$dir/$name-$n.asciiwall"; n=$((n + 1)); done
 # an animated GIF has many frames: "match" is far too slow for those, "ramp" is fine
 style=match
 case "${img,,}" in *.gif) style=ramp ;; esac
-python "$conv" make "$img" -o "$out" --style "$style" >/dev/null
+python "$conv" make "$img" -o "$out" --style "$style" --framed >/dev/null
 echo "$verb $out"

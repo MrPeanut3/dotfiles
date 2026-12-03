@@ -16,6 +16,8 @@ ShellRoot {
     LazyLoader { active: Shell.open === "power"; PowerMenu {} }
     LazyLoader { active: Shell.open === "overview"; Overview {} }
     LazyLoader { active: Shell.open === "keys"; KeySheet {} }
-    LazyLoader { active: Shell.open === "wallpaper"; WallpaperPicker {} }
+    LazyLoader { active: Shell.open === "wallpaper"; QuickWall {} }
+    LazyLoader { active: Shell.open === "picker"; WallpaperPicker {} }
+    LazyLoader { active: Shell.studio; Studio {} }
     LazyLoader { active: Shell.open === "screenshot" && Shot.frozen !== ""; Screenshot {} }
 }
