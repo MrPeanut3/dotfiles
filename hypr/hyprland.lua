@@ -82,8 +82,9 @@ use("animations")
 hl.window_rule({ name = "suppress-maximize-events", match = { class = ".*" }, suppress_event = "maximize" })
 -- An app's own fullscreen (F11, a video's fullscreen button) stays inside its window: the app hides its
 -- toolbars and fills the window, but the window keeps its size and place on the canvas.
--- Super+Alt+F is still real fullscreen (hypr-canvas sets both states, patch 0024).
-hl.window_rule({ name = "fullscreen-in-window", match = { class = ".*" }, sync_fullscreen = false })
+-- Super+Alt+F is still real fullscreen (hypr-canvas sets both states, patches 0024-0025). While a window is
+-- in real fullscreen the rule is off, so the app's own exit (F11, Esc, a video's button) takes it out of it.
+hl.window_rule({ name = "fullscreen-in-window", match = { class = ".*", fullscreen = false }, sync_fullscreen = false })
 hl.window_rule({
     name = "fix-xwayland-drags",
     match = { class = "^$", title = "^$", xwayland = true, float = true, fullscreen = false, pin = false },

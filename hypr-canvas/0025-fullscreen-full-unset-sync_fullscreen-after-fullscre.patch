@@ -1,0 +1,62 @@
+From 748590bf8d43b1a08a9de16766a28cfbbfc48e60 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Fri, 4 Dec 2026 20:38:57 +0100
+Subject: [PATCH] fullscreen full: unset sync_fullscreen after
+ fullscreen_state, which turns it on above window rules (the app's own
+ fullscreen went real from then on)
+
+---
+ src/ipc.rs              | 8 +++++++-
+ tests/fullscreen_ipc.rs | 6 ++++--
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index b6b205d..ab0ebe0 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -129,9 +129,15 @@ pub fn top_expr(addr: &str) -> String {
+ /// Real fullscreen, and the app is told so too (internal and client state both 2, or both 0). With the
+ /// window rule `sync_fullscreen = false` (an app's own fullscreen stays inside its window), the plain
+ /// `fullscreen` dispatcher would cover the screen without telling the app.
++/// `fullscreen_state` also sets the window's sync_fullscreen to `internal == client` (Hyprland 0.57,
++/// ConfigActions.cpp), above window rules, so the app's own fullscreen would go real from then on:
++/// `set_prop ... unset` right after hands it back to the rule.
+ pub fn fullscreen_expr(addr: &str, on: bool) -> String {
+     let state = if on { 2 } else { 0 };
+-    format!(r#"hl.dsp.window.fullscreen_state({{ window = "address:{}", internal = {state}, client = {state} }})"#, safe(addr))
++    let w = safe(addr);
++    format!(
++        r#"function() hl.dispatch(hl.dsp.window.fullscreen_state({{ window = "address:{w}", internal = {state}, client = {state} }})) hl.dispatch(hl.dsp.window.set_prop({{ window = "address:{w}", prop = "sync_fullscreen", value = "unset" }})) end"#
++    )
+ }
+ 
+ pub fn focus_expr(addr: &str) -> String {
+diff --git a/tests/fullscreen_ipc.rs b/tests/fullscreen_ipc.rs
+index b794c57..d2b7ccd 100644
+--- a/tests/fullscreen_ipc.rs
++++ b/tests/fullscreen_ipc.rs
+@@ -12,6 +12,8 @@ const ANIM_ON: &str = r#"leaf = "windowsMove", enabled = true"#;
+ const ANIM_OFF: &str = r#"leaf = "windowsMove", enabled = false"#;
+ const FULL_ON: &str = r#"fullscreen_state({ window = "address:0xa", internal = 2, client = 2 })"#;
+ const FULL_OFF: &str = r#"fullscreen_state({ window = "address:0xa", internal = 0, client = 0 })"#;
++// fullscreen_state turns the window's sync_fullscreen back on; this hands it back to the window rule
++const SYNC_UNSET: &str = r#"set_prop({ window = "address:0xa", prop = "sync_fullscreen", value = "unset" })"#;
+ const UNZOOM_ON: &str = r#"unzoom("0xa", true)"#;
+ const UNZOOM_OFF: &str = r#"unzoom("0xa", false)"#;
+ const BIG: [i32; 4] = [26, 66, 948, 708];
+@@ -37,10 +39,10 @@ fn full_uses_real_fullscreen_and_either_key_leaves_it() {
+     for second in ["fullscreen near", "fullscreen full"] {
+         let mut f = fake(&format!("real-{}", second.replace(' ', "-")));
+         f.run("fullscreen full");
+-        order(&f.sent(), &[ANIM_ON, FULL_ON]);
++        order(&f.sent(), &[ANIM_ON, FULL_ON, SYNC_UNSET]);
+         f.put([0, 0, 1000, 800], 2);
+         f.run(second);
+-        order(&f.sent(), &[ANIM_ON, FULL_OFF]);
++        order(&f.sent(), &[ANIM_ON, FULL_OFF, SYNC_UNSET]);
+     }
+ }
+ 
+-- 
+2.56.1
+
