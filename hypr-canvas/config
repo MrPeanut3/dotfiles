@@ -6,5 +6,8 @@ open_size = 617x356
 gap = 16
 # on-screen px within which a dragged window (or a resized edge) snaps next to its neighbour, gap kept
 snap = 24
+# Don't glide the view to a window that gets focus off screen (a hover at the edge, an app asking for focus).
+# The overview and the launcher's WINDOWS mode still take you there (Windows.qml runs `hypr-canvas center`).
+follow = false
 # Window sizes are remembered per monitor and app when a window closes: ~/.local/state/hypr-canvas/sizes
 # (delete a line to forget one). A remembered size wins over open_size.

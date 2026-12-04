@@ -28,10 +28,17 @@ Singleton {
     // Hyprland 0.57 dispatches are Lua; Quickshell's Hyprland.dispatch doesn't get them through, hyprctl does
     function dispatch(expr) { Quickshell.execDetached(["hyprctl", "dispatch", expr]); }
     // A panel that held the keyboard (Alt+Tab, launcher, overview) hands focus back to the old window when it
-    // closes, so focus a moment later, after it is gone.
+    // closes, so focus a moment later, after it is gone. Then glide the view to it: the daemon doesn't follow
+    // focus on its own (follow = false in hypr-canvas/config), only when you pick a window here.
     property string pendingFocus: ""
     function focus(address) { root.pendingFocus = address; focusLater.restart(); }
-    Timer { id: focusLater; interval: 120; onTriggered: root.dispatch('hl.dsp.focus({ window = "address:' + root.pendingFocus + '" })') }
+    Timer {
+        id: focusLater; interval: 120
+        onTriggered: {
+            const addr = root.pendingFocus.replace(/[^0-9a-fx]/gi, "");
+            Quickshell.execDetached(["sh", "-c", "hyprctl dispatch 'hl.dsp.focus({ window = \"address:" + addr + "\" })' >/dev/null && " + Desk.cmd + " center"]);
+        }
+    }
 
     Process {
         id: proc
