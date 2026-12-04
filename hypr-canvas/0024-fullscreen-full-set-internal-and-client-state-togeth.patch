@@ -1,0 +1,49 @@
+From 872e3d0bfa3a25e3eab4734ff320bd9bb19bc3c2 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Fri, 4 Dec 2026 18:28:00 +0100
+Subject: [PATCH] fullscreen full: set internal and client state together
+ (fullscreen_state 2 2 / 0 0), so the app is told even with sync_fullscreen =
+ false
+
+---
+ src/ipc.rs              | 7 +++++--
+ tests/fullscreen_ipc.rs | 4 ++--
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 60c9814..b6b205d 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -126,9 +126,12 @@ pub fn top_expr(addr: &str) -> String {
+     format!(r#"hl.dsp.window.alter_zorder({{ window = "address:{}", mode = "top" }})"#, safe(addr))
+ }
+ 
++/// Real fullscreen, and the app is told so too (internal and client state both 2, or both 0). With the
++/// window rule `sync_fullscreen = false` (an app's own fullscreen stays inside its window), the plain
++/// `fullscreen` dispatcher would cover the screen without telling the app.
+ pub fn fullscreen_expr(addr: &str, on: bool) -> String {
+-    let what = if on { r#"mode = "fullscreen", action = "set""# } else { r#"action = "unset""# };
+-    format!(r#"hl.dsp.window.fullscreen({{ window = "address:{}", {what} }})"#, safe(addr))
++    let state = if on { 2 } else { 0 };
++    format!(r#"hl.dsp.window.fullscreen_state({{ window = "address:{}", internal = {state}, client = {state} }})"#, safe(addr))
+ }
+ 
+ pub fn focus_expr(addr: &str) -> String {
+diff --git a/tests/fullscreen_ipc.rs b/tests/fullscreen_ipc.rs
+index ea1e1fc..b794c57 100644
+--- a/tests/fullscreen_ipc.rs
++++ b/tests/fullscreen_ipc.rs
+@@ -10,8 +10,8 @@ const OLD_SIZE: &str = r#"resize({ window = "address:0xa", x = 400, y = 300, rel
+ const OLD_POS: &str = r#"move({ window = "address:0xa", x = 200, y = 200, relative = false })"#;
+ const ANIM_ON: &str = r#"leaf = "windowsMove", enabled = true"#;
+ const ANIM_OFF: &str = r#"leaf = "windowsMove", enabled = false"#;
+-const FULL_ON: &str = r#"fullscreen({ window = "address:0xa", mode = "fullscreen", action = "set" })"#;
+-const FULL_OFF: &str = r#"fullscreen({ window = "address:0xa", action = "unset" })"#;
++const FULL_ON: &str = r#"fullscreen_state({ window = "address:0xa", internal = 2, client = 2 })"#;
++const FULL_OFF: &str = r#"fullscreen_state({ window = "address:0xa", internal = 0, client = 0 })"#;
+ const UNZOOM_ON: &str = r#"unzoom("0xa", true)"#;
+ const UNZOOM_OFF: &str = r#"unzoom("0xa", false)"#;
+ const BIG: [i32; 4] = [26, 66, 948, 708];
+-- 
+2.56.1
+

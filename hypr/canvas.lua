@@ -12,6 +12,7 @@
 --   SUPER + arrows                jump to nearest window SUPER + SHIFT + arrows move focused window
 --   SUPER + SHIFT + C             center focused window
 --   SUPER + F / SUPER + ALT + F   window big with a gap / real fullscreen; either key puts it back
+--                                 (an app's own fullscreen stays inside its window: hyprland.lua)
 
 local bin = os.getenv("HOME") .. "/.local/bin/hypr-canvas"
 local mod = "SUPER"
