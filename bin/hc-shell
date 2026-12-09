@@ -1,0 +1,40 @@
+#!/bin/bash
+# Run the Quickshell shell (qs -c hyprland-config) and keep it running. Hyprland starts the shell through this.
+#
+# Every start and exit goes to ~/.local/state/hyprland-config/shell.log with qs's own stderr (timestamped),
+# so a shell that vanishes leaves its reason behind (crash, "Wayland connection broke", killed...).
+# After an unexpected exit the shell is started again. It is not restarted when it was stopped on purpose:
+# exit 0 (qs kill / Qt.quit) or SIGTERM/SIGINT (pkill, update.sh, install.sh undo). It gives up after 5 deaths
+# in 2 minutes, so a shell that can't start doesn't loop forever.
+state="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config"
+log="$state/shell.log"
+mkdir -p "$state"
+
+exec 9>"$state/shell.lock"
+flock -n 9 || { echo "hc-shell: already running" >&2; exit 0; }
+
+[ -f "$log" ] && tail -n 3000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"   # keep the log small
+
+stamp() { while IFS= read -r line; do printf '%(%F %T)T %s\n' -1 "$line"; done; }
+deaths=()
+while true; do
+    started=$(date +%s)
+    printf '%(%F %T)T === start qs -c hyprland-config\n' -1 >>"$log"
+    qs -c hyprland-config "$@" 9>&- </dev/null >/dev/null 2> >(stamp >>"$log")
+    code=$?
+    now=$(date +%s)
+    reason="exit code $code"
+    [ "$code" -gt 128 ] && [ "$code" -lt 160 ] && reason="killed by signal $((code - 128)) ($(kill -l $((code - 128)) 2>/dev/null))"
+    printf '%(%F %T)T === qs ended after %ss: %s\n' -1 "$((now - started))" "$reason" >>"$log"
+
+    case "$code" in 0|130|143) printf '%(%F %T)T === stopped on purpose, not restarting\n' -1 >>"$log"; exit 0 ;; esac
+
+    deaths+=("$now")
+    recent=0; for t in "${deaths[@]}"; do [ $((now - t)) -lt 120 ] && recent=$((recent + 1)); done
+    if [ "$recent" -ge 5 ]; then
+        printf '%(%F %T)T === died 5 times in 2 minutes, giving up\n' -1 >>"$log"
+        notify-send -u critical "Shell keeps crashing" "See ~/.local/state/hyprland-config/shell.log" 2>/dev/null
+        exit 1
+    fi
+    sleep 1
+done

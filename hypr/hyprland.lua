@@ -15,7 +15,7 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" 
 
 ---------------- autostart ----------------
 hl.on("hyprland.start", function()
-    hl.exec_cmd("qs -c hyprland-config")
+    hl.exec_cmd(home .. "/.local/bin/hc-shell")   -- runs qs -c hyprland-config, logs why it ever exits and starts it again
     hl.exec_cmd("wl-paste --type text --watch cliphist store")
     hl.exec_cmd("wl-paste --type image --watch cliphist store")
 end)

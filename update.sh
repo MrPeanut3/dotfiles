@@ -19,7 +19,7 @@ main() {   # a function, so the pull can't change this script while it runs
     if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
         pkill -f "^qs -c hyprland-config" || true
         sleep 0.5
-        setsid -f qs -c hyprland-config >/dev/null 2>&1 < /dev/null
+        setsid -f "$HOME/.local/bin/hc-shell" >/dev/null 2>&1 < /dev/null
     fi
     echo "Up to date. Log out (Super+M) and in again so everything new is loaded."
 }
