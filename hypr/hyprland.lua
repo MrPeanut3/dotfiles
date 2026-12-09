@@ -99,6 +99,8 @@ local mod = "SUPER"
 
 -- windows
 hl.bind(mod .. " + C", hl.dsp.window.close())
+-- hide the focused window (not closed), again: back where it was (bin/hc-hide)
+hl.bind(mod .. " + A", hl.dsp.exec_cmd(home .. "/.local/bin/hc-hide"))
 hl.bind(mod .. " + mouse:272", hl.dsp.window.drag(), { mouse = true })
 hl.bind(mod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
 

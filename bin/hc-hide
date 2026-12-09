@@ -1,0 +1,34 @@
+#!/bin/bash
+# Super+A: hide the focused window, press again to bring it back where it was (same monitor, spot and size).
+# Nothing is closed: the window waits on the special workspace "hidden", which is never shown.
+# While a window is hidden, the key brings it back; only then does it hide the next one.
+#   hc-hide           toggle (the focused window / the hidden one)
+#   hc-hide <address> hide that window (tests)
+set -euo pipefail
+state="${XDG_RUNTIME_DIR:-/tmp}/hc-hidden"
+d() { hyprctl dispatch "$1" >/dev/null; }
+
+# Bring back the hidden window, if it still exists.
+if [ -s "$state" ] && [ $# -eq 0 ]; then
+    read -r addr ws x y w h <"$state"
+    rm -f "$state"
+    if hyprctl clients -j | jq -e --arg a "$addr" 'any(.address == $a)' >/dev/null; then
+        d "hl.dsp.window.move({ window = \"address:$addr\", workspace = $ws, follow = false })"
+        d "hl.dsp.window.resize({ window = \"address:$addr\", x = $w, y = $h, relative = false })"
+        d "hl.dsp.window.move({ window = \"address:$addr\", x = $x, y = $y, relative = false })"
+        d "hl.dsp.focus({ window = \"address:$addr\" })"
+        exit 0
+    fi
+    # It was closed meanwhile: fall through and hide the focused one.
+fi
+
+if [ $# -gt 0 ]; then
+    win=$(hyprctl clients -j | jq -c --arg a "$1" '.[] | select(.address == $a)')
+else
+    win=$(hyprctl activewindow -j)
+fi
+info=$(jq -r 'select(.address != null and (.workspace.name | startswith("special:") | not))
+    | "\(.address) \(.workspace.id) \(.at[0]) \(.at[1]) \(.size[0]) \(.size[1])"' <<<"$win")
+[ -n "$info" ] || exit 0
+echo "$info" >"$state"
+d "hl.dsp.window.move({ window = \"address:${info%% *}\", workspace = \"special:hidden\", follow = false })"

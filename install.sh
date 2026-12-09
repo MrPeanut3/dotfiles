@@ -33,6 +33,7 @@ links=(
     "$repo/bin/hc-fractal|$HOME/.local/bin/hc-fractal"
     "$repo/bin/hc-orbit|$HOME/.local/bin/hc-orbit"
     "$repo/bin/hc-shell|$HOME/.local/bin/hc-shell"
+    "$repo/bin/hc-hide|$HOME/.local/bin/hc-hide"
     # Wallpaper Studio in the launcher
     "$repo/wallpaper-studio.desktop|${XDG_DATA_HOME:-$HOME/.local/share}/applications/wallpaper-studio.desktop"
     # GTK 4 / libadwaita apps (Nautilus): bin/palette.py writes the stylesheet (wallpaper colours + gtk/gtk.css)

@@ -23,7 +23,7 @@ PanelWindow {
     HyprlandFocusGrab { active: true; windows: Shell.grabWindows(win); onCleared: Shell.close() }
 
     readonly property var groups: [
-        ["Windows", [[["Super", "C"], "Close"], [["Super", "F"], "Enlarge"], [["Super", "Alt", "F"], "Fullscreen"], [["Super", "Drag"], "Move"],
+        ["Windows", [[["Super", "C"], "Close"], [["Super", "F"], "Enlarge"], [["Super", "Alt", "F"], "Fullscreen"], [["Super", "A"], "Hide / bring back"], [["Super", "Drag"], "Move"],
                      [["Super", "Right drag"], "Resize"], [["Super", "Side front"], "Grow 1.2×"], [["Super", "Side rear"], "Shrink"],
                      [["Alt", "Tab"], "Glide to the next window"], [["Super", "Q"], "Terminal"],
                      [["Super", "E"], "Files"], [["Super", "B"], "Browser"]]],
