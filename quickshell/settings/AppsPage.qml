@@ -5,8 +5,8 @@ import qs
 // Which app opens what, and what starts with the desktop.
 Page {
     id: page
-    title: "Apps"
-    hint: "Which app opens what, and what starts by itself"
+    title: "Applications"
+    hint: "Default and startup applications"
     readonly property var apps: DesktopEntries.applications.values.filter(a => !a.noDisplay).sort((a, b) => a.name.localeCompare(b.name))
     function kind(cat, always) {
         const l = apps.filter(a => a.categories.indexOf(cat) >= 0).map(a => [a.id, a.name]);
@@ -15,29 +15,29 @@ Page {
     readonly property var startup: Prefs.get("startup", [])
 
     Group {
-        title: "Default apps"
-        Line { title: "Browser"; Choice { key: "browser"; start: "firefox"; options: page.kind("WebBrowser", ["firefox", "Firefox"]) } Keycaps { keys: ["Super", "B"] } }
+        title: "Default applications"
+        Line { title: "Web browser"; Choice { key: "browser"; start: "firefox"; options: page.kind("WebBrowser", ["firefox", "Firefox"]) } Keycaps { keys: ["Super", "B"] } }
         Line { title: "Terminal"; Choice { key: "terminal"; start: "kitty"; options: page.kind("TerminalEmulator", ["kitty", "kitty"]) } Keycaps { keys: ["Super", "Q"] } }
-        Line { title: "Files"; Choice { key: "files"; start: "org.gnome.Nautilus"; options: page.kind("FileManager", ["org.gnome.Nautilus", "Files"]) } Keycaps { keys: ["Super", "E"] } }
+        Line { title: "File manager"; Choice { key: "files"; start: "org.gnome.Nautilus"; options: page.kind("FileManager", ["org.gnome.Nautilus", "Files"]) } Keycaps { keys: ["Super", "E"] } }
     }
     Group {
-        title: "Start with the desktop"
-        Line { visible: page.startup.length === 0; title: "Nothing yet" }
+        title: "Startup applications"
+        Line { visible: page.startup.length === 0; title: "No startup applications" }
         Repeater {
             model: page.startup
             Line { required property var modelData; title: modelData[1]; Btn { icon: "trash"; onClicked: Prefs.set("startup", page.startup.filter(a => a[0] !== modelData[0])) } }
         }
     }
-    Btn { icon: "plus"; text: "Add an app"; onClicked: Prefs.show(add) }
+    Btn { icon: "plus"; text: "Add application"; onClicked: Prefs.show(add) }
 
     Component {
         id: add
         Sheet {
             id: a
-            title: "Start with the desktop"
+            title: "Add startup application"
             function begin() { find.take(); }
             function put(app) { if (!page.startup.some(s => s[0] === app.id)) Prefs.set("startup", page.startup.concat([[app.id, app.name]])); Prefs.hide(); }
-            Field { id: find; width: parent.width; icon: "magnifying-glass"; hint: "Search apps"; onAccepted: if (list.model.length) a.put(list.model[0]) }
+            Field { id: find; width: parent.width; icon: "magnifying-glass"; hint: "Search applications"; onAccepted: if (list.model.length) a.put(list.model[0]) }
             ListView {
                 id: list
                 width: parent.width; height: 280; clip: true; interactive: false

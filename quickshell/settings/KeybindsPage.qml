@@ -6,7 +6,7 @@ import qs
 Page {
     id: page
     title: "Keybinds"
-    hint: "Click a shortcut to change it"
+    hint: "Select a shortcut to reassign it"
     readonly property var all: [].concat(...Shortcuts.groups.map(g => g[1]))
     function keysOf(b) { return Prefs.get("bind:" + b[1], b[0]); }
     function same(a, b) { return a.join("+").toLowerCase() === b.join("+").toLowerCase(); }
@@ -33,7 +33,7 @@ Page {
             }
         }
     }
-    Btn { icon: "plus"; text: "New shortcut"; onClicked: Prefs.show(press, { bind: null }) }
+    Btn { icon: "plus"; text: "Add shortcut"; onClicked: Prefs.show(press, { bind: null }) }
 
     Component {
         id: press
@@ -42,8 +42,8 @@ Page {
             property var bind: null
             property var keys: []
             readonly property var taken: keys.length ? page.all.find(b => (!bind || b[1] !== bind[1]) && page.same(page.keysOf(b), keys)) || null : null
-            title: bind ? bind[1] : "New shortcut"
-            hint: "Press the new keys. Escape cancels."
+            title: bind ? bind[1] : "Add shortcut"
+            hint: "Press the new key combination, or Escape to cancel."
             function begin() { catcher.forceActiveFocus(); }
             // while this is open the desktop's own shortcuts are switched off, so they can be pressed here
             ShortcutInhibitor { window: p.QsWindow?.window ?? null; enabled: true }
@@ -52,7 +52,7 @@ Page {
                 width: parent.width; height: 84
                 color: Theme.raised; border.width: 1; border.color: activeFocus ? Theme.accent : Theme.line
                 Keycaps { anchors.centerIn: parent; keys: p.keys.length ? p.keys : p.bind ? page.keysOf(p.bind) : []; opacity: p.keys.length ? 1 : 0.4 }
-                T { anchors.centerIn: parent; visible: !p.keys.length && !p.bind; text: "Waiting for keys…"; color: Theme.muted }
+                T { anchors.centerIn: parent; visible: !p.keys.length && !p.bind; text: "Waiting for input…"; color: Theme.muted }
                 readonly property var named: ({ [Qt.Key_Space]: "Space", [Qt.Key_Tab]: "Tab", [Qt.Key_Backtab]: "Tab", [Qt.Key_Return]: "Enter", [Qt.Key_Backspace]: "Backspace", [Qt.Key_Delete]: "Delete",
                     [Qt.Key_Left]: "Left", [Qt.Key_Right]: "Right", [Qt.Key_Up]: "Up", [Qt.Key_Down]: "Down", [Qt.Key_Print]: "Print", [Qt.Key_Home]: "Home", [Qt.Key_End]: "End" })
                 Keys.onPressed: e => {
@@ -71,7 +71,7 @@ Page {
             }
             Row { visible: !!p.taken; spacing: 8
                 Icon { name: "warning"; size: 16 }
-                T { height: 16; text: p.taken ? "Already used for: " + p.taken[1] : ""; font.pixelSize: 12 } }
+                T { height: 16; text: p.taken ? "Already assigned to: " + p.taken[1] : ""; font.pixelSize: 12 } }
             buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() },
                        Btn { text: "Save"; on: p.keys.length > 0 && !p.taken; onClicked: { if (!on) return; if (p.bind) Prefs.set("bind:" + p.bind[1], p.keys); Prefs.hide(); } } ]
         }

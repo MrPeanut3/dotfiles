@@ -4,8 +4,8 @@ import qs
 // Wi-Fi networks and the cable, from NetworkManager.
 Page {
     id: page
-    title: "Internet"
-    hint: "Wi-Fi and cable"
+    title: "Network"
+    hint: "Wi-Fi and Ethernet"
 
     readonly property bool wifi: !!Prefs.get("wifi", true)
     // nmcli -t writes ":" inside a value as "\:"; the name comes last, so only the first three are split off
@@ -27,13 +27,13 @@ Page {
 
     Group {
         Line { icon: "wifi-high"; title: "Wi-Fi"; strong: true; hint: page.wifi ? "On" : "Off"; Toggle { key: "wifi"; start: true } }
-        Line { icon: "network"; title: "Cable"; strong: true; visible: !!page.cable
-            hint: page.cable && page.cable[2] === "connected" ? "Connected" : "Not plugged in" }
+        Line { icon: "network"; title: "Ethernet"; strong: true; visible: !!page.cable
+            hint: page.cable && page.cable[2] === "connected" ? "Connected" : "Disconnected" }
     }
     Group {
-        title: "Networks"
+        title: "Available networks"
         visible: page.wifi
-        Line { visible: page.networks.length === 0; title: scan.done ? "No networks found" : "Looking for networks…" }
+        Line { visible: page.networks.length === 0; title: scan.done ? "No networks found" : "Scanning…" }
         Repeater {
             model: page.networks
             Line {
@@ -41,7 +41,7 @@ Page {
                 required property var modelData
                 icon: "wifi-high"
                 title: modelData.name; strong: modelData.on
-                hint: modelData.on ? "Connected" : modelData.locked ? "Needs a password" : "Open"
+                hint: modelData.on ? "Connected" : modelData.locked ? "Secured" : "Open"
                 clickable: true
                 onClicked: Prefs.show(modelData.on ? details : modelData.locked ? password : details, { net: modelData })
                 T { height: 24; text: net.modelData.signal + " %"; font.pixelSize: 12; color: Theme.muted }
@@ -53,8 +53,8 @@ Page {
     Row {
         visible: page.wifi
         spacing: 8
-        Btn { icon: "arrow-clockwise"; text: "Look again"; onClicked: scan.running = true }
-        Btn { icon: "plus"; text: "Hidden network"; onClicked: Prefs.show(password, { net: null }) }
+        Btn { icon: "arrow-clockwise"; text: "Rescan"; onClicked: scan.running = true }
+        Btn { icon: "plus"; text: "Add hidden network"; onClicked: Prefs.show(password, { net: null }) }
     }
 
     Component {
@@ -62,12 +62,12 @@ Page {
         Sheet {
             id: ask
             property var net: null
-            title: net ? "Connect to " + net.name : "Connect to a hidden network"
-            hint: net ? "This network needs a password." : "Type its name exactly, and its password."
+            title: net ? "Connect to " + net.name : "Add hidden network"
+            hint: net ? "Enter the network password." : "Enter the network name (SSID) and password."
             function begin() { if (net) pass.take(); else name.take(); }
-            Field { id: name; visible: !ask.net; width: parent.width; icon: "wifi-high"; hint: "Network name"; onAccepted: pass.take() }
+            Field { id: name; visible: !ask.net; width: parent.width; icon: "wifi-high"; hint: "Network name (SSID)"; onAccepted: pass.take() }
             Field { id: pass; width: parent.width; icon: "lock"; hint: "Password"; secret: !seen.on; onAccepted: Prefs.hide() }
-            Row { spacing: 10; Toggle { id: seen; onToggled: on = !on } T { height: 24; text: "Show the password"; font.pixelSize: 12 } }
+            Row { spacing: 10; Toggle { id: seen; onToggled: on = !on } T { height: 24; text: "Show password"; font.pixelSize: 12 } }
             buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Connect"; on: true; onClicked: Prefs.hide() } ]
         }
     }
@@ -76,7 +76,7 @@ Page {
         Sheet {
             property var net
             title: net.name
-            hint: (net.on ? "Connected" : "Open network: others can see what you send") + " · signal " + net.signal + " %"
+            hint: (net.on ? "Connected" : "Open network, traffic is not encrypted") + " · Signal strength " + net.signal + " %"
             buttons: [ Btn { text: "Forget"; visible: net.on; onClicked: Prefs.hide() }, Btn { text: "Close"; onClicked: Prefs.hide() },
                        Btn { text: net.on ? "Disconnect" : "Connect"; on: true; onClicked: Prefs.hide() } ]
         }

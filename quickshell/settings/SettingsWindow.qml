@@ -63,7 +63,7 @@ FloatingWindow {
                     MouseArea { id: tm; enabled: !tab.heading; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: Prefs.go(tab.modelData[0]) }
                 }
             }
-            T { visible: tabs.count === 0; x: 20; y: 66; height: 22; text: "Nothing found"; color: Theme.muted }
+            T { visible: tabs.count === 0; x: 20; y: 66; height: 22; text: "No results"; color: Theme.muted }
         }
         Rectangle { x: side.width; width: 1; height: parent.height; color: Theme.line }
 

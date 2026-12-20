@@ -7,7 +7,7 @@ import qs
 Page {
     id: page
     title: "Display"
-    hint: "Monitors, resolution and night light"
+    hint: "Monitors, resolution and colour temperature"
 
     property var mons: []
     property string picked: ""
@@ -75,7 +75,7 @@ Page {
                     Column {
                         anchors.centerIn: parent; width: parent.width - 12; spacing: 2
                         T { width: parent.width; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: screenBox.modelData.name; font.weight: Font.Medium }
-                        T { width: parent.width; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: screenBox.modelData.name === page.primary ? "Main" : ""; visible: text !== ""; font.pixelSize: 11; color: Theme.muted }
+                        T { width: parent.width; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight; text: screenBox.modelData.name === page.primary ? "Primary" : ""; visible: text !== ""; font.pixelSize: 11; color: Theme.muted }
                     }
                     MouseArea {
                         anchors.fill: parent; cursorShape: Qt.SizeAllCursor; drag.target: screenBox
@@ -88,7 +88,7 @@ Page {
     }
     Group {
         title: page.mon ? page.mon.label + (page.mon.label === page.mon.name ? "" : "  ·  " + page.mon.name) : "Monitor"
-        Line { title: "Main monitor"; hint: "The mouse and the login screen start here"
+        Line { title: "Primary display"; hint: "Used for the login screen and initial cursor position"
             Toggle { on: page.picked === page.primary; onToggled: page.primary = page.picked } }
         Line { title: "Resolution"
             Choice { start: page.mon ? page.mon.size : ""; options: page.each(page.modes.map(m => m.size)).map(s => [s, s.replace("x", " × ")])
@@ -96,16 +96,16 @@ Page {
         Line { title: "Refresh rate"
             Choice { start: page.mon ? page.mon.hz : 0; options: page.each(page.modes.filter(m => m.size === page.mon.size).map(m => m.hz)).sort((a, b) => b - a).map(h => [h, h + " Hz"])
                 onPicked: v => page.tryOut({ hz: v }) } }
-        Line { title: "Size of everything"; hint: "Bigger text, buttons and windows"
+        Line { title: "Scale"
             Choice { start: page.mon ? page.mon.scale : 1; options: [1, 1.25, 1.5, 1.75, 2].map(s => [s, s * 100 + " %"]); onPicked: v => page.tryOut({ scale: v }) } }
-        Line { title: "Turned"
-            Choice { start: page.mon ? page.mon.turn : 0; options: [[0, "No"], [1, "90° right"], [2, "Upside down"], [3, "90° left"]]; onPicked: v => page.tryOut({ turn: v }) } }
+        Line { title: "Orientation"
+            Choice { start: page.mon ? page.mon.turn : 0; options: [[0, "Landscape"], [1, "Portrait"], [2, "Landscape (flipped)"], [3, "Portrait (flipped)"]]; onPicked: v => page.tryOut({ turn: v }) } }
     }
     Group {
         title: "Night light"
-        Line { icon: "moon-stars"; title: "Night light"; hint: "Warmer colours, easier on the eyes"; Toggle { key: "night"; start: NightLight.on } }
-        Line { title: "Warmth"; off: !Prefs.get("night", NightLight.on); Amount { key: "kelvin"; start: 4000; from: 2500; to: 6000; step: 100; say: v => v + " K" } }
-        Line { title: "When"; off: !Prefs.get("night", NightLight.on); Choice { key: "nightWhen"; start: "always"; options: [["always", "Always while on"], ["evening", "From evening to morning"]] } }
+        Line { icon: "moon-stars"; title: "Night light"; hint: "Reduces blue light"; Toggle { key: "night"; start: NightLight.on } }
+        Line { title: "Colour temperature"; off: !Prefs.get("night", NightLight.on); Amount { key: "kelvin"; start: 4000; from: 2500; to: 6000; step: 100; say: v => v + " K" } }
+        Line { title: "Schedule"; off: !Prefs.get("night", NightLight.on); Choice { key: "nightWhen"; start: "always"; options: [["always", "Always on"], ["sunset", "Sunset to sunrise"]] } }
     }
 
     Component {
@@ -115,11 +115,11 @@ Page {
             property var before
             property int secs: 15
             property bool kept: false
-            title: "Keep this?"
-            hint: "Goes back to how it was in " + secs + " s."
+            title: "Keep these display settings?"
+            hint: "Reverting to the previous settings in " + secs + " seconds."
             Component.onDestruction: if (!kept) page.mons = before
             Timer { interval: 1000; repeat: true; running: true; onTriggered: if (--k.secs <= 0) Prefs.hide() }
-            buttons: [ Btn { text: "Go back"; onClicked: Prefs.hide() }, Btn { text: "Keep"; on: true; onClicked: { k.kept = true; Prefs.hide(); } } ]
+            buttons: [ Btn { text: "Revert"; onClicked: Prefs.hide() }, Btn { text: "Keep changes"; on: true; onClicked: { k.kept = true; Prefs.hide(); } } ]
         }
     }
 }

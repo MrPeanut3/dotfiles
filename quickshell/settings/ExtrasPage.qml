@@ -5,18 +5,18 @@ import qs
 Page {
     id: page
     title: "Extras"
-    hint: "Optional features. Off until you switch them on"
+    hint: "Optional features, disabled by default"
     // SKETCH: examples of what could go here; none of them is in this branch
     readonly property var extras: [
-        { id: "discord", name: "Discord shortcut", icon: "command", about: "Super+D opens Discord", options: [] },
-        { id: "loginpad", name: "Numpad at login", icon: "keyboard", about: "Type your password on the numpad", root: true, options: [] },
-        { id: "stealth", name: "Stealth mode", icon: "moon-stars", about: "The PC looks asleep but keeps working", root: true,
-          options: [["Screens go dark", true], ["Keyboard lights go out", true], ["Sound off", true]] }
+        { id: "discord", name: "Discord shortcut", icon: "command", about: "Open Discord with Super+D", options: [] },
+        { id: "loginpad", name: "Login screen numpad", icon: "keyboard", about: "Enable numpad input on the login screen", root: true, options: [] },
+        { id: "stealth", name: "Stealth mode", icon: "moon-stars", about: "Turns off displays and lighting while applications keep running", root: true,
+          options: [["Turn off displays", true], ["Turn off keyboard lighting", true], ["Mute audio", true]] }
     ]
     function flip(e) { if (!Prefs.get("extra:" + e.id, false) && e.root) Prefs.show(install, { extra: e }); else Prefs.set("extra:" + e.id, !Prefs.get("extra:" + e.id, false)); }
 
     Group {
-        title: "Examples"
+        title: "Optional features"
         Repeater {
             model: page.extras
             Line {
@@ -24,7 +24,7 @@ Page {
                 required property var modelData
                 readonly property bool on: !!Prefs.get("extra:" + modelData.id, false)
                 icon: modelData.icon; title: modelData.name; strong: true; hint: modelData.about
-                Btn { visible: line.on && line.modelData.options.length > 0; icon: "gear"; text: "Set up"; onClicked: Prefs.show(setup, { extra: line.modelData }) }
+                Btn { visible: line.on && line.modelData.options.length > 0; icon: "gear"; text: "Configure"; onClicked: Prefs.show(setup, { extra: line.modelData }) }
                 Toggle { on: line.on; onToggled: page.flip(line.modelData) }
             }
         }
@@ -34,9 +34,9 @@ Page {
         id: install
         Sheet {
             property var extra
-            title: "Switch on " + extra.name + "?"
-            hint: "It changes the system, so it asks for your password. Switching it off undoes it."
-            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Switch on"; on: true; onClicked: { Prefs.set("extra:" + extra.id, true); Prefs.hide(); } } ]
+            title: "Enable " + extra.name + "?"
+            hint: "This feature requires administrator permission. Disabling it reverts all changes."
+            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Enable"; on: true; onClicked: { Prefs.set("extra:" + extra.id, true); Prefs.hide(); } } ]
         }
     }
     Component {

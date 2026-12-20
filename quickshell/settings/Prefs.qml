@@ -15,18 +15,18 @@ Singleton {
     // id, name, icon, what the search also finds it by; a string starts a group
     readonly property var pages: [
         "Connections",
-        ["internet", "Internet", "wifi-high", "wifi wi-fi network ethernet cable password"],
+        ["internet", "Network", "wifi-high", "internet wifi wi-fi network ethernet cable password"],
         ["bluetooth", "Bluetooth", "bluetooth", "headphones pair device"],
         "Devices",
-        ["display", "Display", "monitor", "screen resolution refresh rate hz scale night light"],
+        ["display", "Display", "monitor", "screen resolution refresh rate hz scale orientation rotate primary night light color colour temperature"],
         ["sound", "Sound", "speaker-high", "volume microphone output input audio"],
-        ["input", "Mouse & keyboard", "mouse", "layout language speed scroll touchpad num lock repeat"],
+        ["input", "Mouse & keyboard", "mouse", "input layout language pointer speed acceleration natural scrolling touchpad num lock repeat"],
         ["keybinds", "Keybinds", "keyboard", "shortcuts keys super hotkeys"],
         "Desktop",
         ["appearance", "Appearance", "palette", "wallpaper colours blur transparency animations theme"],
         ["notifications", "Notifications", "bell", "do not disturb popups"],
-        ["power", "Lock & power", "lock", "screen saver sleep suspend password"],
-        ["apps", "Apps", "app-window", "default browser terminal files autostart startup"],
+        ["power", "Lock & power", "lock", "screen saver sleep suspend idle password"],
+        ["apps", "Applications", "app-window", "apps default browser terminal files autostart startup"],
         "System",
         ["extras", "Extras", "puzzle-piece", "optional features add-ons"],
         ["about", "About", "info", "version update system"]

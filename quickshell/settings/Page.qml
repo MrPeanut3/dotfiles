@@ -20,7 +20,7 @@ Flickable {
             width: parent.width; height: 48
             T { height: 28; text: p.title; font.pixelSize: 20; font.weight: Font.Medium }
             T { y: 28; height: 20; width: parent.width; elide: Text.ElideRight; text: p.hint; color: Theme.muted; font.pixelSize: 12 }
-            T { anchors.right: parent.right; height: 28; text: p.live ? "Works already" : "Sketch: changes nothing yet"; color: Theme.muted; font.pixelSize: 11 }
+            T { anchors.right: parent.right; height: 28; text: p.live ? "" : "Preview"; color: Theme.muted; font.pixelSize: 11 }
         }
         Column { id: groups; width: parent.width; spacing: 22 }
     }
