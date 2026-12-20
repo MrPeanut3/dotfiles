@@ -3,8 +3,9 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Services.SystemTray
+import "settings"
 
-// The bar: a rounded island floating Theme.gap below the top edge. Power at the far left, then the
+// The bar: a rounded island floating Theme.gap below the top edge. Power and Settings at the far left, then the
 // focused window (no workspaces: the desktop is endless), the volume OSD in the middle while it shows,
 // status cells on the right. The transparent strip around the island lets clicks through (mask).
 PanelWindow {
@@ -39,10 +40,20 @@ PanelWindow {
             onClicked: Shell.toggle("power", bar.name)
         }
 
+        // next to it: the Settings window
+        BarCell {
+            id: gear
+            x: power.x + power.width + 2
+            icon: "gear"
+            tip: "Settings"
+            opened: Prefs.open
+            onClicked: { Shell.close(); if (Prefs.open) Prefs.close(); else Prefs.open = true; }
+        }
+
         // left: focused window, "class  title"; fades when it changes
         Row {
             id: titleRow
-            x: power.x + power.width + 10
+            x: gear.x + gear.width + 10
             height: Theme.bar
             spacing: 8
             width: Math.max(0, cells.x - x - Theme.pad)
@@ -81,7 +92,7 @@ PanelWindow {
         ScreenshotBar { visible: Shell.open === "screenshot" && Shell.screenName === bar.name; anchors.horizontalCenter: parent.horizontalCenter }
 
         // a click on the bar's empty part closes whatever menu is open
-        MouseArea { anchors { left: power.right; top: parent.top; bottom: parent.bottom; right: cells.left } z: -1; onClicked: Shell.close() }
+        MouseArea { anchors { left: gear.right; top: parent.top; bottom: parent.bottom; right: cells.left } z: -1; onClicked: Shell.close() }
 
         // right: status cells; from the right: clock, system, notifications, volume, tray
         Row {
