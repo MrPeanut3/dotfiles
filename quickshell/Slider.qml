@@ -7,6 +7,7 @@ Item {
     property real to: 1
     property real step: 0.01
     property real value: 0
+    property bool wheel: true      // off on a page that scrolls: the wheel then belongs to the page
     signal moved(real v)
     implicitHeight: 24
     readonly property real share: Math.max(0, Math.min(1, (value - from) / (to - from)))
@@ -22,6 +23,6 @@ Item {
         preventStealing: true
         onPressed: e => s.take(s.from + (e.x - 5) / (width - 10) * (s.to - s.from))
         onPositionChanged: e => { if (pressed) s.take(s.from + (e.x - 5) / (width - 10) * (s.to - s.from)); }
-        onWheel: e => s.take(s.value + (e.angleDelta.y > 0 ? s.step : -s.step) * 2)
+        onWheel: e => { if (!s.wheel) e.accepted = false; else s.take(s.value + (e.angleDelta.y > 0 ? s.step : -s.step) * 2); }
     }
 }

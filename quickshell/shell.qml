@@ -1,6 +1,7 @@
 //@ pragma UseQApplication
 import QtQuick
 import Quickshell
+import "settings"
 
 // hyprland-config: Lukas's soft Quickshell desktop: floating rounded panels, blur, everything eases. Every colour comes from the wallpaper.
 ShellRoot {
@@ -19,5 +20,6 @@ ShellRoot {
     LazyLoader { active: Shell.open === "wallpaper"; QuickWall {} }
     LazyLoader { active: Shell.open === "picker"; WallpaperPicker {} }
     LazyLoader { active: Shell.studio; Studio {} }
+    LazyLoader { active: Prefs.open; SettingsWindow {} }
     LazyLoader { active: Shell.open === "screenshot" && Shot.frozen !== ""; Screenshot {} }
 }
