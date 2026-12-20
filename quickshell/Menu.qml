@@ -42,7 +42,7 @@ PanelWindow {
             width: parent.width
             readonly property string what: Shell.open
             sourceComponent: what === "clock" ? clock : what === "system" ? system
-                : what === "volume" ? volume : what === "tray" ? tray : notifications
+                : what === "volume" ? volume : what === "brightness" ? brightness : what === "tray" ? tray : notifications
             onLoaded: { item.opacity = 0; fadeIn.target = item; fadeIn.restart(); }
             NumberAnimation { id: fadeIn; property: "opacity"; from: 0; to: 1; duration: Theme.med; easing.type: Easing.OutCubic }
         }
@@ -71,4 +71,5 @@ PanelWindow {
     }
     Component { id: tray; TrayMenu { width: body.width; maxHeight: win.room - 120 } }
     Component { id: volume; VolumeMenu { width: body.width } }
+    Component { id: brightness; BrightnessMenu { width: body.width } }
 }

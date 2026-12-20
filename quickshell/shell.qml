@@ -24,5 +24,6 @@ ShellRoot {
     LazyLoader { active: Shell.open === "picker"; WallpaperPicker {} }
     LazyLoader { active: Shell.studio; Studio {} }
     LazyLoader { active: Prefs.open; SettingsWindow {} }
+    LazyLoader { active: Shell.music; MusicApp {} }
     LazyLoader { active: Shell.open === "screenshot" && Shot.frozen !== ""; Screenshot {} }
 }

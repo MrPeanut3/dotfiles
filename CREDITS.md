@@ -30,10 +30,17 @@ If the painting is yours, or you know whose it is, open an issue: it will be cre
 | [grim](https://gitlab.freedesktop.org/emersion/grim), [slurp](https://github.com/emersion/slurp), [satty](https://github.com/gabm/satty), [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder) | screenshots and recording | their own |
 | [wl-clipboard](https://github.com/bugaevc/wl-clipboard), [cliphist](https://github.com/sentriz/cliphist), [Qalculate!](https://qalculate.github.io), [jq](https://jqlang.org) | clipboard, calculator, plumbing | their own |
 | [Pillow](https://python-pillow.org), [NumPy](https://numpy.org), [ImageMagick](https://imagemagick.org) | colours and ASCII wallpapers | their own |
+| [PipeWire](https://pipewire.org) filter-chain, [WirePlumber](https://gitlab.freedesktop.org/pipewire/wireplumber) | Music's equalizer, the volume and device menus | MIT |
 | [Papirus](https://github.com/PapirusDevelopmentTeam/papirus-icon-theme), [adw-gtk3](https://github.com/lassekongo83/adw-gtk3), [JetBrains Mono](https://www.jetbrains.com/lp/mono/) Nerd Font, [Noto](https://fonts.google.com/noto) | icons, theme, fonts | their own |
 | [Firefox](https://www.mozilla.org/firefox/), [Nautilus](https://apps.gnome.org/Nautilus/), [btop](https://github.com/aristocratos/btop), [nvtop](https://github.com/Syllo/nvtop), [Mission Center](https://missioncenter.io), [Blueman](https://github.com/blueman-project/blueman) | apps | their own |
 
 The full list is [packages.txt](packages.txt).
+
+## Services
+
+Music asks [Spotify's Web API](https://developer.spotify.com/documentation/web-api) for your library and to control playback,
+and [LRCLIB](https://lrclib.net) for synced lyrics (it sends the song's title, artist, album and length). Its Spotify
+code started as a port of [Pluck](https://github.com/MrPeanut3/pluck), by the same author.
 
 ## Ideas
 

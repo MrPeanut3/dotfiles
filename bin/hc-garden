@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Garden wallpapers (the wallpaper picker's Garden tab).
+"""Garden wallpapers (Wallpaper Studio's Garden page, and the old picker's Garden tab).
 
     hc-garden atlas                    make the glyph atlases (one per character size), print their folder
-    hc-garden set <monitor> <json>     save that monitor's garden settings and make it its wallpaper
+    hc-garden set <monitor> <json>     keep the garden in the library (the same one if it is there already) and make it that monitor's wallpaper
     hc-garden save <json> [<folder>]   keep a garden as a wallpaper in <wallpaper folder>/Garden/ (or rewrite that one); prints the folder
+    hc-garden import                   move the old picker's gardens (<state>/garden/<monitor>.garden) into the library; monitors showing one follow it
 
-A monitor's garden is a folder <state>/garden/<monitor>.garden with settings.json (the shell watches it) and source.png
-(what the desktop colours are made from). Needs python-pillow and python-numpy.
+A garden is a folder <name>.garden in <wallpaper folder>/Garden/ with settings.json (the shell watches it), source.png (what the desktop
+colours are made from) and preview.png (its picture, taken by the Studio). Needs python-pillow and python-numpy.
 """
 import json
 import os
@@ -78,6 +79,27 @@ def source_image(colour, path):
     img.save(path)
 
 
+def read_settings(folder):
+    try:
+        return clean(json.loads((folder / "settings.json").read_text()))
+    except (OSError, ValueError):
+        return None
+
+
+def keep(settings):
+    """The library's garden with exactly these settings, made if there is none."""
+    home = WALLS / "Garden"
+    for old in sorted(home.glob("*.garden")) if home.is_dir() else []:
+        if read_settings(old) == settings:
+            return old.resolve()
+    stem = f"{settings['flower']}-{settings['colour'][1:]}-{int(settings['seed'])}"
+    out, n = home / (stem + ".garden"), 2
+    while out.exists():
+        out, n = home / f"{stem}-{n}.garden", n + 1
+    write_garden(out, settings)
+    return out.resolve()
+
+
 def set_garden(monitor, text):
     if not re.fullmatch(r"[A-Za-z0-9._-]+", monitor) or monitor.startswith("."):
         sys.exit(f"not a monitor name: {monitor}")
@@ -86,13 +108,33 @@ def set_garden(monitor, text):
     except ValueError:
         sys.exit("settings are not JSON")
     atlas()
-    folder = STATE / f"{monitor}.garden"
-    folder.mkdir(parents=True, exist_ok=True)
-    source_image(settings["colour"], folder / "source.png")
-    tmp = folder / "settings.json.tmp"
-    tmp.write_text(json.dumps(settings) + "\n")
-    tmp.replace(folder / "settings.json")
+    folder = keep(settings)
     subprocess.run([str(REPO / "bin" / "hc-wallpaper"), monitor, str(folder)], check=True)
+    print(folder)
+
+
+def import_old():
+    """The old picker kept one garden per monitor in the state folder: each goes into the library, and a monitor showing it shows
+    the library's one instead. The old folder is removed when it holds nothing but what hc-garden wrote."""
+    shown_file = STATE.parent / "wallpapers.json"
+    for old in sorted(STATE.glob("*.garden")):
+        settings = read_settings(old)
+        if settings is None:
+            continue
+        atlas()
+        new = keep(settings)
+        try:
+            shown = json.loads(shown_file.read_text())
+        except (OSError, ValueError):
+            shown = {}
+        for monitor, path in shown.items():
+            if isinstance(path, str) and Path(path).resolve() == old.resolve():
+                subprocess.run([str(REPO / "bin" / "hc-wallpaper"), monitor, str(new)], check=True)
+        if {p.name for p in old.iterdir()} <= {"settings.json", "settings.json.tmp", "source.png"}:
+            for p in old.iterdir():
+                p.unlink()
+            old.rmdir()
+        print(f"{old} -> {new}")
 
 
 def write_garden(folder, settings):
@@ -114,6 +156,7 @@ def save_garden(text, folder=None):
         out = Path(folder).resolve()
         if not (out.name.endswith(".garden") and (out / "settings.json").is_file() and WALLS.resolve() in out.parents):
             sys.exit(f"not a saved garden: {folder}")
+        (out / "preview.png").unlink(missing_ok=True)         # the Studio takes a new one
     else:
         stem = f"{settings['flower']}-{settings['colour'][1:]}-{int(settings['seed'])}"
         out, n = home / (stem + ".garden"), 2
@@ -132,6 +175,8 @@ def main(argv):
         set_garden(argv[1], argv[2])
     elif len(argv) in (2, 3) and argv[0] == "save":
         save_garden(*argv[1:])
+    elif argv == ["import"]:
+        import_old()
     else:
         sys.exit(__doc__)
 

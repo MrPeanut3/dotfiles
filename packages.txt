@@ -42,6 +42,7 @@ wireplumber
 libpulse
 playerctl
 brightnessctl
+ddcutil
 bluez
 bluez-utils
 blueman

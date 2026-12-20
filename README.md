@@ -24,11 +24,12 @@ No workspaces: windows float where you put them and you move the view.
 ## Features
 
 - **Endless desktop** (hypr-canvas): pan, zoom, an overview of everything, windows that never spawn on top of each other
-- **A whole shell** in Quickshell: bar, launcher with calculator, emoji and clipboard, notifications, calendar, volume, tray, lock screen, power menu, screenshots and screen recording
+- **A whole shell** in Quickshell: bar, launcher with calculator, emoji and clipboard, notifications, calendar, volume, screen brightness (DDC/CI monitors too), tray, lock screen, power menu, screenshots and screen recording
 - **Colours from the wallpaper:** shell, borders, terminal and GTK apps follow the picture
 - **Live ASCII fractals:** wallpapers computed on the GPU that never end, move with the desktop and follow the mouse
 - **Deep zooms:** scroll into Mandelbrot, Julia, Newton and other fractals, up to 25 powers of ten, as ASCII
 - **Screen saver** that dives into a fractal, and an **Effects** page to tune it all
+- **Music** (Super+U): Spotify in the shell's look: library sorted your way, search, albums, playlists, artists, queue, synced lyrics, devices, a 10-band equalizer and a mixer for every app's volume ([setup](#music))
 - **Animated login screen** (ly), optional
 
 <table>
@@ -101,8 +102,22 @@ cd ~/dotfiles && ./setup.sh
 | Super+scroll | zoom while Super is held |
 | Super+F | enlarge the window |
 | Super+W | wallpaper picker and effects |
+| Super+U | Music (Spotify, equalizer, sound) |
 | Super+L | lock |
 | Print / Shift+Print | screenshot / record the screen |
+
+## Music
+
+Music talks to Spotify's Web API and plays on a Spotify Connect device: the official app, your phone, or
+[librespot](https://github.com/librespot-org/librespot) on this PC. Spotify only lets an app in if it has its own
+client ID, and the Web API needs Premium.
+
+1. Make an app on [developer.spotify.com](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8898/callback`.
+2. Put its client ID in `~/.config/hyprland-config/music.json`: `{"client_id": "...", "device": "<your librespot name>"}`.
+3. Run `hc-music login` once (it opens the browser). Already using [Pluck](https://github.com/MrPeanut3/pluck)? Music borrows its login, nothing to do.
+
+The equalizer is a PipeWire filter (`hc-music-eq.service`, started by its switch) that Spotify's sound, or every app's,
+goes through. The media keys control Spotify too when no other player is open (`hc-music ctl`).
 
 ## Layout
 

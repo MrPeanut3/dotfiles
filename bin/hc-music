@@ -1,0 +1,1058 @@
+#!/usr/bin/env python3
+"""hc-music: the Music app's backend (Spotify, lyrics, equalizer). The shell runs `hc-music serve`.
+
+  hc-music serve                 JSON lines on stdin/stdout, for quickshell/Music.qml
+  hc-music login                 log in to Spotify (opens the browser); without it, Pluck's login is used
+  hc-music ctl toggle | next | prev | up | down   control Spotify without the window (media keys)
+  hc-music api METHOD /path [k=v ...] [body=JSON]   any Web API call, to try endpoints
+  hc-music eq run                the equalizer (hc-music-eq.service): a PipeWire filter + moves music into it
+  hc-music eq status | on | off | set <dB x10> | preset <name> | scope music|all
+
+Settings: ~/.config/hyprland-config/music.json  {"client_id": "...", "port": 8898, "device": "pluck"}
+(client_id from your own app on developer.spotify.com; redirect URI http://127.0.0.1:<port>/callback).
+Without that file the client ID, port and device name come from Pluck's ~/.config/pluck/config.toml.
+"""
+import base64
+import concurrent.futures
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "hyprland-config")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "hyprland-config")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+PLUCK_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "pluck")
+OWN_TOKEN = os.path.join(CONFIG_DIR, "music", "token.json")
+PLUCK_TOKEN = os.path.join(PLUCK_DIR, "token.json")
+EQ_STATE = os.path.join(STATE_DIR, "music-eq.json")
+EQ_CONF = os.path.join(RUNTIME, "hc-music-eq.conf")
+EQ_NODE = "hc_music_eq"
+
+API = "https://api.spotify.com/v1"
+AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+SCOPES = ("user-read-playback-state user-modify-playback-state user-read-currently-playing "
+          "user-read-recently-played playlist-read-private playlist-read-collaborative user-library-read "
+          "user-library-modify playlist-modify-private playlist-modify-public user-follow-read user-top-read")
+UA = "hc-music/1.0"
+
+
+# ---------------------------------------------------------------- settings and login
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def read_config():
+    cfg = {"client_id": "", "port": 8898, "device": ""}
+    try:   # Pluck's config.toml: only flat `key = "value"` lines are needed
+        with open(os.path.join(PLUCK_DIR, "config.toml")) as f:
+            lines = f.readlines()
+        for line in lines:
+            m = re.match(r'\s*(\w+)\s*=\s*"?([^"#]*)"?', line)
+            if not m:
+                continue
+            k, v = m.group(1), m.group(2).strip()
+            if k == "client_id":
+                cfg["client_id"] = v
+            elif k == "port" and v.isdigit():
+                cfg["port"] = int(v)
+            elif k == "device_name":
+                cfg["device"] = v
+        if not cfg["device"] and cfg["client_id"]:
+            cfg["device"] = "pluck"
+    except OSError:
+        pass
+    try:
+        cfg.update({k: v for k, v in read_json(os.path.join(CONFIG_DIR, "music.json")).items() if v})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def token_file():
+    """Our own login if there is one, else Pluck's (same format)."""
+    if os.path.exists(OWN_TOKEN):
+        return OWN_TOKEN
+    if os.path.exists(PLUCK_TOKEN):
+        return PLUCK_TOKEN
+    return None
+
+
+def save_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def post_form(url, fields):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(),
+                                 headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def login():
+    cfg = read_config()
+    if not cfg["client_id"]:
+        sys.exit(f"No Spotify client ID. Put {{\"client_id\": \"...\"}} in {os.path.join(CONFIG_DIR, 'music.json')}")
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    redirect = f"http://127.0.0.1:{cfg['port']}/callback"
+    got = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if q.get("state", [""])[0] == state:
+                got["code"] = q.get("code", [""])[0]
+                got["error"] = q.get("error", [""])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<p style='font-family:sans-serif'>Logged in. You can close this tab.</p>")
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", cfg["port"]), Handler)
+    server.timeout = 1
+    url = AUTHORIZE_URL + "?" + urllib.parse.urlencode({
+        "client_id": cfg["client_id"], "response_type": "code", "redirect_uri": redirect, "scope": SCOPES,
+        "state": state, "code_challenge_method": "S256", "code_challenge": challenge})
+    print("Opening Spotify login in your browser. If nothing opens, visit:\n\n" + url + "\n", flush=True)
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.time() + 300
+    while "code" not in got and time.time() < end:
+        server.handle_request()
+    if not got.get("code"):
+        sys.exit("Login failed: " + (got.get("error") or "timed out"))
+    t = post_form(TOKEN_URL, {"grant_type": "authorization_code", "code": got["code"], "redirect_uri": redirect,
+                              "client_id": cfg["client_id"], "code_verifier": verifier})
+    save_json(OWN_TOKEN, {"client_id": cfg["client_id"], "access_token": t["access_token"],
+                          "refresh_token": t["refresh_token"], "expires_at": int(time.time()) + t["expires_in"]})
+    print("Logged in.")
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+class Spotify:
+    """Web API calls with the saved login; refreshes the token (under a file lock, so two processes
+    never spend the same refresh token)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.token = None
+        self.path = None
+
+    def bearer(self, force=False):
+        with self.lock:
+            path = token_file()
+            if not path:
+                raise ApiError("Not logged in to Spotify. Run: hc-music login", 401)
+            if self.token is None or self.path != path or force or self.token["expires_at"] <= time.time() + 30:
+                with open(path + ".lock", "w") as lk:
+                    fcntl.flock(lk, fcntl.LOCK_EX)
+                    tok = read_json(path)       # another process may have refreshed it already
+                    if force and self.token and tok["access_token"] != self.token["access_token"]:
+                        force = False
+                    if force or tok["expires_at"] <= time.time() + 30:
+                        try:
+                            r = post_form(TOKEN_URL, {"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                                                      "client_id": tok["client_id"]})
+                        except urllib.error.HTTPError as e:
+                            raise ApiError("Spotify login expired. Run: hc-music login", 401) from e
+                        except urllib.error.URLError as e:
+                            raise ApiError("Can't reach Spotify. Check your connection.") from e
+                        tok["access_token"] = r["access_token"]
+                        tok["refresh_token"] = r.get("refresh_token") or tok["refresh_token"]
+                        tok["expires_at"] = int(time.time()) + r["expires_in"]
+                        save_json(path, tok)
+                self.token, self.path = tok, path
+            return self.token["access_token"]
+
+    def call(self, method, path, query=None, body=None):
+        url = (path if path.startswith("http") else API + path)
+        if query:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(query)
+        data = json.dumps(body).encode() if body is not None else (b"" if method != "GET" else None)
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=data, method=method, headers={
+                "Authorization": "Bearer " + self.bearer(force=attempt == 1), "User-Agent": UA,
+                "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=12) as r:
+                    text = r.read().decode() or ""
+                    if not text.strip():
+                        return None
+                    try:
+                        return json.loads(text)
+                    except ValueError:
+                        return None
+            except urllib.error.HTTPError as e:
+                text = e.read().decode(errors="replace")
+                if e.code == 401 and attempt == 0:
+                    continue
+                if e.code == 429 and attempt < 2:
+                    time.sleep(min(5, int(e.headers.get("Retry-After") or 1)))
+                    continue
+                raise ApiError(api_message(e.code, text), e.code)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                raise ApiError("Can't reach Spotify. Check your connection.") from e
+        raise ApiError("Spotify rejected the login. Run: hc-music login", 401)
+
+    def pages(self, path, query=None, key=None, limit=50, most=2000):
+        """Every item of a paged list (up to `most`)."""
+        q = dict(query or {}, limit=limit)
+        out, url = [], path
+        while url and len(out) < most:
+            v = self.call("GET", url, q if url == path else None) or {}
+            if key:
+                v = v.get(key) or {}
+            out += v.get("items") or []
+            url = v.get("next")
+        return out
+
+
+def api_message(code, text):
+    try:
+        msg = json.loads(text)["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        msg = text.strip()[:200]
+    if code == 403 and "scope" in msg.lower():
+        return "This needs a newer login. Run: hc-music login"
+    if code == 403 and "premium" in msg.lower():
+        return "This needs Spotify Premium."
+    if code == 404 and "device" in msg.lower():
+        return "No active device. Pick one in Devices."
+    return msg or f"Spotify error {code}"
+
+
+# ---------------------------------------------------------------- shaping Spotify's JSON for the app
+
+def image(images, size):
+    """The smallest image at least `size` px wide (Spotify lists them biggest first)."""
+    images = [i for i in (images or []) if i and i.get("url")]
+    if not images:
+        return ""
+    fit = [i for i in images if (i.get("width") or 0) >= size]
+    return (min(fit, key=lambda i: i.get("width") or 0) if fit else images[0])["url"]
+
+
+def artists_of(v):
+    return [{"name": a.get("name", ""), "uri": a.get("uri", "")} for a in (v.get("artists") or []) if a]
+
+
+def track(t, added="", album=None):
+    if not t or not t.get("uri"):
+        return None
+    alb = t.get("album") or album or {}
+    arts = artists_of(t) or ([{"name": t["show"].get("name", ""), "uri": t["show"].get("uri", "")}] if t.get("show") else [])
+    return {
+        "kind": "track", "uri": t["uri"], "id": t.get("id") or "", "name": t.get("name") or "",
+        "artists": arts, "artist": ", ".join(a["name"] for a in arts),
+        "album": alb.get("name") or "", "albumUri": alb.get("uri") or "",
+        "image": image(alb.get("images") or t.get("images"), 64), "imageBig": image(alb.get("images") or t.get("images"), 300),
+        "duration": t.get("duration_ms") or 0, "added": added or "", "explicit": bool(t.get("explicit")),
+        "playable": t.get("is_playable") is not False and not t.get("is_local"), "number": t.get("track_number") or 0,
+        "disc": t.get("disc_number") or 1,
+    }
+
+
+def album_card(a, added=""):
+    if not a or not a.get("uri"):
+        return None
+    arts = artists_of(a)
+    return {"kind": "album", "uri": a["uri"], "id": a.get("id") or "", "name": a.get("name") or "",
+            "sub": ", ".join(x["name"] for x in arts), "artists": arts, "image": image(a.get("images"), 300),
+            "imageSmall": image(a.get("images"), 64), "added": added or "", "released": a.get("release_date") or "",
+            "type": a.get("album_type") or "album", "total": a.get("total_tracks") or 0}
+
+
+def playlist_card(p, order=0):
+    if not p or not p.get("uri"):
+        return None
+    owner = (p.get("owner") or {}).get("display_name") or ""
+    owner_id = (p.get("owner") or {}).get("id") or ""
+    total = (p.get("items") or p.get("tracks") or {}).get("total") or 0
+    return {"kind": "playlist", "uri": p["uri"], "id": p.get("id") or "", "name": p.get("name") or "",
+            "sub": "Playlist · " + owner if owner else "Playlist", "owner": owner, "ownerId": owner_id, "image": image(p.get("images"), 300),
+            "imageSmall": image(p.get("images"), 64), "total": total, "order": order,
+            "description": re.sub(r"<[^>]+>", "", p.get("description") or "")}
+
+
+def artist_card(a):
+    if not a or not a.get("uri"):
+        return None
+    return {"kind": "artist", "uri": a["uri"], "id": a.get("id") or "", "name": a.get("name") or "", "sub": "Artist",
+            "image": image(a.get("images"), 300), "imageSmall": image(a.get("images"), 64),
+            "followers": (a.get("followers") or {}).get("total") or 0, "genres": a.get("genres") or []}
+
+
+def clean(items):
+    return [i for i in items if i]
+
+
+def plain(uri):
+    """A context link without the "?sessionId=...&mode=enhanced" Spotify sometimes adds."""
+    return (uri or "").split("?", 1)[0]
+
+
+def liked_alias(uri):
+    """Liked Songs plays as spotify:user:<id>:collection; the app calls it spotify:collection."""
+    return "spotify:collection" if re.fullmatch(r"spotify:user:[^:]+:collection", uri or "") else uri
+
+
+def uri_id(uri):
+    return plain(uri).rsplit(":", 1)[-1]
+
+
+# ---------------------------------------------------------------- the equalizer
+
+BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+PRESETS = {
+    "Flat":          [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "Bass boost":    [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    "Bass reducer":  [-6, -5, -4, -2, 0, 0, 0, 0, 0, 0],
+    "Treble boost":  [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
+    "Treble reducer": [0, 0, 0, 0, 0, -1, -2, -4, -5, -6],
+    "Vocal":         [-2, -2, -1, 1, 3, 4, 3, 1, 0, -1],
+    "Acoustic":      [4, 4, 3, 1, 1, 1, 2, 3, 3, 2],
+    "Electronic":    [5, 4, 1, 0, -2, 1, 0, 1, 4, 5],
+    "Hip-hop":       [5, 4, 1, 3, -1, -1, 1, -1, 2, 3],
+    "Rock":          [5, 4, 3, 1, -1, -1, 1, 2, 3, 4],
+    "Pop":           [-1, -1, 0, 2, 4, 4, 2, 0, -1, -1],
+    "Loudness":      [6, 4, 0, 0, -2, 0, -1, -4, 5, 1],
+    "Late night":    [3, 3, 2, 1, 0, -1, -2, -2, -3, -3],
+}
+EQ_Q, EQ_Q_SHELF = 1.0, 0.7      # wide enough that neighbouring bands blend; shelves without a bump (quickshell/MusicEq.qml draws the same)
+EQ_DEFAULT = {"on": False, "preset": "Flat", "bands": [0.0] * 10, "scope": "music"}
+MUSIC_APPS = ("librespot", "spotify", "spotify-launcher", "pluck")
+
+
+def eq_load():
+    try:
+        s = dict(EQ_DEFAULT, **read_json(EQ_STATE))
+        s["bands"] = [max(-12.0, min(12.0, float(b))) for b in (list(s["bands"]) + [0] * 10)[:10]]
+        return s
+    except (OSError, ValueError, TypeError):
+        return dict(EQ_DEFAULT, bands=[0.0] * 10)
+
+
+def eq_save(s):
+    save_json(EQ_STATE, s, 0o644)
+
+
+def eq_preamp(bands):
+    """Lower everything by the biggest boost, so boosted bands don't clip."""
+    return 10 ** (-max(0.0, max(bands)) / 20)
+
+
+def eq_conf(s):
+    nodes = ['{ type = builtin name = pre label = linear control = { "Mult" = %.5f "Add" = 0.0 } }' % eq_preamp(s["bands"])]
+    for i, (f, g) in enumerate(zip(BANDS, s["bands"])):
+        shelf = i in (0, len(BANDS) - 1)
+        label = "bq_lowshelf" if i == 0 else "bq_highshelf" if shelf else "bq_peaking"
+        q = EQ_Q_SHELF if shelf else EQ_Q
+        nodes.append('{ type = builtin name = b%d label = %s control = { "Freq" = %.1f "Q" = %.2f "Gain" = %.2f } }' % (i, label, f, q, g))
+    names = ["pre"] + ["b%d" % i for i in range(len(BANDS))]
+    links = " ".join('{ output = "%s:Out" input = "%s:In" }' % (a, b) for a, b in zip(names, names[1:]))
+    return """# made by hc-music eq run: the Music app's equalizer
+context.properties = { log.level = 0 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+  { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-filter-chain
+    args = {
+      node.description = "Music equalizer"
+      media.name = "Music equalizer"
+      filter.graph = {
+        nodes = [ %s ]
+        links = [ %s ]
+        inputs = [ "pre:In" ]
+        outputs = [ "b%d:Out" ]
+      }
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      capture.props = { node.name = "%s" media.class = Audio/Sink }
+      playback.props = { node.name = "%s.out" node.passive = true }
+    }
+  }
+]
+""" % ("\n          ".join(nodes), links, len(BANDS) - 1, EQ_NODE, EQ_NODE)
+
+
+def eq_node_id():
+    try:
+        out = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=5).stdout
+        for o in json.loads(out):
+            if o.get("type") == "PipeWire:Interface:Node" and (o.get("info") or {}).get("props", {}).get("node.name") == EQ_NODE:
+                return o["id"]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def eq_apply_live(s):
+    """New gains into the running filter (no restart, no gap in the sound)."""
+    nid = eq_node_id()
+    if nid is None:
+        return False
+    params = ['"pre:Mult" %.5f' % eq_preamp(s["bands"])] + ['"b%d:Gain" %.2f' % (i, g) for i, g in enumerate(s["bands"])]
+    r = subprocess.run(["pw-cli", "set-param", str(nid), "Props", "{ params = [ %s ] }" % " ".join(params)],
+                       capture_output=True, text=True, timeout=5)
+    return r.returncode == 0
+
+
+def is_music(props):
+    name = " ".join(str(props.get(k, "")) for k in ("application.process.binary", "application.name", "node.name")).lower()
+    return any(a in name for a in MUSIC_APPS)
+
+
+def eq_route(scope):
+    """Move music (or every app's sound) into the equalizer, and what shouldn't be there back out."""
+    try:
+        sinks = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sinks"], capture_output=True, text=True, timeout=5).stdout)
+        inputs = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True, text=True, timeout=5).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    eq = next((s["index"] for s in sinks if s.get("name") == EQ_NODE), None)
+    if eq is None:
+        return
+    for i in inputs:
+        p = i.get("properties") or {}
+        node = str(p.get("node.name", ""))
+        if node.startswith(EQ_NODE) or p.get("application.id") == "com.github.wwmm.easyeffects" or str(p.get("media.class", "Stream/Output/Audio")) != "Stream/Output/Audio" \
+                or p.get("stream.monitor") or p.get("node.virtual") == "true":
+            continue
+        want = scope == "all" or is_music(p)
+        if want and i.get("sink") != eq:
+            subprocess.run(["pactl", "move-sink-input", str(i["index"]), EQ_NODE], capture_output=True, timeout=5)
+        elif not want and i.get("sink") == eq:
+            subprocess.run(["pactl", "move-sink-input", str(i["index"]), "@DEFAULT_SINK@"], capture_output=True, timeout=5)
+
+
+def eq_run():
+    """The service: run the filter and keep routing new streams into it until stopped."""
+    s = eq_load()
+    with open(EQ_CONF, "w") as f:
+        f.write(eq_conf(s))
+    child = subprocess.Popen(["pipewire", "-c", EQ_CONF])
+    stop = threading.Event()
+
+    def bye(*_):
+        stop.set()
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    for _ in range(40):
+        if eq_node_id() is not None:
+            break
+        time.sleep(0.1)
+    eq_route(s["scope"])
+    sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+    pending = threading.Event()
+
+    def watch():
+        # new streams, streams another program moved (EasyEffects grabs new ones too), a new default sink
+        for line in sub.stdout:
+            if "sink-input" in line and ("'new'" in line or "'change'" in line):
+                pending.set()
+            elif "'change' on server" in line or "'new' on sink" in line:
+                pending.set()
+    threading.Thread(target=watch, daemon=True).start()
+    while not stop.is_set() and child.poll() is None:
+        if pending.wait(0.5):
+            pending.clear()
+            time.sleep(0.15)      # a new stream is linked to its first sink a moment after it appears
+            eq_route(eq_load()["scope"])
+    sub.terminate()
+    child.terminate()
+    try:
+        child.wait(3)
+    except subprocess.TimeoutExpired:
+        child.kill()
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=15).returncode == 0
+
+
+def eq_service_active():
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "hc-music-eq.service"], timeout=5).returncode == 0
+
+
+def eq_change(on=None, bands=None, preset=None, scope=None):
+    s = eq_load()
+    if preset is not None and preset in PRESETS:
+        s["preset"], s["bands"] = preset, [float(b) for b in PRESETS[preset]]
+    if bands is not None:
+        s["bands"] = [max(-12.0, min(12.0, round(float(b), 1))) for b in (list(bands) + [0] * 10)[:10]]
+        s["preset"] = next((n for n, p in PRESETS.items() if [float(x) for x in p] == s["bands"]), "Custom")
+    if scope in ("music", "all"):
+        s["scope"] = scope
+    if on is not None:
+        s["on"] = bool(on)
+    eq_save(s)
+    err = ""
+    if on is True and not eq_service_active():
+        if not systemctl("enable", "--now", "hc-music-eq.service"):
+            err = "Couldn't start the equalizer (hc-music-eq.service). Run ./install.sh music"
+    elif on is False:
+        systemctl("disable", "--now", "hc-music-eq.service")
+    elif s["on"]:
+        if bands is not None or preset is not None:
+            eq_apply_live(s)
+        if scope is not None:
+            eq_route(s["scope"])
+    return dict(eq_status(), error=err)
+
+
+def eq_status():
+    s = eq_load()
+    return dict(s, running=eq_service_active(), freqs=BANDS, presets=list(PRESETS))
+
+
+# ---------------------------------------------------------------- lyrics (LRCLIB)
+
+def lyrics(title, artist, album, duration_ms):
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.load(r)
+    q = {"track_name": title, "artist_name": artist.split(",")[0].strip()}
+    if album:
+        q["album_name"] = album
+    if duration_ms:
+        q["duration"] = round(duration_ms / 1000)
+    hit = None
+    try:
+        hit = get("https://lrclib.net/api/get?" + urllib.parse.urlencode(q))
+    except urllib.error.HTTPError:
+        try:
+            found = get("https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": title, "artist_name": q["artist_name"]}))
+            found = [f for f in found if f.get("syncedLyrics")] or found
+            if duration_ms:
+                found.sort(key=lambda f: abs((f.get("duration") or 0) - duration_ms / 1000))
+            hit = found[0] if found else None
+        except (urllib.error.URLError, ValueError, OSError):
+            hit = None
+    except (urllib.error.URLError, ValueError, OSError):
+        raise ApiError("Can't reach the lyrics service.")
+    if not hit:
+        return {"lines": [], "synced": False, "instrumental": False}
+    if hit.get("instrumental"):
+        return {"lines": [], "synced": False, "instrumental": True}
+    lines = []
+    if hit.get("syncedLyrics"):
+        for line in hit["syncedLyrics"].splitlines():
+            m = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\]\s?(.*)", line)
+            if m:
+                lines.append({"t": int((int(m.group(1)) * 60 + float(m.group(2))) * 1000), "text": m.group(3)})
+        return {"lines": lines, "synced": True, "instrumental": False}
+    return {"lines": [{"t": -1, "text": l} for l in (hit.get("plainLyrics") or "").splitlines()], "synced": False, "instrumental": False}
+
+
+# ---------------------------------------------------------------- the server the shell talks to
+
+class Server:
+    def __init__(self):
+        self.sp = Spotify()
+        self.cfg = read_config()
+        self.out_lock = threading.Lock()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.wake = threading.Event()
+        self.liked_cache = {}
+        self.playing = False
+
+    def send(self, obj):
+        with self.out_lock:
+            sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+
+    def event(self, name, data):
+        self.send({"event": name, "data": data})
+
+    # --- playback
+    def playback(self):
+        v = self.sp.call("GET", "/me/player", {"additional_types": "episode"})
+        if not v or not v.get("item"):
+            dev = (v or {}).get("device") or {}
+            return {"active": bool(dev), "device": dev_card(dev) if dev else None, "playing": False, "track": None,
+                    "shuffle": bool((v or {}).get("shuffle_state")), "repeat": (v or {}).get("repeat_state") or "off",
+                    "volume": dev.get("volume_percent") if dev.get("supports_volume") is not False else None, "progress": 0}
+        t = track(v["item"])
+        ctx = v.get("context") or {}
+        dev = v.get("device") or {}
+        if t["uri"] not in self.liked_cache and t["uri"].startswith("spotify:track:"):
+            try:
+                self.liked_cache[t["uri"]] = bool((self.sp.call("GET", "/me/library/contains", {"uris": t["uri"]}) or [False])[0])
+            except ApiError:
+                self.liked_cache[t["uri"]] = False
+        t["liked"] = self.liked_cache.get(t["uri"], False)
+        return {"active": True, "playing": bool(v.get("is_playing")), "track": t, "progress": v.get("progress_ms") or 0,
+                "shuffle": bool(v.get("shuffle_state")), "repeat": v.get("repeat_state") or "off",
+                "volume": dev.get("volume_percent") if dev.get("supports_volume") is not False else None,
+                "device": dev_card(dev), "context": liked_alias(plain(ctx.get("uri"))), "at": int(time.time() * 1000)}
+
+    def push_playback(self, force=False):
+        try:
+            p = self.playback()
+        except ApiError as e:
+            self.event("error", {"message": str(e), "status": e.status})
+            return None
+        self.playing = p["playing"]
+        self.event("playback", p)     # every time: the app re-syncs its progress clock from it
+        return p
+
+    def poller(self):
+        while True:
+            self.push_playback()
+            self.wake.wait(3 if self.playing else 8)
+            self.wake.clear()
+
+    def refresh_soon(self, delay=0.35):
+        def later():
+            time.sleep(delay)
+            self.push_playback()
+            time.sleep(1.2)       # volume and some state changes take a moment to show up
+            self.push_playback()
+        threading.Thread(target=later, daemon=True).start()
+
+    def device_id(self):
+        devs = (self.sp.call("GET", "/me/player/devices") or {}).get("devices") or []
+        usable = [d for d in devs if not d.get("is_restricted")]
+        pick = next((d for d in usable if d.get("is_active")), None) \
+            or next((d for d in usable if self.cfg.get("device") and d.get("name", "").lower() == self.cfg["device"].lower()), None) \
+            or next((d for d in usable if d.get("type") == "Computer"), None) or (usable[0] if usable else None)
+        if not pick:
+            raise ApiError("No Spotify player found. Open Spotify somewhere, or start librespot.")
+        return pick["id"]
+
+    # --- commands (each returns the reply's data)
+    def c_state(self, a):
+        return self.push_playback(force=True)
+
+    def me(self):
+        if not getattr(self, "_me", None):
+            self._me = (self.sp.call("GET", "/me") or {}).get("id") or ""
+        return self._me
+
+    def put_play(self, dev, body):
+        self.sp.call("PUT", "/me/player/play", {"device_id": dev}, body)
+
+    def c_play(self, a):
+        """Play a context (album, playlist, artist), a song inside one, Liked Songs, or a list of songs.
+        librespot (and some other Connect devices) refuse a bare list of songs ("Restriction violated"):
+        then the first song plays inside `fallback` (its album, or the playlist it came from)."""
+        dev = self.device_id()
+        if a.get("liked"):
+            body = {"context_uri": f"spotify:user:{self.me()}:collection"}
+            if a.get("uri"):
+                body["offset"] = {"uri": a["uri"]}
+            self.put_play(dev, body)
+        elif a.get("context"):
+            body = {"context_uri": a["context"]}
+            if a.get("uri"):
+                body["offset"] = {"uri": a["uri"]}
+            elif a.get("index") is not None:
+                body["offset"] = {"position": int(a["index"])}
+            self.put_play(dev, body)
+        else:
+            uris = a.get("uris") or ([a["uri"]] if a.get("uri") else [])
+            if not uris:
+                raise ApiError("Nothing to play.")
+            try:
+                self.put_play(dev, {"uris": uris[:300]})
+            except ApiError as e:
+                if e.status not in (400, 403, 404):
+                    raise
+                fallback = a.get("fallback") or ""
+                if not fallback and uris[0].startswith("spotify:track:"):
+                    fallback = ((self.sp.call("GET", "/tracks/" + uri_id(uris[0])) or {}).get("album") or {}).get("uri", "")
+                if fallback == "spotify:collection":
+                    fallback = f"spotify:user:{self.me()}:collection"
+                if not fallback:
+                    raise
+                self.put_play(dev, {"context_uri": fallback, "offset": {"uri": uris[0]}})
+                self.refresh_soon()
+                return {"fallback": fallback}
+        self.refresh_soon()
+        return True
+
+    def c_toggle(self, a):
+        p = self.playback()
+        if p.get("playing"):
+            self.sp.call("PUT", "/me/player/pause")
+        else:
+            self.sp.call("PUT", "/me/player/play", {"device_id": p["device"]["id"]} if p.get("device") else {"device_id": self.device_id()})
+        self.refresh_soon(0.2)
+        return True
+
+    def c_next(self, a):
+        self.sp.call("POST", "/me/player/next")
+        self.refresh_soon()
+        return True
+
+    def c_prev(self, a):
+        self.sp.call("POST", "/me/player/previous")
+        self.refresh_soon()
+        return True
+
+    def c_seek(self, a):
+        self.sp.call("PUT", "/me/player/seek", {"position_ms": int(a["ms"])})
+        self.refresh_soon(0.3)
+        return True
+
+    def c_shuffle(self, a):
+        self.sp.call("PUT", "/me/player/shuffle", {"state": "true" if a["on"] else "false"})
+        self.refresh_soon()
+        return True
+
+    def c_repeat(self, a):
+        self.sp.call("PUT", "/me/player/repeat", {"state": a["mode"]})
+        self.refresh_soon()
+        return True
+
+    def c_volume(self, a):
+        self.sp.call("PUT", "/me/player/volume", {"volume_percent": max(0, min(100, int(a["percent"])))})
+        return True
+
+    def c_queue(self, a):
+        v = self.sp.call("GET", "/me/player/queue") or {}
+        return {"current": track(v.get("currently_playing")), "queue": clean([track(t) for t in v.get("queue") or []])}
+
+    def c_queue_add(self, a):
+        self.sp.call("POST", "/me/player/queue", {"uri": a["uri"], "device_id": self.device_id()})
+        return True
+
+    def c_queue_skip(self, a):
+        # Spotify can't jump to a queue position: skip forward n times (as Pluck does)
+        for _ in range(max(1, int(a["n"]))):
+            self.sp.call("POST", "/me/player/next")
+        self.refresh_soon()
+        return True
+
+    def c_devices(self, a):
+        return [dev_card(d) for d in (self.sp.call("GET", "/me/player/devices") or {}).get("devices") or []]
+
+    def c_transfer(self, a):
+        self.sp.call("PUT", "/me/player", body={"device_ids": [a["id"]], "play": bool(a.get("play", True))})
+        self.refresh_soon(0.8)
+        return True
+
+    def c_search(self, a):
+        q = (a.get("q") or "").strip()
+        if not q:
+            return {"tracks": [], "artists": [], "albums": [], "playlists": []}
+        v = self.sp.call("GET", "/search", {"q": q, "type": "track,artist,album,playlist", "limit": 10}) or {}
+        return {"tracks": clean([track(t) for t in (v.get("tracks") or {}).get("items") or []]),
+                "artists": clean([artist_card(x) for x in (v.get("artists") or {}).get("items") or []]),
+                "albums": clean([album_card(x) for x in (v.get("albums") or {}).get("items") or []]),
+                "playlists": clean([playlist_card(x) for x in (v.get("playlists") or {}).get("items") or []])}
+
+    def c_library(self, a):
+        """Playlists, saved albums and followed artists, with when each was last played (for "Recents")."""
+        jobs = {
+            "playlists": self.pool.submit(lambda: [playlist_card(p, i) for i, p in enumerate(self.sp.pages("/me/playlists"))]),
+            "albums": self.pool.submit(lambda: [album_card(i.get("album"), i.get("added_at")) for i in self.sp.pages("/me/albums")]),
+            "artists": self.pool.submit(lambda: [artist_card(x) for x in self.sp.pages("/me/following", {"type": "artist"}, key="artists")]),
+            "liked": self.pool.submit(lambda: (self.sp.call("GET", "/me/tracks", {"limit": 1}) or {}).get("total", 0)),
+            "recent": self.pool.submit(lambda: (self.sp.call("GET", "/me/player/recently-played", {"limit": 50}) or {}).get("items") or []),
+            "me": self.pool.submit(lambda: self.sp.call("GET", "/me") or {}),
+        }
+        out, missing = {}, []
+        for k, f in jobs.items():
+            try:
+                out[k] = f.result()
+            except ApiError as e:
+                out[k] = 0 if k == "liked" else {} if k == "me" else []
+                if e.status == 403:
+                    missing.append(k)
+        me = out.pop("me")
+        out["user"], out["userId"] = me.get("display_name") or "", me.get("id") or ""
+        played = {}
+        for r in out.pop("recent"):
+            when = r.get("played_at") or ""
+            ctx = plain((r.get("context") or {}).get("uri") or ((r.get("track") or {}).get("album") or {}).get("uri"))
+            if ctx and when > played.get(ctx, ""):
+                played[ctx] = when
+            for ar in (r.get("track") or {}).get("artists") or []:
+                if ar.get("uri") and when > played.get(ar["uri"], ""):
+                    played[ar["uri"]] = when
+        for k in ("playlists", "albums", "artists"):
+            out[k] = clean(out[k])
+            for x in out[k]:
+                x["played"] = played.get(x["uri"], "")
+        out["missing"] = missing
+        return out
+
+    def c_home(self, a):
+        recent = (self.sp.call("GET", "/me/player/recently-played", {"limit": 50}) or {}).get("items") or []
+        seen, contexts, tracks = set(), [], []
+        need = []
+        for r in recent:
+            t = r.get("track") or {}
+            tr = track(t)
+            if tr and tr["uri"] not in {x["uri"] for x in tracks}:
+                tracks.append(tr)
+            ctx = r.get("context") or {}
+            uri = plain(ctx.get("uri") or (t.get("album") or {}).get("uri"))
+            if not uri or uri in seen:
+                continue
+            seen.add(uri)
+            kind = uri.split(":")[1] if uri.count(":") >= 2 else ""
+            if kind == "album" or not ctx.get("uri"):
+                contexts.append(album_card(t.get("album")))
+            elif kind in ("playlist", "artist"):
+                contexts.append({"uri": uri, "kind": kind})
+                need.append(len(contexts) - 1)
+            if len(contexts) >= 12:
+                break
+
+        def fill(i):
+            c = contexts[i]
+            try:
+                if c["kind"] == "playlist":
+                    v = self.sp.call("GET", "/playlists/" + uri_id(c["uri"]), {"fields": "uri,id,name,images,owner(display_name),description"})
+                    return playlist_card(v)
+                v = self.sp.call("GET", "/artists/" + uri_id(c["uri"]))
+                return artist_card(v)
+            except ApiError:
+                return None   # gone, or a Spotify-made mix the API won't show
+        for i, card in zip(need, self.pool.map(fill, need)):
+            contexts[i] = card
+        once, cards = set(), []
+        for c in clean(contexts):
+            if c["uri"] not in once and (c["kind"], c["name"]) not in once:
+                once.update([c["uri"], (c["kind"], c["name"])])
+                cards.append(c)
+        contexts = cards
+        top = []
+        try:
+            top = clean([artist_card(x) for x in (self.sp.call("GET", "/me/top/artists", {"limit": 10, "time_range": "short_term"}) or {}).get("items") or []])
+        except ApiError:
+            pass
+        return {"recent": clean(contexts), "tracks": tracks[:20], "topArtists": top}
+
+    def c_playlist(self, a):
+        pid = uri_id(a["uri"])
+        info = self.sp.call("GET", "/playlists/" + pid, {"fields": "uri,id,name,images,owner(display_name,id),description,followers(total),items(total)"}) or {}
+        try:
+            items = self.sp.pages(f"/playlists/{pid}/items", {"additional_types": "track"}, most=3000)
+        except ApiError:
+            items = self.sp.pages(f"/playlists/{pid}/tracks", most=3000)
+        tracks = clean([track(i.get("item") or i.get("track"), i.get("added_at")) for i in items])
+        for n, t in enumerate(tracks):
+            t["order"] = n
+        card = playlist_card(info) or {"uri": a["uri"], "name": ""}
+        card["followers"] = (info.get("followers") or {}).get("total") or 0
+        return {"info": card, "tracks": tracks}
+
+    def c_album(self, a):
+        v = self.sp.call("GET", "/albums/" + uri_id(a["uri"])) or {}
+        items = (v.get("tracks") or {}).get("items") or []
+        nxt = (v.get("tracks") or {}).get("next")
+        while nxt:
+            page = self.sp.call("GET", nxt) or {}
+            items += page.get("items") or []
+            nxt = page.get("next")
+        card = album_card(v) or {"uri": a["uri"], "name": ""}
+        card["label"] = v.get("label") or ""
+        card["copyright"] = ((v.get("copyrights") or [{}])[0]).get("text", "")
+        tracks = clean([track(t, album=v) for t in items])
+        for n, t in enumerate(tracks):
+            t["order"] = n
+        try:
+            card["saved"] = bool((self.sp.call("GET", "/me/library/contains", {"uris": a["uri"]}) or [False])[0])
+        except ApiError:
+            card["saved"] = False
+        return {"info": card, "tracks": tracks}
+
+    def c_artist(self, a):
+        aid = uri_id(a["uri"])
+        info = self.pool.submit(lambda: artist_card(self.sp.call("GET", "/artists/" + aid)))
+        groups = {}
+
+        def albums(group):
+            return clean([album_card(x) for x in self.sp.pages(f"/artists/{aid}/albums", {"include_groups": group}, limit=10, most=40)])
+        jobs = {g: self.pool.submit(albums, g) for g in ("album", "single", "appears_on")}
+        for g, f in jobs.items():
+            try:
+                groups[g] = f.result()
+            except ApiError:
+                groups[g] = []
+        try:
+            card = info.result() or {"uri": a["uri"], "name": ""}
+        except ApiError:
+            card = {"uri": a["uri"], "name": "", "kind": "artist"}
+        # no top-tracks endpoint any more (2026): the newest release's songs stand in
+        return {"info": card, "albums": groups["album"], "singles": groups["single"], "appears": groups["appears_on"]}
+
+    def c_liked(self, a):
+        items = self.sp.pages("/me/tracks", most=int(a.get("most") or 2000))
+        tracks = clean([track(i.get("track"), i.get("added_at")) for i in items])
+        for n, t in enumerate(tracks):
+            t["order"] = n
+            self.liked_cache[t["uri"]] = True
+        return {"info": {"kind": "liked", "uri": "spotify:collection", "name": "Liked Songs", "total": len(tracks)}, "tracks": tracks}
+
+    def c_like(self, a):
+        uris = a["uris"] if isinstance(a.get("uris"), list) else [a["uri"]]
+        self.sp.call("PUT" if a["on"] else "DELETE", "/me/library", {"uris": ",".join(uris)})
+        for u in uris:
+            self.liked_cache[u] = bool(a["on"])
+        self.refresh_soon(0.1)
+        return True
+
+    def c_contains(self, a):
+        uris = a["uris"][:40]
+        if not uris:
+            return {}
+        v = self.sp.call("GET", "/me/library/contains", {"uris": ",".join(uris)}) or []
+        for u, on in zip(uris, v):
+            self.liked_cache[u] = bool(on)
+        return dict(zip(uris, [bool(x) for x in v]))
+
+    def c_add_to_playlist(self, a):
+        pid = uri_id(a["playlist"])
+        try:
+            self.sp.call("POST", f"/playlists/{pid}/items", body={"uris": a["uris"]})
+        except ApiError as e:
+            if e.status != 404:
+                raise
+            self.sp.call("POST", f"/playlists/{pid}/tracks", body={"uris": a["uris"]})
+        return True
+
+    def c_lyrics(self, a):
+        return lyrics(a.get("name", ""), a.get("artist", ""), a.get("album", ""), a.get("duration", 0))
+
+    def c_eq(self, a):
+        return eq_change(on=a.get("on"), bands=a.get("bands"), preset=a.get("preset"), scope=a.get("scope"))
+
+    def c_eq_status(self, a):
+        return eq_status()
+
+    def c_auth(self, a):
+        path = token_file()
+        return {"source": "own" if path == OWN_TOKEN else "pluck" if path else "none", "clientId": bool(self.cfg.get("client_id"))}
+
+    def c_login(self, a):
+        subprocess.Popen([sys.argv[0], "login"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+
+    def handle(self, msg):
+        rid = msg.get("id")
+        fn = getattr(self, "c_" + str(msg.get("cmd", "")), None)
+        if not fn:
+            self.send({"id": rid, "error": "unknown command " + str(msg.get("cmd"))})
+            return
+        try:
+            self.send({"id": rid, "ok": True, "data": fn(msg)})
+        except ApiError as e:
+            self.send({"id": rid, "error": str(e), "status": e.status})
+        except Exception as e:   # a bug must not take the app's backend down
+            self.send({"id": rid, "error": f"{type(e).__name__}: {e}"})
+
+    def serve(self):
+        threading.Thread(target=self.poller, daemon=True).start()
+        self.event("auth", self.c_auth({}))
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("cmd") == "poll":
+                self.wake.set()
+                continue
+            self.pool.submit(self.handle, msg)
+
+
+def dev_card(d):
+    return {"id": d.get("id") or "", "name": d.get("name") or "", "type": d.get("type") or "", "active": bool(d.get("is_active")),
+            "volume": d.get("volume_percent"), "supportsVolume": d.get("supports_volume") is not False,
+            "restricted": bool(d.get("is_restricted"))}
+
+
+# ---------------------------------------------------------------- command line
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "serve":
+        Server().serve()
+    elif cmd == "login":
+        login()
+    elif cmd == "ctl" and len(args) >= 2:
+        s = Server()
+        try:
+            if args[1] in ("up", "down"):
+                p = s.playback()
+                if p.get("volume") is not None:
+                    s.c_volume({"percent": p["volume"] + (10 if args[1] == "up" else -10)})
+            else:
+                {"toggle": s.c_toggle, "next": s.c_next, "prev": s.c_prev}[args[1]]({})
+        except (ApiError, KeyError) as e:
+            sys.exit(str(e))
+    elif cmd == "api" and len(args) >= 3:
+        query, body = {}, None
+        for kv in args[3:]:
+            k, _, v = kv.partition("=")
+            if k == "body":
+                body = json.loads(v)
+            else:
+                query[k] = v
+        try:
+            print(json.dumps(Spotify().call(args[1].upper(), args[2], query, body), indent=2))
+        except ApiError as e:
+            sys.exit(str(e))
+    elif cmd == "eq":
+        sub = args[1] if len(args) > 1 else "status"
+        if sub == "run":
+            eq_run()
+        elif sub == "conf":
+            print(eq_conf(eq_load()))
+        elif sub in ("on", "off"):
+            print(json.dumps(eq_change(on=sub == "on")))
+        elif sub == "set":
+            print(json.dumps(eq_change(bands=[float(x) for x in args[2:]])))
+        elif sub == "preset":
+            print(json.dumps(eq_change(preset=" ".join(args[2:]))))
+        elif sub == "scope":
+            print(json.dumps(eq_change(scope=args[2])))
+        else:
+            print(json.dumps(eq_status(), indent=2))
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ("", "-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,5 @@
-// The picker's Garden tab: a live preview (the real renderer) and the flower's settings. "Set as wallpaper" (or Enter) saves them
-// for this monitor through bin/hc-garden. It starts from the monitor's saved garden, if it has one.
+// The picker's Garden tab: a live preview (the real renderer) and the flower's settings. "Set as wallpaper" (or Enter) keeps them in the
+// library (Wallpaper Studio's Garden page) through bin/hc-garden and sets that garden. It starts from the monitor's garden, if it shows one.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -36,7 +36,7 @@ Item {
         onExited: code => { if (code === 0) tab.saved = true; else tab.error = "Could not set it: " + setErr.text.trim().split("\n").pop(); }
     }
     FileView {
-        path: Theme.stateDir + "/garden/" + Shell.screenName + ".garden/settings.json"
+        path: tab.current.endsWith(".garden") ? tab.current + "/settings.json" : ""
         printErrors: false
         onLoaded: { try { const got = JSON.parse(text()); if (got.wind === undefined && got.sway !== undefined) got.wind = got.sway; delete got.sway; tab.s = Object.assign({}, tab.s, got); } catch (e) {} }
     }

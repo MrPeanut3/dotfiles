@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 
 // Wallpaper Studio: a real window (movable, Super+C closes it) that manages every wallpaper. Design: design/wallpaper-studio/spec.md.
 FloatingWindow {
@@ -19,7 +20,19 @@ FloatingWindow {
     readonly property bool library: (page === "normal" || page === "fractals" || page === "garden") && making !== section
     function make(path) { repaint = path; making = section; }
     function made(saved) { making = ""; repaint = ""; Library.reload(); if (saved) browser.selected = saved; }
-    Component.onCompleted: { Library.reload(); browser.focusSearch(); }
+    Component.onCompleted: { importer.running = true; browser.focusSearch(); }
+
+    // gardens made in the old picker move into the library, then the library is read; gardens without a picture get one
+    Process {
+        id: importer
+        command: [Quickshell.env("HOME") + "/.local/bin/hc-garden", "import"]
+        onExited: Library.reload()
+    }
+    Item {
+        width: 1; height: 1; clip: true
+        GardenShots {}
+        Rectangle { anchors.fill: parent; color: Theme.bg }
+    }
 
     function openOld() { Shell.show("picker", win.monitor); }
     function apply(path) { Wallpapers.set(win.monitor, path); }

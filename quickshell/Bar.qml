@@ -88,13 +88,13 @@ PanelWindow {
         }
 
         // centre: the volume OSD for 1.5 s after a change
-        Osd { anchors.centerIn: parent; active: Shell.focusedScreen === bar.name }
+        Osd { anchors.centerIn: parent; active: Shell.focusedScreen === bar.name; screenName: bar.name }
         ScreenshotBar { visible: Shell.open === "screenshot" && Shell.screenName === bar.name; anchors.horizontalCenter: parent.horizontalCenter }
 
         // a click on the bar's empty part closes whatever menu is open
         MouseArea { anchors { left: gear.right; top: parent.top; bottom: parent.bottom; right: cells.left } z: -1; onClicked: Shell.close() }
 
-        // right: status cells; from the right: clock, system, notifications, volume, tray
+        // right: status cells; from the right: clock, system, notifications, volume, brightness, tray
         Row {
             id: cells
             anchors.right: parent.right; anchors.rightMargin: 4
@@ -118,6 +118,17 @@ PanelWindow {
                     model: SystemTray.items
                     TrayIcon { required property var modelData; item: modelData; screenName: bar.name }
                 }
+            }
+            // only where a screen can change brightness (DDC/CI monitor, laptop backlight): this monitor's level
+            BarCell {
+                visible: Brightness.available
+                readonly property int level: Brightness.percentOn(bar.name)
+                icon: level < 50 ? "sun-dim" : "sun"
+                value: level + "%"
+                tip: "Brightness · scroll to change"
+                opened: bar.showing("brightness")
+                onClicked: Shell.toggle("brightness", bar.name)
+                onScrolled: d => Brightness.nudge(d > 0 ? 5 : -5)
             }
             BarCell {
                 icon: Audio.muted ? "speaker-x" : Audio.percent < 34 ? "speaker-none" : Audio.percent < 67 ? "speaker-low" : "speaker-high"

@@ -10,11 +10,12 @@ Singleton {
     id: root
 
     property string open: ""          // "", launcher, power, wallpaper (quick access), picker (the old one), overview, keys, screenshot, or a menu (below)
-    readonly property bool menu: ["clock", "system", "notifications", "volume", "tray"].indexOf(open) >= 0
+    readonly property bool menu: ["clock", "system", "notifications", "volume", "brightness", "tray"].indexOf(open) >= 0
     property string screenName: ""    // monitor the open panel shows on
     property bool studio: false       // Wallpaper Studio's window (a window, not a panel: it stays while panels open and close)
     property string studioScreen: ""  // the monitor it starts out managing
     function openStudio(onScreen) { root.studioScreen = onScreen || root.focusedScreen; root.close(); root.studio = true; }
+    property bool music: false        // the Music app's window (Spotify and sound), also a real window
     property string launcherMode: "APPS"
     readonly property bool dnd: Config.now("notify").dnd      // do not disturb: notifications go straight to the history
     function setDnd(on) { Config.put("notify", { dnd: on }); }
@@ -69,6 +70,8 @@ Singleton {
         function close(): void { root.close(); }
         // Wallpaper Studio (its launcher entry)
         function studio(): void { root.openStudio(""); }
+        // Music (Super+U and its launcher entry): opens it, or closes it when it's already open
+        function music(): void { root.close(); root.music = !root.music; }
         // Super+Shift+scroll: zoom the focused monitor's live fractal out / back in; reset
         function fzoom(what: string): void { FractalZoom.move(what, ""); }
         function fzoomLevel(): string { return FractalZoom.describe(""); }

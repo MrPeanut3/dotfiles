@@ -13,6 +13,7 @@ Right to left (POWER sits alone at the far left). Every cell has a [Phosphor](ht
 | NOTIF | notifications (also Super+N) | |
 | Tray icons | the app's own menu (submenus open in place, BACK row) | right click: open the app; middle click: its second action |
 | VOL | output and input volume, device switcher (unplugged devices hidden) | scroll: volume |
+| Brightness (only when a screen supports it) | a slider per screen (and one for all of them), night light; monitors over DDC/CI (`ddcutil`), laptop screens through their backlight (`bin/hc-brightness`) | scroll: all screens; brightness keys too |
 | POWER (far left) | lock, sleep, log out, reboot, off; the last three ask SURE? first | Up/Down + Enter |
 
 The system numbers come from `quickshell/data/stats.py` (test: `python test/test_stats.py`).

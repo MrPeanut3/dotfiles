@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Music
+Comment=Spotify, the equalizer and this PC's sound
+Exec=qs -c hyprland-config ipc call shell music
+Icon=multimedia-audio-player
+Categories=AudioVideo;Audio;Player;
+Keywords=spotify;songs;equalizer;eq;volume;sound;

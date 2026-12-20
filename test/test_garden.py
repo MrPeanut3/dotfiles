@@ -1,4 +1,4 @@
-"""bin/hc-garden: settings are cleaned, atlases made, a monitor's garden written. Run: python test/test_garden.py"""
+"""bin/hc-garden: settings are cleaned, atlases made, gardens kept in the library. Run: python test/test_garden.py"""
 import importlib.machinery
 import importlib.util
 import json
@@ -30,6 +30,32 @@ class Saved(unittest.TestCase):
         self.assertEqual(run("save", json.dumps({"flower": "tulip"}), str(folder)).returncode, 0)
         self.assertEqual(json.loads((folder / "settings.json").read_text())["flower"], "tulip")
         self.assertNotEqual(run("save", "{}", str(root)).returncode, 0)
+
+    def test_the_old_pickers_gardens_move_into_the_library(self):
+        root = Path(tempfile.mkdtemp())
+        env = dict(os.environ, XDG_STATE_HOME=str(root / "state"), HC_WALLPAPER_DIR=str(root / "walls"), HOME=str(root))
+        old = root / "state" / "hyprland-config" / "garden"
+        for name, extra in (("DP-1", None), ("DP-2", None), ("DP-3", "notes.txt")):
+            (old / f"{name}.garden").mkdir(parents=True)
+            (old / f"{name}.garden" / "settings.json").write_text(json.dumps({"flower": "sunflower", "seed": 3, "day": 1}))
+            (old / f"{name}.garden" / "source.png").write_bytes(b"")
+            if extra:
+                (old / f"{name}.garden" / extra).write_text("mine")
+        run = subprocess.run([sys.executable, str(SCRIPT), "import"], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        kept = list((root / "walls" / "Garden").glob("*.garden"))
+        self.assertEqual([k.name for k in kept], ["sunflower-e8508a-3.garden"])           # the same settings: one garden
+        self.assertNotIn("day", json.loads((kept[0] / "settings.json").read_text()))
+        self.assertEqual(sorted(p.name for p in old.glob("*.garden")), ["DP-3.garden"])    # a folder with something else in it stays
+        self.assertEqual(subprocess.run([sys.executable, str(SCRIPT), "import"], env=env, capture_output=True).returncode, 0)
+        self.assertEqual(len(list((root / "walls" / "Garden").glob("*.garden"))), 1)
+
+    def test_keeping_the_same_settings_twice_finds_the_first(self):
+        root = Path(tempfile.mkdtemp())
+        garden.WALLS = root
+        a = garden.keep(garden.clean({"flower": "rose", "seed": 9}))
+        self.assertEqual(garden.keep(garden.clean({"flower": "rose", "seed": 9})), a)
+        self.assertNotEqual(garden.keep(garden.clean({"flower": "rose", "seed": 10})), a)
 
 
 class Settings(unittest.TestCase):

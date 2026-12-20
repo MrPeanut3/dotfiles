@@ -8,7 +8,8 @@ Column {
     spacing: 4
     // devices with nothing plugged in (every port "not available") are left out: they can't be picked
     property var unplugged: []
-    readonly property var devices: Pipewire.nodes.values.filter(n => n.audio && !n.isStream && unplugged.indexOf(n.name) < 0)
+    // (the Music equalizer's own sink isn't a device: its output follows the default, so picking it would feed itself)
+    readonly property var devices: Pipewire.nodes.values.filter(n => n.audio && !n.isStream && unplugged.indexOf(n.name) < 0 && !String(n.name).startsWith("hc_music_eq"))
         .sort((a, b) => a.name.localeCompare(b.name))
 
     Process {
@@ -61,33 +62,7 @@ Column {
             T { anchors.right: parent.right; anchors.rightMargin: 10; y: 8; height: 20; text: sec.muted ? "Muted" : sec.value + "%"
                 font.weight: Font.Medium; color: sec.muted ? Theme.muted : Theme.fg }
             Btn { x: 2; y: 34; icon: sec.icon; on: sec.muted; onClicked: sec.toggled() }
-            Item {
-                id: slider
-                x: 44; y: 34; width: parent.width - x - 12; height: 30
-                Meter { id: track; anchors.verticalCenter: parent.verticalCenter; width: parent.width; height: 8; value: sec.muted ? 0 : sec.value
-                    fill: sec.muted ? Theme.muted : Theme.accent }
-                // the knob
-                Rectangle {
-                    width: 12; height: 16; radius: 0
-                    anchors.verticalCenter: parent.verticalCenter
-                    x: Math.max(0, Math.min(parent.width - width, parent.width * Math.min(1, (sec.muted ? 0 : sec.value) / 100) - width / 2))
-                    Behavior on x { enabled: !drag.pressed; NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }
-                    color: Theme.fg
-                    border.width: 3; border.color: sec.muted ? Theme.muted : Theme.accent
-                    scale: drag.pressed ? 1.25 : drag.containsMouse ? 1.1 : 1
-                    Behavior on scale { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutBack } }
-                }
-                MouseArea {
-                    id: drag
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    function set(mx) { sec.moved(Math.round(Math.max(0, Math.min(1, mx / track.width)) * 100)); }
-                    onPressed: m => set(m.x)
-                    onPositionChanged: m => { if (pressed) set(m.x); }
-                    onWheel: w => sec.moved(Math.max(0, Math.min(100, sec.value + (w.angleDelta.y > 0 ? 5 : -5))))
-                }
-            }
+            Level { x: 44; y: 34; width: parent.width - x - 12; value: sec.value; dim: sec.muted; onMoved: v => sec.moved(v) }
         }
         T { visible: sec.model.length === 0; x: 10; height: 30; text: "No device"; color: Theme.muted; font.pixelSize: 12 }
         Repeater {

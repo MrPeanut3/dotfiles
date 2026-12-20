@@ -211,6 +211,8 @@ gs() {
 say "Services"
 if [ -d /run/systemd/system ]; then
     sudo systemctl enable --now bluetooth.service || warn "bluetooth.service didn't start"
+    # monitor brightness over DDC/CI (bar slider): ddcutil loads i2c-dev at boot, this is for now
+    sudo modprobe i2c-dev || true
     systemctl is-active --quiet NetworkManager ||
         warn "NetworkManager isn't running, so the bar's network settings window won't manage your connection (INSTALL.md)."
 else

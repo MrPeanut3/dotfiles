@@ -1,0 +1,12 @@
+[Unit]
+Description=Music equalizer (hyprland-config): a PipeWire filter that Spotify's sound goes through
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Requires=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/hc-music eq run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

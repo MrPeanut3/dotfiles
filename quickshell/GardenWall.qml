@@ -1,4 +1,4 @@
-// A garden wallpaper: the flower on black, with the settings of its folder (<state>/garden/<monitor>.garden), followed live.
+// A garden wallpaper: the flower on black, with the settings of its folder (<wallpaper folder>/Garden/<name>.garden), followed live.
 import QtQuick
 import Quickshell.Io
 

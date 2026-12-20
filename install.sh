@@ -34,8 +34,13 @@ links=(
     "$repo/bin/hc-orbit|$HOME/.local/bin/hc-orbit"
     "$repo/bin/hc-shell|$HOME/.local/bin/hc-shell"
     "$repo/bin/hc-hide|$HOME/.local/bin/hc-hide"
+    "$repo/bin/hc-brightness|$HOME/.local/bin/hc-brightness"
     # Wallpaper Studio in the launcher
     "$repo/wallpaper-studio.desktop|${XDG_DATA_HOME:-$HOME/.local/share}/applications/wallpaper-studio.desktop"
+    # Music (Super+U): its backend, launcher entry and the equalizer's user service
+    "$repo/bin/hc-music|$HOME/.local/bin/hc-music"
+    "$repo/music.desktop|${XDG_DATA_HOME:-$HOME/.local/share}/applications/music.desktop"
+    "$repo/systemd/hc-music-eq.service|$cfg/systemd/user/hc-music-eq.service"
     # GTK 4 / libadwaita apps (Nautilus): bin/palette.py writes the stylesheet (wallpaper colours + gtk/gtk.css)
     "${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-config/gtk.css|$cfg/gtk-4.0/gtk.css"
     "${terminal[@]}"
@@ -117,6 +122,8 @@ if [ ! -s "$state/colours.json" ]; then
     "$repo/bin/hc-wallpaper" "${mon:-default}" "$first"
 fi
 [ -s "$state/gtk.css" ] || "$repo/bin/hc-wallpaper" --recolour >/dev/null 2>&1 || true   # older installs: write gtk.css once
+# the Music app's equalizer is a user service: let systemd see a new or changed unit file
+systemctl --user daemon-reload 2>/dev/null || true
 # folders open in Nautilus (Super+E too)
 xdg-mime default org.gnome.Nautilus.desktop inode/directory 2>/dev/null || true
 
