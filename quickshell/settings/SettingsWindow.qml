@@ -7,11 +7,11 @@ import qs
 FloatingWindow {
     id: win
     title: "Settings"
-    implicitWidth: 1040
-    implicitHeight: 720
+    implicitWidth: Math.min(1290, (screen ? screen.width : 1920) - 80)
+    implicitHeight: Math.min(840, (screen ? screen.height : 1080) - 120)
     // Hyprland opens a floating window at its minimum size, so that is the wanted size until it is there
     property bool placed: false
-    minimumSize: placed ? Qt.size(640, 530) : Qt.size(implicitWidth, implicitHeight)
+    minimumSize: placed ? Qt.size(Math.min(640, implicitWidth), Math.min(530, implicitHeight)) : Qt.size(implicitWidth, implicitHeight)
     Timer { interval: 600; running: win.visible; onTriggered: win.placed = true }
     color: Theme.bg
     onVisibleChanged: if (!visible) Prefs.open = false
@@ -20,6 +20,9 @@ FloatingWindow {
     readonly property var files: ({ internet: "InternetPage", bluetooth: "BluetoothPage", display: "DisplayPage", sound: "SoundPage", input: "InputPage",
                                     keybinds: "KeybindsPage", appearance: "AppearancePage", notifications: "NotificationsPage", power: "PowerPage",
                                     apps: "AppsPage", extras: "ExtrasPage", about: "AboutPage" })
+
+    // back to what a page wants the keyboard for (Keybinds listens to every key), else to the window's own keys
+    function refocus() { const k = page.item ? page.item.keyHome : null; (k || whole).forceActiveFocus(); }
 
     Item {
         id: whole
@@ -72,10 +75,10 @@ FloatingWindow {
             id: page
             x: side.width + 1; width: parent.width - x; height: parent.height
             source: win.files[Prefs.page] + ".qml"
-            onLoaded: fade.restart()
+            onLoaded: { fade.restart(); win.refocus(); }
             NumberAnimation { id: fade; target: page; property: "opacity"; from: 0; to: 1; duration: Theme.med; easing.type: Easing.OutCubic }
         }
     }
 
-    PopupLayer { anchors.fill: parent; onClosed: whole.forceActiveFocus() }
+    PopupLayer { anchors.fill: parent; onClosed: win.refocus() }
 }

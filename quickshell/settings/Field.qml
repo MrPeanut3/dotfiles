@@ -9,6 +9,7 @@ Rectangle {
     property string icon: ""
     property bool secret: false
     signal accepted()
+    readonly property bool typing: input.activeFocus
     function take() { input.forceActiveFocus(); }
     implicitHeight: 36
     color: Theme.raised

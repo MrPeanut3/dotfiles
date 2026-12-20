@@ -8,7 +8,6 @@ Page {
     hint: "Optional features, disabled by default"
     // SKETCH: examples of what could go here; none of them is in this branch
     readonly property var extras: [
-        { id: "discord", name: "Discord shortcut", icon: "command", about: "Open Discord with Super+D", options: [] },
         { id: "loginpad", name: "Login screen numpad", icon: "keyboard", about: "Enable numpad input on the login screen", root: true, options: [] },
         { id: "stealth", name: "Stealth mode", icon: "moon-stars", about: "Turns off displays and lighting while applications keep running", root: true,
           options: [["Turn off displays", true], ["Turn off keyboard lighting", true], ["Mute audio", true]] }

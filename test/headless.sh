@@ -14,6 +14,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 dir="$rt/hc-test"; mkdir -p "$dir"
 env_file="$dir/env"
+export HC_KEYBINDS="${HC_KEYBINDS:-$dir/keybinds.json}"     # shortcuts changed in a test stay in the test
 [ -f "$env_file" ] && . "$env_file"
 hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
 inside() { WAYLAND_DISPLAY=$ND HYPRLAND_INSTANCE_SIGNATURE=$SIG "$@"; }

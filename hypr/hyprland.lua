@@ -4,10 +4,6 @@
 -- The shell (bar, launcher, panels, lock) is Quickshell: ../quickshell, run as `qs -c hyprland-config`.
 
 local home = os.getenv("HOME")
-local qs = "qs -c hyprland-config ipc call shell "
-local terminal = "kitty"
-local fileManager = "nautilus --new-window"   -- the xdg default for folders (Thunar until 2026-11-30)
-local browser = "firefox"
 
 ---------------- monitors ----------------
 -- Any monitor works as it is. A machine's own arrangement goes in local.lua (end of this file).
@@ -69,9 +65,10 @@ local function broken(what, err)
 end
 
 local function use(name)
-    local ok, err = pcall(require, name)
-    if not ok then ok, err = pcall(require, "hc." .. name) end
-    if not ok then broken("Config part " .. name, err) end
+    local ok, got = pcall(require, name)
+    if not ok then ok, got = pcall(require, "hc." .. name) end
+    if ok then return got end
+    broken("Config part " .. name, got)
 end
 
 -- rounded windows, shadow, blur behind the shell (look.lua); windows and panels pop in and fade (animations.lua)
@@ -95,56 +92,14 @@ hl.window_rule({
 hl.layer_rule({ name = "hc-no-anim", match = { namespace = "^hc-(bar|wallpaper|screenshot)$" }, no_anim = true })
 
 ---------------- keys (sheet: Super+/) ----------------
-local mod = "SUPER"
+-- The shortcuts are in keybinds.json; keybinds.lua binds them, and the person's own changes after local.lua (end of this file).
+local keys = use("keybinds")
+if keys then
+    local ok, err = pcall(keys.defaults)
+    if not ok then broken("keybinds.json", err) end
+end
 
--- windows
-hl.bind(mod .. " + C", hl.dsp.window.close())
--- hide the focused window (not closed), again: back where it was (bin/hc-hide)
-hl.bind(mod .. " + A", hl.dsp.exec_cmd(home .. "/.local/bin/hc-hide"))
-hl.bind(mod .. " + mouse:272", hl.dsp.window.drag(), { mouse = true })
-hl.bind(mod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
-
--- apps
-hl.bind(mod .. " + Q", hl.dsp.exec_cmd(terminal))
-hl.bind(mod .. " + E", hl.dsp.exec_cmd(fileManager))
-hl.bind(mod .. " + B", hl.dsp.exec_cmd(browser))
-
--- shell
-hl.bind(mod .. " + SPACE", hl.dsp.exec_cmd(qs .. "launcher apps"))
-hl.bind(mod .. " + V", hl.dsp.exec_cmd(qs .. "launcher clip"))
-hl.bind(mod .. " + PERIOD", hl.dsp.exec_cmd(qs .. "launcher emoji"))
-hl.bind(mod .. " + N", hl.dsp.exec_cmd(qs .. "toggle control"))
-hl.bind(mod .. " + W", hl.dsp.exec_cmd(qs .. "toggle wallpaper"))
-hl.bind(mod .. " + L", hl.dsp.exec_cmd(qs .. "lock"))
-hl.bind("PRINT", hl.dsp.exec_cmd(qs .. "toggle screenshot"))
-hl.bind("SHIFT + PRINT", hl.dsp.exec_cmd(qs .. "toggle record"))   -- again: stop
-hl.bind(mod .. " + SLASH", hl.dsp.exec_cmd(qs .. "toggle keys"))
-hl.bind(mod .. " + TAB", hl.dsp.exec_cmd(qs .. "toggle overview"))
-hl.bind(mod .. " + M", hl.dsp.exit())
-
--- the live fractal wallpaper: Super+Shift+scroll zooms it out (endlessly) / back in, Super+Shift+0 resets (Super+scroll is the desktop's zoom).
--- A notch is a word appended to a file that the shell follows (a few ms); `qs ipc call` per notch was a whole Qt process, 100-250 ms and uneven.
-local fz = 'echo %s >> "$XDG_RUNTIME_DIR/hc-fzoom"'
-hl.bind(mod .. " + SHIFT + mouse_down", hl.dsp.exec_cmd(string.format(fz, "out")))
-hl.bind(mod .. " + SHIFT + mouse_up",   hl.dsp.exec_cmd(string.format(fz, "in")))
-hl.bind(mod .. " + SHIFT + 0",          hl.dsp.exec_cmd(string.format(fz, "reset")))
-
--- media keys
-hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
-hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"), { locked = true, repeating = true })
-hl.bind("XF86AudioMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"), { locked = true })
-hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"), { locked = true })
-hl.bind("XF86MonBrightnessUp", hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%+"), { locked = true, repeating = true })
-hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%-"), { locked = true, repeating = true })
-hl.bind("XF86AudioNext", hl.dsp.exec_cmd("playerctl next"), { locked = true })
-hl.bind("XF86AudioPause", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
-hl.bind("XF86AudioPlay", hl.dsp.exec_cmd("playerctl play-pause"), { locked = true })
-hl.bind("XF86AudioPrev", hl.dsp.exec_cmd("playerctl previous"), { locked = true })
-
--- Alt+Tab: no list, the view glides to the next window and focuses it (hypr-canvas cycle)
-use("alttab")
-
--- the endless desktop: Super+arrows, Super+middle drag, Super+scroll, Super+H
+-- the endless desktop: hypr-canvas
 use("canvas")
 
 ---------------- this machine ----------------
@@ -156,4 +111,11 @@ if found then
     found:close()
     local ok, err = pcall(dofile, localFile)
     if not ok then broken("local.lua", err) end
+end
+
+---------------- the person's own shortcuts ----------------
+-- ~/.config/hyprland-config/keybinds.json, from Settings > Keybinds. After local.lua, so these win.
+if keys then
+    local ok, err = pcall(keys.user)
+    if not ok then broken("Your keybinds.json", err) end
 end

@@ -4,7 +4,7 @@ import Quickshell.Wayland
 import Quickshell.Hyprland
 
 // The keybind sheet (Super+/): a panel floating under the bar's middle. Any key or a click outside closes it.
-// Three columns side by side; stacked on a narrow (vertical) monitor. Keys are drawn as little keycaps.
+// A column for each group, side by side; stacked on a narrow (vertical) monitor. Keys are drawn as little keycaps.
 PanelWindow {
     id: win
     screen: Shell.targetScreen
@@ -15,7 +15,7 @@ PanelWindow {
     anchors { top: true }
     margins.top: Theme.top
     readonly property int colW: 380
-    readonly property int cols: screen && screen.width < 3 * colW + 100 ? 1 : 3
+    readonly property int cols: !screen || screen.width < 3 * colW + 100 ? 1 : Math.min(win.groups.length, Math.floor((screen.width - 100) / colW))
     implicitWidth: cols * colW + panel.edge
     implicitHeight: panel.height
     color: "transparent"

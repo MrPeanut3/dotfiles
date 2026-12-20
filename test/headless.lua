@@ -10,8 +10,10 @@ hl.config({
 })
 hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
 hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
--- the real Alt+Tab binds, calling the test shell (HC_QS is set by headless.sh)
-dofile(os.getenv("HC_REPO") .. "/hypr/alttab.lua")
+-- the real shortcuts, calling the test shell and canvas (HC_QS, HC_CANVAS) with the test's own changes (HC_KEYBINDS): set by headless.sh
+local keys = dofile(os.getenv("HC_REPO") .. "/hypr/keybinds.lua")
+keys.defaults()
+keys.user()
 -- the real look and animations
 dofile(os.getenv("HC_REPO") .. "/hypr/look.lua")
 dofile(os.getenv("HC_REPO") .. "/hypr/animations.lua")

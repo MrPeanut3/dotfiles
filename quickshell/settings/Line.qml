@@ -9,6 +9,7 @@ Item {
     property string icon: ""
     property bool strong: false
     property bool clickable: false
+    readonly property bool hovered: over.hovered
     property bool off: false            // greyed out: something above it is switched off
     default property alias control: slot.data
     signal clicked()
@@ -17,6 +18,7 @@ Item {
     enabled: !off
     opacity: off ? 0.4 : 1
     Behavior on opacity { NumberAnimation { duration: Theme.fast } }
+    HoverHandler { id: over }
     Rule { visible: l.y > 0; x: 14; width: parent.width - 28 }
     Pill { anchors.fill: parent; hot: m.containsMouse }
     MouseArea { id: m; enabled: l.clickable; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: l.clicked() }

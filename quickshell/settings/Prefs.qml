@@ -21,7 +21,7 @@ Singleton {
         ["display", "Display", "monitor", "screen resolution refresh rate hz scale orientation rotate primary night light color colour temperature"],
         ["sound", "Sound", "speaker-high", "volume microphone output input audio"],
         ["input", "Mouse & keyboard", "mouse", "input layout language pointer speed acceleration natural scrolling touchpad num lock repeat"],
-        ["keybinds", "Keybinds", "keyboard", "shortcuts keys super hotkeys"],
+        ["keybinds", "Keybinds", "keyboard", "shortcuts keys super hotkeys keyboard assign bind"],
         "Desktop",
         ["appearance", "Appearance", "palette", "wallpaper colours blur transparency animations theme"],
         ["notifications", "Notifications", "bell", "do not disturb popups"],
