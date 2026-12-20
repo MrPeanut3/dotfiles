@@ -37,7 +37,7 @@ Singleton {
             n.closed.connect(() => root.remove(e));
             root.list = [e].concat(root.list);
             if (e.popup && n.urgency !== NotificationUrgency.Critical) {
-                const ms = n.expireTimeout > 0 ? n.expireTimeout : 6000;
+                const ms = n.expireTimeout > 0 ? n.expireTimeout : Config.now("notify").secs * 1000;
                 const t = Qt.createQmlObject('import QtQuick; Timer { running: true }', root);
                 t.interval = ms;
                 t.triggered.connect(() => { root.hide(e); t.destroy(); });

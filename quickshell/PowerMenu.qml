@@ -22,12 +22,10 @@ PanelWindow {
     color: "transparent"
 
     // name, command, icon, what the confirm line says
-    readonly property var actions: [
-        ["Lock", "lock", "lock", ""],
-        ["Sleep", "systemctl suspend", "moon", ""],
+    readonly property var actions: [["Lock", "lock", "lock", ""], ["Sleep", "systemctl suspend", "moon", ""]].concat(Stealth.ready ? [["Stealth mode", "stealth", "moon-stars", ""]] : [], [
         ["Log out", "exit", "sign-out", "log out"],
         ["Restart", "systemctl reboot", "arrow-clockwise", "restart"],
-        ["Shut down", "systemctl poweroff", "power", "shut down"]]
+        ["Shut down", "systemctl poweroff", "power", "shut down"]])
     readonly property int row: 42
     property string confirm: ""     // action waiting for a second click
     property int sel: -1            // row picked with the keyboard
@@ -41,6 +39,7 @@ PanelWindow {
         if (ask && confirm !== name) { confirm = name; confirmTimer.restart(); return; }
         Shell.close();
         if (cmd === "lock") Lock.lock();
+        else if (cmd === "stealth") Stealth.start();
         else if (cmd === "exit") Windows.dispatch("hl.dsp.exit()");
         else Quickshell.execDetached(["sh", "-c", cmd]);
     }

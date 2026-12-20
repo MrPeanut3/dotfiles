@@ -38,20 +38,23 @@ Singleton {
         return !q ? pages : pages.filter(p => typeof p !== "string" && (p[1] + " " + p[3]).toLowerCase().indexOf(q) >= 0);
     }
 
-    function go(to) { popup = null; menu = null; page = to; }
+    function go(to) { popup = null; menu = null; if (page !== to && !Config.broken) Config.error = ""; page = to; }
     function show(component, props) { menu = null; popup = { component: component, props: props || {} }; }
     function hide() { menu = null; popup = null; }
 
-    // changes wait until they are saved: pages that work change Appearance and Shortcuts, which keep what is saved and what is changed
-    readonly property var dirty: [["keybinds", Shortcuts.dirty], ["appearance", Appearance.dirty]].filter(x => x[1]).map(x => pages.find(p => p[0] === x[0])[1])
-    readonly property bool busy: Shortcuts.busy || Appearance.busy
-    function save() { Shortcuts.commit(); Appearance.commit(); }
-    function discard() { Shortcuts.discard(); Appearance.discard(); }
+    // changes wait until they are saved: the pages change Config, Appearance and Shortcuts, which keep what is saved and what is changed
+    readonly property var dirty: {
+        const ids = Config.dirty.concat(Shortcuts.dirty ? ["keybinds"] : [], Appearance.dirty ? ["appearance"] : []);
+        return pages.filter(p => ids.indexOf(p[0]) >= 0).map(p => p[1]);
+    }
+    readonly property bool busy: Shortcuts.busy || Appearance.busy || Config.busy
+    function save() { Shortcuts.commit(); Appearance.commit(); Config.commit(); }
+    function discard() { Shortcuts.discard(); Appearance.discard(); Config.discard(); }
     signal unsaved()                // the window should ask what to do with them
     function reopen() { const p = page; open = false; page = p; open = true; Qt.callLater(unsaved); }
     function close() { if (dirty.length) unsaved(); else open = false; }
 
-    // SKETCH: choices are only remembered while the window is open. Later get/set read and write the settings file.
+    // how a page is looked at (filters, sorting): remembered while the window is open
     property var chosen: ({})
     onOpenChanged: if (!open) { hide(); chosen = {}; }
     function get(key, start) { return chosen[key] === undefined ? start : chosen[key]; }

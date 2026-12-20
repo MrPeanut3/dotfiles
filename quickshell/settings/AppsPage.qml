@@ -7,25 +7,45 @@ Page {
     id: page
     title: "Applications"
     hint: "Default and startup applications"
+    error: Config.error
     readonly property var apps: DesktopEntries.applications.values.filter(a => !a.noDisplay).sort((a, b) => a.name.localeCompare(b.name))
-    function kind(cat, always) {
-        const l = apps.filter(a => a.categories.indexOf(cat) >= 0).map(a => [a.id, a.name]);
-        return l.some(a => a[0] === always[0]) ? l : [always].concat(l);
+    function kind(cat, now) {
+        const l = apps.filter(a => a.categories.indexOf(cat) >= 0).map(a => [a.id, a.name, { image: a.icon || "" }]), a = DesktopEntries.byId(now);
+        return l.some(x => x[0] === now) ? l : [[now, a ? a.name : now, { image: a ? a.icon : "" }]].concat(l);
     }
-    readonly property var startup: Prefs.get("startup", [])
+    // what its shortcut opens: the application's own entry, or the one these dotfiles come with
+    readonly property var usual: ({ browser: "firefox", terminal: "kitty", files: "org.gnome.Nautilus" })
+    function now(what) { const e = Shortcuts.entries.find(x => x.id === "default." + what); return e && e.do && e.do[0] === "app" ? e.do[1] : usual[what]; }
+    function pick(what, id) {
+        Shortcuts.setDefault(what, id === usual[what] ? ["default", what] : ["app", id]);
+        Config.want("apps", what, id, was[what]);
+    }
+    readonly property var was: { const o = {}; for (const w in usual) { const c = Shortcuts.saved.changed["default." + w]; o[w] = c && c.do && c.do[0] === "app" ? c.do[1] : usual[w]; } return o; }
+    function caps(what) { const e = Shortcuts.entries.find(x => x.id === "default." + what); return e && e.on ? Shortcuts.caps(e.keys) : []; }
+    readonly property var startup: Config.next("startup").apps
+    function setStartup(list) { Config.set("startup", { apps: list }); }
 
+    component Default: Line {
+        id: def
+        property string what
+        property string cat
+        hint: what === "terminal" ? "Themes are made for kitty" : ""
+        Choice { start: page.now(def.what); options: page.kind(def.cat, page.now(def.what)); onPicked: v => page.pick(def.what, v) }
+        Keycaps { keys: page.caps(def.what) }
+    }
     Group {
         title: "Default applications"
-        Line { title: "Web browser"; Choice { key: "browser"; start: "firefox"; options: page.kind("WebBrowser", ["firefox", "Firefox"]) } Keycaps { keys: ["Super", "B"] } }
-        Line { title: "Terminal"; Choice { key: "terminal"; start: "kitty"; options: page.kind("TerminalEmulator", ["kitty", "kitty"]) } Keycaps { keys: ["Super", "Q"] } }
-        Line { title: "File manager"; Choice { key: "files"; start: "org.gnome.Nautilus"; options: page.kind("FileManager", ["org.gnome.Nautilus", "Files"]) } Keycaps { keys: ["Super", "E"] } }
+        Default { title: "Web browser"; what: "browser"; cat: "WebBrowser" }
+        Default { title: "Terminal"; what: "terminal"; cat: "TerminalEmulator" }
+        Default { title: "File manager"; what: "files"; cat: "FileManager" }
     }
     Group {
         title: "Startup applications"
         Line { visible: page.startup.length === 0; title: "No startup applications" }
         Repeater {
             model: page.startup
-            Line { required property var modelData; title: modelData[1]; Btn { icon: "trash"; onClicked: Prefs.set("startup", page.startup.filter(a => a[0] !== modelData[0])) } }
+            Line { id: one; required property string modelData; readonly property var app: DesktopEntries.byId(modelData); title: app ? app.name : modelData; hint: app ? "" : "Not installed"
+                Btn { icon: "trash"; onClicked: page.setStartup(page.startup.filter(a => a !== one.modelData)) } }
         }
     }
     Btn { icon: "plus"; text: "Add application"; onClicked: Prefs.show(add) }
@@ -36,7 +56,7 @@ Page {
             id: a
             title: "Add startup application"
             function begin() { find.take(); }
-            function put(app) { if (!page.startup.some(s => s[0] === app.id)) Prefs.set("startup", page.startup.concat([[app.id, app.name]])); Prefs.hide(); }
+            function put(app) { if (page.startup.indexOf(app.id) < 0) page.setStartup(page.startup.concat([app.id])); Prefs.hide(); }
             Field { id: find; width: parent.width; icon: "magnifying-glass"; hint: "Search applications"; onAccepted: if (list.model.length) a.put(list.model[0]) }
             ListView {
                 id: list

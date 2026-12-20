@@ -5,6 +5,9 @@ import "settings"
 
 // hyprland-config: Lukas's soft Quickshell desktop: floating rounded panels, blur, everything eases. Every colour comes from the wallpaper.
 ShellRoot {
+    // what works without being seen: the night light's schedule, and what happens after a while without input
+    readonly property var services: [NightLight, Idle, Stealth]
+
     Variants { model: Quickshell.screens; Wallpaper {} }
     Variants { model: Quickshell.screens; Bar {} }
     Variants { model: Saver.active ? Quickshell.screens : []; ScreenSaver {} }

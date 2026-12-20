@@ -1,0 +1,98 @@
+#!/bin/bash
+# Keep these dotfiles up to date by themselves (Settings > About; systemd user timer dotfiles-autoupdate.timer, made by bin/hc-update).
+# Only downloads (fast-forward pull); never commits, pushes or resets anything.
+#   hc-autoupdate           check, and apply when the desktop is free
+#   hc-autoupdate --check   only say what it would do
+# No password needed: config, shell and hypr-canvas updates are applied silently. Updates that need root (new packages,
+# login screen, setup) are not pulled; a notification offers to run update.sh in a terminal instead.
+# Log: journalctl --user -u dotfiles-autoupdate     Off: systemctl --user disable --now dotfiles-autoupdate.timer
+set -uo pipefail
+
+main() {
+    local repo state="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles-autoupdate" check=0
+    repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+    [ "${1:-}" = --check ] && check=1
+    export PATH="$HOME/.local/bin:$PATH" GIT_TERMINAL_PROMPT=0
+    mkdir -p "$state"
+    exec 9> "$state/lock"; flock -n 9 || { echo "already running"; return 0; }
+    cd "$repo" || return 1
+
+    [ "$(git symbolic-ref --short -q HEAD)" = main ] || { echo "skipped: $repo is not on main"; return 0; }
+    timeout 60 git fetch -q origin main || { echo "skipped: can't reach GitHub"; return 0; }
+    local old new; old="$(git rev-parse HEAD)"; new="$(git rev-parse origin/main)"
+    [ -s "$state/pending" ] && old="$(cat "$state/pending")"      # pulled last time, but not fully applied
+    [ "$old" = "$new" ] && { echo "up to date (${new:0:7})"; return 0; }
+
+    if [ -n "$(git status --porcelain --untracked-files=no)" ] || ! git merge-base --is-ancestor HEAD "$new"; then
+        echo "skipped: local changes or different history in $repo"
+        [ "$check" = 1 ] || once "$state" "$new" "Dotfiles not updated" "Files in $repo were changed by hand. See: git status"
+        return 0
+    fi
+
+    local changed subjects count want missing root=""
+    changed="$(git diff --name-only "$old" "$new")"
+    count="$(git rev-list --count "$old..$new")"
+    subjects="$(git log --format='• %s' -n 5 "$old..$new")"
+    mapfile -t want < <(git show "$new:packages.txt" | sed 's/#.*//' | awk 'NF {print $1}')
+    command -v cargo >/dev/null && mapfile -t want < <(printf '%s\n' "${want[@]}" | grep -vx rust)
+    missing="$(pacman -T "${want[@]}" | tr '\n' ' ')"
+    [ -n "$missing" ] && root="new packages: $missing"
+    grep -qE '^(ly/|fonts/|setup\.sh$)' <<< "$changed" && root="${root:+$root; }login screen, font or setup changes"
+
+    local busy; busy="$(busy)"
+    echo "$count new: ${old:0:7} -> ${new:0:7}${root:+ | needs password ($root)}${busy:+ | busy: $busy}"
+    echo "$subjects"
+    [ "$check" = 1 ] && return 0
+    [ -n "$busy" ] && return 0      # the timer tries again later
+
+    if [ -n "$root" ]; then
+        [ "$(cat "$state/told" 2>/dev/null)" = "$new" ] && return 0
+        echo "$new" > "$state/told"
+        local pick
+        pick="$(timeout 900 notify-send -a Dotfiles -u critical -A update="Update now" "Dotfiles update needs your password" \
+            "$root"$'\n'"Or later: $repo/update.sh")"
+        [ "$pick" = update ] && hyprctl dispatch "hl.dsp.exec_cmd(\"kitty --hold $repo/update.sh\")"
+        return 0
+    fi
+
+    echo "$old" > "$state/pending"
+    git merge -q --ff-only "$new" || { echo "fast-forward failed"; rm -f "$state/pending"; return 1; }
+    local note="" rc=0
+    if grep -qE '^hypr-canvas/(.*\.patch|build\.sh)$' <<< "$changed"; then
+        ./hypr-canvas/build.sh 9>&- || rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 3 ] || { failed "$state" "$new" "hypr-canvas didn't build"; return 1; }
+        note=$'\n'"Log out and in (Super+M) to load the new canvas."
+        [ "$rc" = 3 ] && note=$'\n'"The zoom plugin didn't build."
+    fi
+    ./install.sh 9>&- || { failed "$state" "$new" "install.sh failed"; return 1; }
+    if [ -z "$(busy)" ]; then       # could have been locked during a build
+        pkill -f "^qs -c hyprland-config"; sleep 0.5
+        hyprctl dispatch "hl.dsp.exec_cmd(\"$HOME/.local/bin/hc-shell\")" >/dev/null
+        sleep 4
+        pgrep -f "^qs -c hyprland-config" >/dev/null || { failed "$state" "$new" "the shell didn't start"; return 1; }
+    else
+        note+=$'\n'"The bar loads the new version at the next login."
+    fi
+    rm -f "$state/pending"
+    echo "applied ${new:0:7}"
+    notify-send -a Dotfiles "Dotfiles updated ($count)" "$subjects$note"
+    return 0
+}
+
+# why not now: nothing may disturb a game, a fullscreen video, a recording or the lock screen (the shell draws it)
+busy() {
+    [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || { echo "no desktop"; return; }
+    local l w; l="$(hyprctl -j locked 2>/dev/null | jq -r .locked 2>/dev/null)"
+    [ "$l" = false ] || { echo "screen locked"; return; }
+    w="$(hyprctl clients -j | jq -r '[.[] | select(.fullscreen != 0 or .fullscreenClient != 0) | .class] | first // empty')" || { echo "can't see the windows"; return; }
+    [ -n "$w" ] && { echo "fullscreen $w"; return; }
+    pgrep -f '^([^ ]*/)?gpu-screen-recorder( |$)' >/dev/null && { echo "recording"; return; }
+    LC_ALL=C gamemoded -s 2>/dev/null | grep -q "is active" && echo "game running"
+}
+once() {   # state commit title text: one notification per new version
+    [ "$(cat "$1/told" 2>/dev/null)" = "$2" ] && return
+    echo "$2" > "$1/told"; notify-send -a Dotfiles -u critical "$3" "$4"
+}
+failed() { echo "FAILED: $3"; once "$1" "$2" "Dotfiles update failed" "$3. Details: journalctl --user -u dotfiles-autoupdate"; }
+
+main "$@"; exit

@@ -7,7 +7,7 @@ Flickable {
     property string title
     property string hint: ""
     property int wide: 760              // the widest the page gets
-    property bool live: false           // SKETCH: whether the controls already change the system
+    property string error: ""           // something that went wrong, shown on top
     default property alias content: groups.data
     property alias corner: corner.data   // a button at the top right
     property Item keyHome: null         // what gets the keyboard while nothing else needs it
@@ -23,8 +23,12 @@ Flickable {
             width: parent.width; height: 48
             T { height: 28; text: p.title; font.pixelSize: 20; font.weight: Font.Medium }
             T { y: 28; height: 20; width: parent.width - (corner.width ? corner.width + 12 : 0); elide: Text.ElideRight; text: p.hint; color: Theme.muted; font.pixelSize: 12 }
-            T { visible: !p.live; anchors.right: parent.right; height: 28; text: "Preview"; color: Theme.muted; font.pixelSize: 11 }
             Row { id: corner; anchors.right: parent.right; y: 6; spacing: 8 }
+        }
+        Rectangle {
+            visible: p.error !== ""
+            width: parent.width; height: wrong.height + 20; color: Theme.raised; border.width: 1; border.color: Theme.accent
+            T { id: wrong; x: 14; y: 10; width: parent.width - 28; wrapMode: Text.WordWrap; text: p.error }
         }
         Column { id: groups; width: parent.width; spacing: 22 }
     }

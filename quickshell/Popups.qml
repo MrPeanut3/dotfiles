@@ -2,8 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 
-// Notification popups: float under the bar's right end on the focused monitor, newest on top, each a
-// card of its own. New ones slide in from the right, gone ones slide out, the rest glide into place.
+// Notification popups: float under the bar's right end on the focused monitor (or left or middle: Settings > Notifications), newest on
+// top, each a card of its own. New ones slide in from that side, gone ones slide out, the rest glide into place.
 // Hidden while a menu is open, so the two never overlap.
 PanelWindow {
     id: win
@@ -12,9 +12,12 @@ PanelWindow {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.namespace: "hc-notifications"
     exclusionMode: ExclusionMode.Ignore
-    anchors { top: true; right: true }
+    readonly property string where: Config.now("notify").where
+    readonly property int from: where === "left" ? -1 : where === "right" ? 1 : 0
+    anchors { top: true; right: win.where === "right"; left: win.where === "left" }
     margins.top: Theme.top
     margins.right: Theme.gap
+    margins.left: Theme.gap
     implicitWidth: 400
     implicitHeight: Math.max(1, list.contentHeight)
     color: "transparent"
@@ -39,11 +42,11 @@ PanelWindow {
             NotifCard { id: card; entry: d.modelData; width: parent.width }
         }
         add: Transition {
-            NumberAnimation { property: "x"; from: 60; to: 0; duration: Theme.slow; easing.type: Easing.OutBack; easing.overshoot: 0.8 }
+            NumberAnimation { property: "x"; from: 60 * win.from; to: 0; duration: Theme.slow; easing.type: Easing.OutBack; easing.overshoot: 0.8 }
             NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.med }
         }
         remove: Transition {
-            NumberAnimation { property: "x"; to: 80; duration: Theme.med; easing.type: Easing.InCubic }
+            NumberAnimation { property: "x"; to: 80 * win.from; duration: Theme.med; easing.type: Easing.InCubic }
             NumberAnimation { property: "opacity"; to: 0; duration: Theme.med }
         }
         displaced: Transition { NumberAnimation { property: "y"; duration: Theme.med; easing.type: Easing.OutCubic } }

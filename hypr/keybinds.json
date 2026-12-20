@@ -62,6 +62,7 @@
       "record": {"name": "Start or stop screen recording", "shell": "toggle record"},
       "lock": {"name": "Lock screen", "shell": "lock"},
       "saver": {"name": "Start screen saver", "shell": "saver"},
+      "stealth": {"name": "Stealth mode (Extras)", "shell": "stealth", "locked": true},
       "power": {"name": "Power menu", "shell": "toggle power"},
       "exit": {"name": "Log out", "special": "exit"}
     }},

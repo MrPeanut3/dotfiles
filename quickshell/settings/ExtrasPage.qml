@@ -6,13 +6,19 @@ Page {
     id: page
     title: "Extras"
     hint: "Optional features, disabled by default"
-    // SKETCH: examples of what could go here; none of them is in this branch
+    error: Config.error
+    readonly property var stealth: Config.next("stealth")
+    readonly property string pad: pads.out.trim()           // on, off, or none: not this login screen
+    Read { id: pads; command: [Config.bin + "hc-loginpad", "status"] }
+    Connections { target: Config; function onDone() { pads.running = true; } }
+
     readonly property var extras: [
-        { id: "loginpad", name: "Login screen numpad", icon: "keyboard", about: "Enable numpad input on the login screen", root: true, options: [] },
-        { id: "stealth", name: "Stealth mode", icon: "moon-stars", about: "Turns off displays and lighting while applications keep running", root: true,
-          options: [["Turn off displays", true], ["Turn off keyboard lighting", true], ["Mute audio", true]] }
+        { id: "loginpad", name: "Login screen numpad", icon: "keyboard", on: Config.wanted("loginpad", pad === "on"), off: pad === "none" || pad === "", options: [],
+          about: pad === "none" ? "Requires the login screen included with this desktop" : "The number pad always types numbers on the login screen. Requires administrator permission",
+          set: v => Config.want("extras", "loginpad", v, pad === "on") },
+        { id: "stealth", name: "Stealth mode", icon: "moon-stars", on: stealth.on, off: false, about: "Turns off displays and lighting while applications keep running",
+          options: [["dark", "Turn off displays"], ["lights", "Turn off keyboard lighting"], ["mute", "Mute audio"], ["lock", "Lock the screen"]], set: v => Config.set("stealth", { on: v }) }
     ]
-    function flip(e) { if (!Prefs.get("extra:" + e.id, false) && e.root) Prefs.show(install, { extra: e }); else Prefs.set("extra:" + e.id, !Prefs.get("extra:" + e.id, false)); }
 
     Group {
         title: "Optional features"
@@ -21,30 +27,22 @@ Page {
             Line {
                 id: line
                 required property var modelData
-                readonly property bool on: !!Prefs.get("extra:" + modelData.id, false)
-                icon: modelData.icon; title: modelData.name; strong: true; hint: modelData.about
-                Btn { visible: line.on && line.modelData.options.length > 0; icon: "gear"; text: "Configure"; onClicked: Prefs.show(setup, { extra: line.modelData }) }
-                Toggle { on: line.on; onToggled: page.flip(line.modelData) }
+                icon: modelData.icon; title: modelData.name; strong: true; hint: modelData.about; off: modelData.off
+                Btn { visible: line.modelData.on && line.modelData.options.length > 0; icon: "gear"; text: "Configure"; onClicked: Prefs.show(setup) }
+                Toggle { on: line.modelData.on; onToggled: line.modelData.set(!on) }
             }
         }
     }
 
     Component {
-        id: install
-        Sheet {
-            property var extra
-            title: "Enable " + extra.name + "?"
-            hint: "This feature requires administrator permission. Disabling it reverts all changes."
-            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Enable"; on: true; onClicked: { Prefs.set("extra:" + extra.id, true); Prefs.hide(); } } ]
-        }
-    }
-    Component {
         id: setup
         Sheet {
             id: s
-            property var extra
+            readonly property var extra: page.extras.find(e => e.id === "stealth")
             title: extra.name
-            Group { Repeater { model: s.extra.options; Line { required property var modelData; height: 46; title: modelData[0]; Toggle { key: s.extra.id + ":" + modelData[0]; start: modelData[1] } } } }
+            hint: "Start it from the power menu or with a shortcut (Keybinds, Shell). Any key or mouse movement ends it."
+            Group { Repeater { model: s.extra.options; Line { id: o; required property var modelData; height: 46; title: modelData[1]
+                Toggle { on: page.stealth[o.modelData[0]]; onToggled: { const v = {}; v[o.modelData[0]] = !on; Config.set("stealth", v); } } } } }
             buttons: Btn { text: "Done"; on: true; onClicked: Prefs.hide() }
         }
     }

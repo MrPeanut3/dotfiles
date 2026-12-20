@@ -10,7 +10,6 @@ Page {
     id: page
     title: "Keybinds"
     hint: "System shortcuts are suspended while this page is open"
-    live: true
     keyHome: board
     wide: 1000
     corner: [

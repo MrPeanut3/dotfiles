@@ -7,6 +7,7 @@ Rectangle {
     property string key: ""
     property var start
     property var options: []
+    property bool search: false         // a field to find one in a long list
     property var value: key ? Prefs.get(key, start) : start
     signal picked(var value)
     readonly property var found: options.find(o => o[0] === value)
@@ -19,5 +20,5 @@ Rectangle {
     Icon { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; name: "caret-down"; size: 12
         rotation: c.open ? 180 : 0; Behavior on rotation { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } } }
     MouseArea { id: m; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-        onClicked: Prefs.menu = { anchor: c, options: c.options, current: c.value, picked: v => { if (v === c.value) return; if (c.key) Prefs.set(c.key, v); c.picked(v); } } }
+        onClicked: Prefs.menu = { anchor: c, options: c.options, current: c.value, search: c.search, picked: v => { if (v === c.value) return; if (c.key) Prefs.set(c.key, v); c.picked(v); } } }
 }

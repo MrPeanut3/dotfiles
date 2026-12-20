@@ -32,6 +32,16 @@ WlSessionLock {
                 e.accepted = true;
             }
 
+            // notifications, if they may be seen here (Settings > Notifications)
+            Column {
+                visible: Config.now("notify").locked
+                anchors.horizontalCenter: parent.horizontalCenter; y: Theme.top; spacing: Theme.gap
+                Repeater {
+                    model: ScriptModel { values: Notifs.popups.slice(0, 3) }
+                    Panel { id: note; required property var modelData; width: 400; height: card.implicitHeight + edge; enabled: false; NotifCard { id: card; entry: note.modelData; width: parent.width } }
+                }
+            }
+
             Column {
                 id: col
                 anchors.centerIn: parent

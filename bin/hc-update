@@ -1,0 +1,43 @@
+#!/bin/bash
+# Updates of these dotfiles, for Settings > About.
+#   hc-update check            as JSON: { "count", "changes": [...], "can": whether it can be installed here, "why" }
+#   hc-update install          run update.sh in a terminal (it may ask for the password)
+#   hc-update auto [on|off]    look every 30 minutes and install what needs no password (bin/hc-autoupdate); without on or off: which it is
+set -uo pipefail
+repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+timer=dotfiles-autoupdate.timer
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+say() { jq -nc --argjson count "$1" --arg changes "$2" --argjson can "$3" --arg why "$4" '{count: $count, changes: ($changes | split("\n") | map(select(. != ""))), can: $can, why: $why}'; }
+# the copy the desktop runs (install.sh links it), not a second one somewhere else
+installed() { [ "$(readlink -f "${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/hyprland-config")" = "$repo/quickshell" ]; }
+cd "$repo" || exit 1
+export GIT_TERMINAL_PROMPT=0
+case "${1:-}" in
+check)
+    timeout 40 git fetch -q origin main 2>/dev/null || { say 0 "" false "The update server could not be reached"; exit 0; }
+    count="$(git rev-list --count HEAD..origin/main)"; changes="$(git log --format=%s -n 12 HEAD..origin/main)"
+    if ! installed; then say "$count" "$changes" false "This window runs from a separate copy: updates are installed from the desktop's own settings"
+    elif [ "$(git symbolic-ref --short -q HEAD)" != main ]; then say "$count" "$changes" false "Updates are for the main branch, this is $(git symbolic-ref --short -q HEAD)"
+    elif [ -n "$(git status --porcelain --untracked-files=no)" ]; then say "$count" "$changes" false "Files in $repo were changed by hand"
+    elif ! git merge-base --is-ancestor HEAD origin/main; then say "$count" "$changes" false "This copy has changes of its own"
+    else say "$count" "$changes" true ""; fi ;;
+install)
+    installed || { echo "This is not the installed copy" >&2; exit 1; }
+    setsid -f kitty --title "Software update" --hold "$repo/update.sh" >/dev/null 2>&1 < /dev/null ;;
+auto)
+    case "${2:-}" in
+    "") systemctl --user is-enabled -q "$timer" 2>/dev/null && echo on || echo off ;;
+    off) systemctl --user disable --now "$timer" ;;
+    on)
+        if [ ! -e "$units/$timer" ]; then
+            installed || { echo "Automatic updates can only be set up from the installed desktop" >&2; exit 1; }
+            mkdir -p "$units"
+            printf '%s\n' "[Unit]" "Description=Update the desktop when there is a new version" "" "[Service]" "Type=oneshot" "ExecStart=\"$repo/bin/hc-autoupdate\"" \
+                "# programs install.sh starts (clipboard watcher) must outlive this service" "KillMode=process" "Nice=10" "TimeoutStartSec=30min" > "$units/${timer%.timer}.service"
+            printf '%s\n' "[Unit]" "Description=Check for desktop updates every 30 minutes" "" "[Timer]" "OnStartupSec=3min" "OnUnitInactiveSec=30min" "" "[Install]" "WantedBy=timers.target" > "$units/$timer"
+            systemctl --user daemon-reload
+        fi
+        systemctl --user enable --now "$timer" ;;
+    esac ;;
+*) sed -n 2,5p "$0"; exit 2 ;;
+esac

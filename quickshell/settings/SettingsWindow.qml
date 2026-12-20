@@ -20,6 +20,19 @@ FloatingWindow {
         if (Prefs.open && Prefs.dirty.length) Qt.callLater(Prefs.reopen); else Prefs.open = false;
     }
     Connections { target: Prefs; function onUnsaved() { Prefs.show(ask); } }
+    // new display settings are only kept when someone can see them (Displays)
+    Connections { target: Displays; function onTryingChanged() { if (Displays.trying) Prefs.show(keep); else if (Prefs.popup && Prefs.popup.component === keep) Prefs.hide(); } }
+    Component {
+        id: keep
+        Sheet {
+            id: k
+            property bool answered: false
+            title: "Keep these display settings?"
+            hint: "Reverting to the previous settings in " + Displays.secs + " seconds."
+            Component.onDestruction: if (!answered) Displays.revert()
+            buttons: [ Btn { text: "Revert"; onClicked: Displays.revert() }, Btn { text: "Keep changes"; on: true; onClicked: { k.answered = true; Displays.keep(); } } ]
+        }
+    }
     Component {
         id: ask
         Sheet {
@@ -28,7 +41,7 @@ FloatingWindow {
             buttons: [
                 Btn { text: "Cancel"; onClicked: Prefs.hide() },
                 Btn { text: "Discard"; onClicked: { Prefs.discard(); leave(); } },
-                Btn { text: "Save"; on: true; onClicked: { Prefs.save(); leave(); } }
+                Btn { text: "Save"; on: true; onClicked: { const shown = Config.changed.indexOf("displays") >= 0; Prefs.save(); if (shown) Prefs.hide(); else leave(); } }
             ]
         }
     }

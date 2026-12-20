@@ -24,14 +24,14 @@ Row {
         onRightClicked: { Shell.close(); Quickshell.execDetached(["blueman-manager"]); }
     }
     Switch {
-        title: "Night light"; icon: "moon-stars"; on: NightLight.on
-        status: NightLight.on ? NightLight.kelvin + " K" : "Off"
+        title: "Night light"; icon: "moon-stars"; on: NightLight.wanted
+        status: NightLight.on ? NightLight.kelvin + " K" : NightLight.wanted ? "From " + NightLight.clock(NightLight.sun.down) : "Off"
         onClicked: NightLight.toggle()
     }
     Switch {
         title: "Do not disturb"; icon: Shell.dnd ? "bell-slash" : "bell"; on: Shell.dnd
         status: Shell.dnd ? "No popups" : "Off"
-        onClicked: Shell.dnd = !Shell.dnd
+        onClicked: Shell.setDnd(!Shell.dnd)
     }
 
     component Switch: Item {

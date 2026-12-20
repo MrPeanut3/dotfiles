@@ -107,6 +107,7 @@ Edit these; updating never overwrites them.
 | `local.lua` | monitors (position, refresh rate, rotation), keyboard, mouse, touchpad, your own key binds |
 | `primary` | name of the main monitor |
 | `shell.fish`, `kitty.conf` | extra terminal settings |
+| `settings.json`, `appearance.json`, `keybinds.json` | written by the Settings window; fine to edit by hand too |
 | `kmscon.conf` | login screen, e.g. `screen=[DP-2]disabled` to keep a second monitor dark; then run `ly/install.sh` |
 
 After changing `local.lua`, log out (Super+M) and in. List monitor names with `hyprctl monitors`.

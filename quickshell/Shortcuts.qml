@@ -137,6 +137,7 @@ Singleton {
         const me = entries.find(e => e.id === id), other = on && me ? holder(me.keys, id) : null;
         edit(u => { if (other && !other.outside) put(u, other.id, { off: true }); put(u, id, { off: !on }); });
     }
+    function setDefault(what, action) { edit(u => put(u, "default." + what, { do: action })); }      // Settings > Applications
     function reset(id) {
         const d = base.defaults.find(x => (x.id || x.do.join(".")) === id), other = d ? holder(d.keys, id) : null;
         edit(u => { if (other && !other.outside) put(u, other.id, { off: true }); delete u.changed[id]; });

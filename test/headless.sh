@@ -16,6 +16,8 @@ dir="$rt/hc-test"; mkdir -p "$dir"
 env_file="$dir/env"
 export HC_APPEARANCE="${HC_APPEARANCE:-$dir/appearance.json}"  # and so do colours and effects
 real="${XDG_STATE_HOME:-$HOME/.local/state}"; [ "$real" = "$dir/state" ] && real="$HOME/.local/state"
+export HC_SETTINGS="${HC_SETTINGS:-$dir/settings.json}"
+export HC_EFFECTS="${HC_EFFECTS:-$dir/effects.json}"
 export XDG_STATE_HOME="$dir/state"
 export HC_KEYBINDS="${HC_KEYBINDS:-$dir/keybinds.json}"     # shortcuts changed in a test stay in the test
 [ -f "$env_file" ] && . "$env_file"

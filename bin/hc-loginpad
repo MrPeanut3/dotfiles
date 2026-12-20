@@ -1,0 +1,27 @@
+#!/bin/bash
+# Extras > Login screen numpad: the number pad always types numbers on the login screen (ly in kmscon), also with the Num Lock light off.
+#   hc-loginpad status | on | off        status prints on, off or none (the login screen isn't installed)
+# The line is kept in ~/.config/hyprland-config/kmscon.conf, which ly/install.sh adds to /etc/kmscon/kmscon.conf (asks for the password).
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+mine="${HC_KMSCON_MINE:-$HOME/.config/hyprland-config/kmscon.conf}"
+etc="${HC_KMSCON_ETC:-/etc/kmscon/kmscon.conf}"
+line='xkb-options=numpad:mac'
+case "${1:-status}" in
+status) if [ ! -f "$etc" ]; then echo none; elif grep -qE '^xkb-options=(.*,)?numpad:mac(,|$)' "$etc"; then echo on; else echo off; fi ;;
+on|off)
+    [ -f "$etc" ] || { echo "The login screen of these dotfiles is not installed (ly/install.sh)" >&2; exit 1; }
+    new="$(mktemp)"; all="$(mktemp)"; trap 'rm -f "$new" "$all"' EXIT
+    [ ! -f "$mine" ] || cat "$mine" > "$new"
+    if [ "$1" = on ]; then
+        # next to other options, if there are some
+        if grep -q '^xkb-options=' "$new"; then grep -qE '^xkb-options=(.*,)?numpad:mac(,|$)' "$new" || sed -i '0,/^xkb-options=.*/s//&,numpad:mac/' "$new"
+        else printf '%s\n' "$line" >> "$new"; fi
+    else
+        sed -i -E '/^xkb-options=/{s/(=|,)numpad:mac(,|$)/\1/;s/,$//}; /^xkb-options=$/d' "$new"
+    fi
+    cat "$here/../ly/kmscon.conf" "$new" > "$all"
+    pkexec install -m 644 "$all" "$etc" || { echo "Not changed: administrator permission is needed" >&2; exit 1; }
+    mkdir -p "$(dirname "$mine")"; cat "$new" > "$mine" ;;
+*) sed -n 2,5p "$0"; exit 2 ;;
+esac

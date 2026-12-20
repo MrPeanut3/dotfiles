@@ -113,6 +113,14 @@ if found then
     if not ok then broken("local.lua", err) end
 end
 
+---------------- input, displays, startup applications ----------------
+-- ~/.config/hyprland-config/settings.json, from Settings
+local own = use("settings")
+if own then
+    local ok, err = pcall(function() own.apply(); own.start() end)
+    if not ok then broken("Your settings.json", err) end
+end
+
 ---------------- the person's own look ----------------
 -- ~/.config/hyprland-config/appearance.json, from Settings > Appearance
 local look = use("appearance")

@@ -1,0 +1,14 @@
+#!/bin/bash
+# Prints "sleep" when the computer is about to sleep, and holds the sleep back for a moment, so the lock screen is up before it.
+# The shell runs it (quickshell/Idle.qml) and locks. Everything here ends with the shell, also when that is killed: a hold left
+# behind would slow down every sleep.
+[ -n "${HC_WATCHED:-}" ] || HC_WATCHED=1 exec setpriv --pdeathsig TERM "$0"
+exec {events}< <(exec setpriv --pdeathsig TERM gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1)
+hold() { exec {gate}> >(exec {events}<&- setpriv --pdeathsig TERM systemd-inhibit --what=sleep --mode=delay --who=hyprland-config --why="Lock the screen first" cat >/dev/null 2>&1); }
+hold
+while read -r line <&"$events"; do
+    case "$line" in
+        *PrepareForSleep*true*) echo sleep; sleep 0.8; exec {gate}>&- ;;       # the lock is drawn: let go
+        *PrepareForSleep*false*) hold ;;
+    esac
+done

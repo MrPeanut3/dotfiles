@@ -16,7 +16,8 @@ Singleton {
     property string studioScreen: ""  // the monitor it starts out managing
     function openStudio(onScreen) { root.studioScreen = onScreen || root.focusedScreen; root.close(); root.studio = true; }
     property string launcherMode: "APPS"
-    property bool dnd: false          // do not disturb: notifications go straight to the history
+    readonly property bool dnd: Config.now("notify").dnd      // do not disturb: notifications go straight to the history
+    function setDnd(on) { Config.put("notify", { dnd: on }); }
     property var trayItem: null       // the tray app whose menu is open (open === "tray")
     property var bars: ({})           // monitor name -> its bar window, so clicks on the bar don't close panels
 
@@ -75,6 +76,7 @@ Singleton {
         function fmotion(what: string): string { return Effects.motion(what); }
         function saver(): void { Saver.start(); }
         function lock(): void { Lock.lock(); }
-        function dnd(): void { root.dnd = !root.dnd; }
+        function dnd(): void { root.setDnd(!root.dnd); }
+        function stealth(): void { Stealth.toggle(); }
     }
 }

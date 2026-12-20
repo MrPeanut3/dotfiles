@@ -9,8 +9,8 @@ Page {
     id: page
     title: "Appearance"
     hint: "Colours, wallpaper, window effects and animations"
-    live: true
     wide: 1000
+    error: Appearance.error + (Appearance.broken ? ". Fix or delete the file to change settings here." : "")
     corner: Btn { visible: Object.keys(Appearance.user).length > 0 && !Appearance.broken; icon: "arrow-clockwise"; text: "Restore defaults"; onClicked: Appearance.reset() }
 
     readonly property var c: Appearance.next.colours
@@ -41,12 +41,6 @@ Page {
     }
     Palette { id: wallSet; args: page.wall ? [/\.(asciiwall|garden)$/.test(page.wall) ? page.wall + "/source.png" : page.wall].concat((Appearance.user.colours || {}).mode || []) : [] }
     Palette { id: ownSet; args: page.c.accent ? ["--custom", page.c.accent, page.c.base] : [] }
-
-    Rectangle {
-        visible: Appearance.error !== ""
-        width: parent.width; height: wrong.height + 20; color: Theme.raised; border.width: 1; border.color: Theme.accent
-        T { id: wrong; x: 14; y: 10; width: parent.width - 28; wrapMode: Text.WordWrap; text: Appearance.error + (Appearance.broken ? ". Fix or delete the file to change settings here." : "") }
-    }
 
     // ---------------- preview, and where the colours come from ----------------
     component Source: Rectangle {
