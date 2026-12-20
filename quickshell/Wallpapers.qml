@@ -10,7 +10,7 @@ Singleton {
     // HC_WALLPAPER: one wallpaper for every monitor, whatever the settings say (the test desktop uses it)
     readonly property string override: Quickshell.env("HC_WALLPAPER") || ""
     readonly property string dir: Quickshell.env("HC_WALLPAPER_DIR") || (Quickshell.env("HOME") + "/Pictures/Wallpapers")
-    readonly property string script: Quickshell.env("HOME") + "/.local/bin/hc-wallpaper"
+    readonly property string script: Quickshell.shellDir + "/../bin/hc-wallpaper"
 
     // the monitor whose wallpaper sets the colours: HC_PRIMARY, ~/.config/hyprland-config/primary, or the first one
     property string chosen: ""

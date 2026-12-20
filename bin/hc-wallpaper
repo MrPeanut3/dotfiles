@@ -1,7 +1,7 @@
 #!/bin/bash
 # Set a monitor's wallpaper. The primary monitor's wallpaper also recolours the whole desktop.
 #   hc-wallpaper <monitor> <image>    e.g. hc-wallpaper DP-1 ~/Pictures/Wallpapers/so-fluffy.png
-#   hc-wallpaper --recolour           make the colours again from the primary wallpaper
+#   hc-wallpaper --recolour           make the colours again: from the primary wallpaper, or one's own (Settings > Appearance)
 # Quickshell draws the wallpapers from ~/.local/state/hyprland-config/wallpapers.json.
 # The primary monitor: HC_PRIMARY, else ~/.config/hyprland-config/primary, else the first one Hyprland lists.
 set -euo pipefail
@@ -36,11 +36,11 @@ fi
 
 # the primary monitor's image; without one (an unplugged or renamed monitor), the first that is set
 img="$(jq -r --arg m "$primary" '.[$m] // ([.[]] | first) // empty' "$json")"
-[ -n "$img" ] || { echo "no wallpaper set" >&2; exit 1; }
 # colours straight from the wallpaper's pixels (bin/palette.py): shell, borders, terminal
+# With colours of one's own (Settings > Appearance) it leaves the wallpaper alone, and none has to be set.
 # (a pack's colours come from the picture it was made from, source.png)
 [ -d "$img" ] && img="$img/source.png"
-python "$here/palette.py" "$img" --write "$state" >/dev/null
+python "$here/palette.py" "${img:--}" --write "$state" >/dev/null
 # new border colours without a reload (a reload turns floating windows back into tiled ones)
 lua="$(sed -n 's/^ *\([a-z]*\) *= *"\([0-9a-f]*\)",*/\1=\2/p' "$state/colours.lua")"
 get() { echo "$lua" | sed -n "s/^$1=//p"; }

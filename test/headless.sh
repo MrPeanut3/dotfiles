@@ -14,6 +14,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 dir="$rt/hc-test"; mkdir -p "$dir"
 env_file="$dir/env"
+export HC_APPEARANCE="${HC_APPEARANCE:-$dir/appearance.json}"  # and so do colours and effects
+real="${XDG_STATE_HOME:-$HOME/.local/state}"; [ "$real" = "$dir/state" ] && real="$HOME/.local/state"
+export XDG_STATE_HOME="$dir/state"
 export HC_KEYBINDS="${HC_KEYBINDS:-$dir/keybinds.json}"     # shortcuts changed in a test stay in the test
 [ -f "$env_file" ] && . "$env_file"
 hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
@@ -27,6 +30,7 @@ start_qs() {
 }
 case "${1:-}" in
 start)
+    rm -rf "$dir/state"; mkdir -p "$dir/state"; cp -r "$real/hyprland-config" "$dir/state/" 2>/dev/null   # a copy to recolour
     # The test Hyprland needs a real backend, so it opens as a window on the real desktop:
     # park that window far off-screen and never focus it.
     hyprctl eval 'hl.window_rule({ name = "hc-test-nested", match = { class = "aquamarine" }, float = true, no_initial_focus = true, no_focus = true })' >/dev/null

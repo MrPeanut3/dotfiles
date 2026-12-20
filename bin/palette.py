@@ -3,7 +3,9 @@
 black + red wallpaper into brown, pink and salmon).
 
   palette.py <image>                  print the 5 shell colours as JSON (the wallpaper picker's preview)
-  palette.py <image> --write <dir>    also write colours.json, colours.lua, kitty.conf and gtk.css into <dir>
+  palette.py <image> --write <dir>    also write colours.json, colours.lua, kitty.conf and gtk.css into <dir>;
+                                      with colours of one's own (below) the image is not used and may be `-`
+  palette.py --custom <#accent> [base]    print the colours made from an accent: base is `dark`, `light` or a hex colour
 
 accent  the wallpaper's own strong colour: its most common saturated hue, at the lightness it mostly has
 bg      the base: the wallpaper's hue, as deep and as saturated as the wallpaper is (a dark teal picture gives a
@@ -12,8 +14,11 @@ fg      text, tinted with the same hue (dark on a light base)
 muted   secondary text and inactive borders, tinted the same way
 A black-and-white wallpaper gives only greys: nothing invents a colour that isn't there.
 
-The base can also be chosen: ~/.config/hyprland-config/base holds `light`, `dark`, `auto` (the default) or a hex
-colour (#1b2a3a): the base becomes that colour and the rest follows from it (accent still from the wallpaper).
+Settings > Appearance keeps the choice in ~/.config/hyprland-config/appearance.json ($HC_APPEARANCE overrides the file):
+  "colours": { "source": "wallpaper", "mode": "auto" | "dark" | "light" }                         follow the wallpaper
+  "colours": { "source": "custom", "accent": "#e5484d", "base": "dark" | "light" | "#1b2a3a" }     never mind the wallpaper
+Without a mode there, ~/.config/hyprland-config/base counts: `light`, `dark`, `auto` (the default) or a hex colour, which
+becomes the base, and the rest follows from it (accent still from the wallpaper).
 """
 import colorsys
 import io
@@ -22,8 +27,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-
-from PIL import Image
 
 
 def hex_(rgb):
@@ -46,22 +49,43 @@ def contrast(a, b):
     return (la + 0.05) / (lb + 0.05)
 
 
-def base_choice():
-    """The base picked by hand in ~/.config/hyprland-config/base: 'light', 'dark', a #hex colour, or None (auto)."""
-    f = Path.home() / ".config" / "hyprland-config" / "base"
+def config():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hyprland-config"
+
+
+def rgb(text):
+    """'#1b2a3a' (the # may be missing) as (r, g, b), or None."""
+    s = str(text).strip().lstrip("#")
     try:
-        s = f.read_text().split()[0].strip().lower()
+        return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4)) if len(s) == 6 else None
+    except ValueError:
+        return None
+
+
+def base_of(text):
+    """'light', 'dark', a colour, or None for anything else (auto)."""
+    s = str(text).strip().lower()
+    return s if s in ("light", "dark") else rgb(s)
+
+
+def chosen():
+    """The colours part of appearance.json; {} without one."""
+    try:
+        c = json.loads(Path(os.environ.get("HC_APPEARANCE") or config() / "appearance.json").read_text())["colours"]
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def base_choice():
+    """The base picked by hand for every wallpaper: 'light', 'dark', a colour, or None (auto)."""
+    mode = chosen().get("mode")
+    if mode:
+        return base_of(mode)
+    try:
+        return base_of((config() / "base").read_text().split()[0])
     except (OSError, IndexError):
         return None
-    if s in ("light", "dark"):
-        return s
-    s = s.lstrip("#")
-    if len(s) == 6:
-        try:
-            return tuple(int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
-        except ValueError:
-            pass
-    return None
 
 
 def still(path):
@@ -78,17 +102,11 @@ def still(path):
 
 def own_choice(path):
     """The accent and base picked for this one wallpaper in Wallpaper Studio: (rgb or None, 'light' / 'dark' / None)."""
-    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     try:
-        c = json.loads((cfg / "hyprland-config" / "wallpapers" / "library.json").read_text())[str(Path(path).resolve())]["colours"]
+        c = json.loads((config() / "wallpapers" / "library.json").read_text())[str(Path(path).resolve())]["colours"]
     except (OSError, ValueError, KeyError, TypeError):
         return None, None
-    a = str(c.get("accent", "")).lstrip("#")
-    try:
-        accent = tuple(int(a[i:i + 2], 16) / 255 for i in (0, 2, 4)) if len(a) == 6 else None
-    except ValueError:
-        accent = None
-    return accent, c.get("base") if c.get("base") in ("light", "dark") else None
+    return rgb(c.get("accent", "")), c.get("base") if c.get("base") in ("light", "dark") else None
 
 
 def lighten_for(c, bg, need=3.5):
@@ -110,6 +128,8 @@ def darken_for(c, bg, need=3.5):
 
 
 def palette(path):
+    """The colours of a wallpaper."""
+    from PIL import Image
     im = Image.open(still(path)).convert("RGB")
     im.thumbnail((320, 320))
     data = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
@@ -151,8 +171,28 @@ def palette(path):
         h, _, s = colorsys.rgb_to_hls(*picked)
         accent, hue, tint = picked, h, min(s, 0.9)
     wl = sorted(l for _, l, _ in hl)[len(hl) // 2]  # how bright the wallpaper is, overall
+    return build(hue, tint, accent, wl, own_base or base_choice())
+
+
+def custom(accent, base):
+    """The colours made from an accent and a base ('light', 'dark' or a colour), without any wallpaper."""
+    h, _, s = colorsys.rgb_to_hls(*accent)
+    if not isinstance(base, tuple):
+        return build(h, min(s, 0.9), accent, 0.75 if base == "light" else 0.15, base or "dark")
+    # text has to stay readable: a middling background moves, as little as it takes, to the side it is closer to
+    bh, bl, bs = colorsys.rgb_to_hls(*base)
+    bright = luminance(base) > 0.3
+    bl = max(bl, 0.51) if bright else min(bl, 0.5)
+    while True:
+        p = build(h, min(s, 0.9), accent, 0.75 if bright else 0.15, hls(bh, bl, bs))
+        if (contrast(p["fg"], p["bg"]) >= 7 and contrast(p["muted"], p["bg"]) >= 3.5) or not 0 < bl < 1:
+            return p
+        bl += 0.01 if bright else -0.01
+
+
+def build(hue, tint, accent, wl, forced):
+    """Everything from the hue, how strong it is, the accent, the wallpaper's lightness and a base picked by hand (or None)."""
     light = wl > 0.62
-    forced = own_base or base_choice()
     bg_hue, bg_tint = hue, tint
     if isinstance(forced, tuple):  # a colour picked as the base: take its hue, saturation and lightness
         bh, bl, bs = colorsys.rgb_to_hls(*forced)
@@ -274,9 +314,20 @@ def gtk(p, five):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 4) or (len(sys.argv) == 4 and sys.argv[2] != "--write"):
+    args = sys.argv[1:]
+    if args[:1] == ["--custom"] and len(args) in (2, 3) and rgb(args[1]):
+        p = custom(rgb(args[1]), base_of(args[2]) if len(args) == 3 else None)
+    elif len(args) == 1 and not args[0].startswith("-"):
+        p = palette(args[0])
+    elif len(args) == 3 and args[1] == "--write":
+        own = chosen()
+        if own.get("source") == "custom" and rgb(own.get("accent", "")):
+            p = custom(rgb(own["accent"]), base_of(own.get("base", "")))
+        elif args[0] == "-":
+            sys.exit("no wallpaper set")
+        else:
+            p = palette(args[0])
+        write(p, args[2])
+    else:
         sys.exit(__doc__)
-    p = palette(sys.argv[1])
-    if len(sys.argv) == 4:
-        write(p, sys.argv[3])
     print(json.dumps({k: hex_(p[k]) for k in ("bg", "fg", "muted", "accent", "onAccent", "outline")}))

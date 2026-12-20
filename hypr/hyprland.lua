@@ -113,6 +113,14 @@ if found then
     if not ok then broken("local.lua", err) end
 end
 
+---------------- the person's own look ----------------
+-- ~/.config/hyprland-config/appearance.json, from Settings > Appearance
+local look = use("appearance")
+if look then
+    local ok, err = pcall(look.apply)
+    if not ok then broken("Your appearance.json", err) end
+end
+
 ---------------- the person's own shortcuts ----------------
 -- ~/.config/hyprland-config/keybinds.json, from Settings > Keybinds. After local.lua, so these win.
 if keys then
