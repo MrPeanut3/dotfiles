@@ -127,7 +127,7 @@ Column {
             id: end
             anchors.right: parent.right; y: 2; height: 52; leftPadding: 10; rightPadding: 10; spacing: 6
             Btn { anchors.verticalCenter: parent.verticalCenter; text: "Cancel"; onClicked: bar.stop() }
-            Btn { anchors.verticalCenter: parent.verticalCenter; text: bar.taken ? "Replace" : "Save"; on: bar.done; opacity: bar.done ? 1 : 0.45; onClicked: bar.save() }
+            Btn { anchors.verticalCenter: parent.verticalCenter; text: bar.taken ? "Replace" : bar.id_ ? "Update" : "Add"; on: bar.done; opacity: bar.done ? 1 : 0.45; onClicked: bar.save() }
         }
     }
     Row {
@@ -135,6 +135,6 @@ Column {
         visible: !!bar.taken
         spacing: 8
         Icon { name: "warning"; size: 16 }
-        T { height: 16; font.pixelSize: 12; text: bar.taken ? Shortcuts.caps(bar.keys).join(" + ") + " is assigned to “" + bar.taken.name + "”. Saving replaces it." : "" }
+        T { height: 16; font.pixelSize: 12; text: bar.taken ? Shortcuts.caps(bar.keys).join(" + ") + " is assigned to “" + bar.taken.name + "”. This replaces it." : "" }
     }
 }

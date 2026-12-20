@@ -2,6 +2,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import qs
 
 // What the Settings window shows: the page, and the one popup and the one dropdown inside the window.
 //   qs -c hyprland-config ipc call settings open [page]
@@ -41,6 +42,15 @@ Singleton {
     function show(component, props) { menu = null; popup = { component: component, props: props || {} }; }
     function hide() { menu = null; popup = null; }
 
+    // changes wait until they are saved: pages that work change Appearance and Shortcuts, which keep what is saved and what is changed
+    readonly property var dirty: [["keybinds", Shortcuts.dirty], ["appearance", Appearance.dirty]].filter(x => x[1]).map(x => pages.find(p => p[0] === x[0])[1])
+    readonly property bool busy: Shortcuts.busy || Appearance.busy
+    function save() { Shortcuts.commit(); Appearance.commit(); }
+    function discard() { Shortcuts.discard(); Appearance.discard(); }
+    signal unsaved()                // the window should ask what to do with them
+    function reopen() { const p = page; open = false; page = p; open = true; Qt.callLater(unsaved); }
+    function close() { if (dirty.length) unsaved(); else open = false; }
+
     // SKETCH: choices are only remembered while the window is open. Later get/set read and write the settings file.
     property var chosen: ({})
     onOpenChanged: if (!open) { hide(); chosen = {}; }
@@ -50,6 +60,6 @@ Singleton {
     IpcHandler {
         target: "settings"
         function open(page: string): void { if (root.names.indexOf(page) >= 0) root.go(page); root.open = true; }
-        function close(): void { root.open = false; }
+        function close(): void { root.close(); }
     }
 }

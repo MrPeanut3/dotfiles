@@ -7,6 +7,9 @@ ShellRoot {
     LazyLoader { active: Prefs.open; SettingsWindow {} }
     // Wallpaper Studio belongs to the desktop that is running
     Connections { target: Shell; function onStudioChanged() { if (Shell.studio) { Shell.studio = false; Quickshell.execDetached(["qs", "-c", "hyprland-config", "ipc", "call", "shell", "studio"]); } } }
-    Component.onCompleted: Prefs.open = true
-    Connections { target: Prefs; function onOpenChanged() { if (!Prefs.open) Qt.callLater(Qt.quit); } }
+    // closed, and everything that was saved is applied
+    property bool begun: false
+    readonly property bool over: begun && !Prefs.open && !Prefs.busy
+    onOverChanged: if (over) Qt.callLater(() => { if (over) Qt.quit(); })
+    Component.onCompleted: { Prefs.open = true; begun = true; }
 }

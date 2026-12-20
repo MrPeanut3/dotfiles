@@ -14,7 +14,24 @@ FloatingWindow {
     minimumSize: placed ? Qt.size(Math.min(640, implicitWidth), Math.min(530, implicitHeight)) : Qt.size(implicitWidth, implicitHeight)
     Timer { interval: 600; running: win.visible; onTriggered: win.placed = true }
     color: Theme.bg
-    onVisibleChanged: if (!visible) Prefs.open = false
+    // closed from outside (Super+C) with unsaved changes: it comes back and asks
+    onVisibleChanged: {
+        if (visible) return;
+        if (Prefs.open && Prefs.dirty.length) Qt.callLater(Prefs.reopen); else Prefs.open = false;
+    }
+    Connections { target: Prefs; function onUnsaved() { Prefs.show(ask); } }
+    Component {
+        id: ask
+        Sheet {
+            title: "Save changes?"; hint: "There are unsaved changes in " + Prefs.dirty.join(" and ") + "."
+            function leave() { Prefs.open = false; }
+            buttons: [
+                Btn { text: "Cancel"; onClicked: Prefs.hide() },
+                Btn { text: "Discard"; onClicked: { Prefs.discard(); leave(); } },
+                Btn { text: "Save"; on: true; onClicked: { Prefs.save(); leave(); } }
+            ]
+        }
+    }
 
     readonly property bool slim: width < 840        // only the icons on the left
     readonly property var files: ({ internet: "InternetPage", bluetooth: "BluetoothPage", display: "DisplayPage", sound: "SoundPage", input: "InputPage",
@@ -28,7 +45,7 @@ FloatingWindow {
         id: whole
         anchors.fill: parent
         focus: true
-        Keys.onEscapePressed: Prefs.open = false
+        Keys.onEscapePressed: Prefs.close()
 
         // ---- tabs ----
         Rectangle {
@@ -73,10 +90,28 @@ FloatingWindow {
         // ---- the page ----
         Loader {
             id: page
-            x: side.width + 1; width: parent.width - x; height: parent.height
+            x: side.width + 1; width: parent.width - x; height: parent.height - foot.height
             source: win.files[Prefs.page] + ".qml"
             onLoaded: { fade.restart(); win.refocus(); }
             NumberAnimation { id: fade; target: page; property: "opacity"; from: 0; to: 1; duration: Theme.med; easing.type: Easing.OutCubic }
+        }
+    }
+
+    // ---- unsaved changes ----
+    Item {
+        id: foot
+        readonly property bool on: Prefs.dirty.length > 0
+        x: side.width + 1; width: parent.width - x; height: on ? 56 : 0; anchors.bottom: parent.bottom
+        clip: true
+        Behavior on height { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }
+        Rectangle { width: parent.width; height: 56; color: Theme.raised }
+        Rule { width: parent.width }
+        T { x: 28; height: 56; width: parent.width - 56 - choice.width; elide: Text.ElideRight; text: "Unsaved changes" + (win.slim ? "" : " in " + Prefs.dirty.join(" and ")); color: Theme.muted }
+        Row {
+            id: choice
+            anchors.right: parent.right; anchors.rightMargin: 28; y: 12; spacing: 8
+            Btn { h: 32; text: "Discard"; onClicked: { Prefs.discard(); win.refocus(); } }
+            Btn { h: 32; text: "Save"; icon: "floppy-disk"; on: true; onClicked: { Prefs.save(); win.refocus(); } }
         }
     }
 

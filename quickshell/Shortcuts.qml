@@ -6,12 +6,17 @@ import Quickshell.Io
 // Every keyboard shortcut, for the key sheet (Super+/) and Settings > Keybinds.
 //   ../hypr/keybinds.json                         the defaults, and every action a shortcut can do
 //   ~/.config/hyprland-config/keybinds.json       a person's own changes ($HC_KEYBINDS overrides the file: tests); only this writes it
-// ../hypr/keybinds.lua binds both. A change here is saved, then applied at once.
+// ../hypr/keybinds.lua binds both. Changes are made to `user`; commit() writes and binds them, discard() forgets them.
 Singleton {
     id: root
 
     property var base: ({ actions: [], defaults: [], sheet: [] })
-    property var user: ({ changed: {}, added: [], board: {} })     // board: the keyboard drawn in Settings, { size, form }
+    readonly property var nothing: ({ changed: {}, added: [], board: {} })     // board: the keyboard drawn in Settings, { size, form }
+    property var saved: nothing         // what the file says
+    property var user: nothing          // with the changes that are not saved yet
+    property var bound: nothing         // what was saved when Hyprland was last asked for its binds
+    readonly property bool dirty: Appearance.canon(user) !== Appearance.canon(saved)
+    property bool busy: false           // saving
     property string dir: ""             // the folder of keybinds.json and keybinds.lua
     property string error: ""
     property bool broken: false         // the person's file can't be read: shown, never overwritten
@@ -54,7 +59,8 @@ Singleton {
 
     // ---------------- the list ----------------
     // { id, keys, do, name, group, on, own (made by the person), changed (a default that was changed), outside (from local.lua: shown only) }
-    readonly property var entries: {
+    readonly property var entries: listOf(user)
+    function listOf(user) {
         const out = [];
         const put = (id, keys, what, more) => { const a = root.action(what[0]); out.push(Object.assign({ id: id, keys: keys, do: what, name: root.nameOf(what), group: a ? a.group : "Other",
             kind: a ? a.name : "", on: true, own: false, changed: false, outside: false }, more)); };
@@ -65,6 +71,8 @@ Singleton {
         for (const a of user.added) put(a.id, a.keys, a.do, { on: !a.off, own: true });
         const taken = {};
         for (const e of out) if (e.on) taken[root.plain(e.keys)] = true;
+        for (const d of base.defaults) { const c = bound.changed[d.id || d.do.join(".")]; if (!(c && c.off)) taken[root.plain(c && c.keys || d.keys)] = true; }
+        for (const a of bound.added) if (!a.off) taken[root.plain(a.keys)] = true;
         for (const o of outside) if (!taken[root.plain(o.keys)]) out.push({ id: "outside:" + o.keys, keys: o.keys, do: null, name: o.name || "Custom shortcut", group: "Other", kind: "local.lua",
             on: true, own: false, changed: false, outside: true });
         return out;
@@ -87,6 +95,7 @@ Singleton {
                         const keys = root.join(mods, b.key || (b.keycode ? "code:" + b.keycode : ""));
                         if (keys) found[keys] = { keys: keys, name: b.description };
                     }
+                    root.bound = root.saved;
                     root.outside = Object.values(found);
                 } catch (e) { console.warn("binds:", e); }
             }
@@ -107,8 +116,10 @@ Singleton {
             if (!Object.keys(c).length) delete u.changed[id];
         }
         user = u;
-        file.setText(JSON.stringify(u, null, 2) + "\n");
     }
+    property var before: nothing
+    function commit() { if (broken || !dirty) return; busy = true; before = saved; saved = user; file.setText(JSON.stringify(user, null, 2) + "\n"); }
+    function discard() { user = saved; }
     function put(u, id, values) {
         const a = u.added.find(x => x.id === id);
         if (a) Object.assign(a, values); else u.changed[id] = Object.assign(u.changed[id] || {}, values);
@@ -142,17 +153,17 @@ Singleton {
         watchChanges: true
         onFileChanged: reload()
         onLoaded: {
-            try { const o = JSON.parse(text()); root.user = { changed: o.changed || {}, added: o.added || [], board: o.board || {} }; root.broken = false; root.error = ""; }
+            try { const o = JSON.parse(text()), keep = root.dirty; root.saved = { changed: o.changed || {}, added: o.added || [], board: o.board || {} }; if (!keep) root.user = root.saved; root.broken = false; root.error = ""; }
             catch (e) { root.broken = true; root.error = "keybinds.json could not be read: " + e.message; }
         }
         onSaved: { apply.running = false; apply.running = true; }
-        onSaveFailed: root.error = "The shortcuts could not be saved"
+        onSaveFailed: { root.saved = root.before; root.busy = false; root.error = "The shortcuts could not be saved"; }
     }
     Process {
         id: apply
         command: ["hyprctl", "eval", "dofile(\"" + root.dir + "/keybinds.lua\").user()"]
         stdout: StdioCollector { id: said }
-        onExited: { const t = said.text.trim(); root.error = t === "ok" || t === "" ? "" : t; root.look(); }
+        onExited: { const t = said.text.trim(); root.error = t === "ok" || t === "" ? "" : t; root.busy = false; root.look(); }
     }
 
     // the folder: next to this shell, or (a shell copied elsewhere) the installed one
@@ -172,7 +183,8 @@ Singleton {
     // [group, [[keycaps, what it does], ...]]; a family of shortcuts (Super + Arrows) is one line until one of them is changed
     readonly property var groups: {
         const by = {}, out = [];
-        for (const e of entries) by[e.id] = e;
+        const now = listOf(saved);
+        for (const e of now) by[e.id] = e;
         for (const g of base.sheet) {
             const rows = [];
             for (const r of g[1]) {
@@ -182,7 +194,7 @@ Singleton {
             }
             out.push([g[0], rows]);
         }
-        const own = entries.filter(e => e.own && e.on).map(e => [root.caps(e.keys), e.name]);
+        const own = now.filter(e => e.own && e.on).map(e => [root.caps(e.keys), e.name]);
         return own.length ? out.concat([["Custom", own]]) : out;
     }
 }

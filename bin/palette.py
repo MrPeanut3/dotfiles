@@ -2,7 +2,7 @@
 """The desktop's colours, taken straight from a wallpaper's pixels (no Material tones, which turned a
 black + red wallpaper into brown, pink and salmon).
 
-  palette.py <image>                  print the 5 shell colours as JSON (the wallpaper picker's preview)
+  palette.py <image> [auto|dark|light]    print the shell colours as JSON (previews); with a theme, that one counts instead of the saved one
   palette.py <image> --write <dir>    also write colours.json, colours.lua, kitty.conf and gtk.css into <dir>;
                                       with colours of one's own (below) the image is not used and may be `-`
   palette.py --custom <#accent> [base]    print the colours made from an accent: base is `dark`, `light` or a hex colour
@@ -127,8 +127,8 @@ def darken_for(c, bg, need=3.5):
     return c
 
 
-def palette(path):
-    """The colours of a wallpaper."""
+def palette(path, theme=None):
+    """The colours of a wallpaper, with the saved theme or the given one."""
     from PIL import Image
     im = Image.open(still(path)).convert("RGB")
     im.thumbnail((320, 320))
@@ -171,7 +171,7 @@ def palette(path):
         h, _, s = colorsys.rgb_to_hls(*picked)
         accent, hue, tint = picked, h, min(s, 0.9)
     wl = sorted(l for _, l, _ in hl)[len(hl) // 2]  # how bright the wallpaper is, overall
-    return build(hue, tint, accent, wl, own_base or base_choice())
+    return build(hue, tint, accent, wl, own_base or (base_of(theme) if theme else base_choice()))
 
 
 def custom(accent, base):
@@ -319,6 +319,8 @@ if __name__ == "__main__":
         p = custom(rgb(args[1]), base_of(args[2]) if len(args) == 3 else None)
     elif len(args) == 1 and not args[0].startswith("-"):
         p = palette(args[0])
+    elif len(args) == 2 and args[1] in ("auto", "dark", "light"):
+        p = palette(*args)
     elif len(args) == 3 and args[1] == "--write":
         own = chosen()
         if own.get("source") == "custom" and rgb(own.get("accent", "")):

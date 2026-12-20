@@ -4,20 +4,20 @@ import Quickshell.Io
 import qs
 
 // Where the colours come from (the wallpaper, or picked by hand), the wallpaper, and how windows look and move.
-// A small desktop at the top shows the result; everything applies to the real one as well.
+// A small desktop at the top shows the result; the real one changes with Save.
 Page {
     id: page
     title: "Appearance"
     hint: "Colours, wallpaper, window effects and animations"
     live: true
     wide: 1000
-    corner: Btn { visible: Appearance.changed && !Appearance.broken; icon: "arrow-clockwise"; text: "Restore defaults"; onClicked: Prefs.show(sure) }
+    corner: Btn { visible: Object.keys(Appearance.user).length > 0 && !Appearance.broken; icon: "arrow-clockwise"; text: "Restore defaults"; onClicked: Appearance.reset() }
 
-    readonly property var c: Appearance.colours
+    readonly property var c: Appearance.next.colours
     readonly property bool custom: Appearance.custom
     readonly property bool narrow: width < 800
     readonly property string screen: where.value
-    readonly property string wall: Wallpapers.of(Wallpapers.primary)       // the one that makes the colours
+    readonly property string wall: Appearance.wallOf(Wallpapers.primary)       // the one that makes the colours
     readonly property var presets: Library.colours
     Component.onCompleted: Library.reload()
 
@@ -26,7 +26,7 @@ Page {
     // the picture of a wallpaper: the library's, or the one inside a pack
     function pictureOf(path) { const i = Library.find(path); return i ? i.thumb : /\.(asciiwall|garden)$/.test(path) ? path + "/source.png" : Looks.isVideo(path) ? "" : path; }
     // the first time, start from the colours that are there now
-    function useCustom() { Appearance.set("colours", c.accent ? { source: "custom" } : { source: "custom", accent: wallSet.colours ? wallSet.colours.accent : hex(Theme.accent), base: Theme.bg.hslLightness > 0.5 ? "light" : "dark" }); }
+    function useCustom() { Appearance.set("colours", c.accent ? { source: "custom" } : { source: "custom", accent: wallSet.colours ? wallSet.colours.accent : hex(Theme.accent), base: (wallSet.colours ? Qt.darker(wallSet.colours.bg, 1) : Theme.bg).hslLightness > 0.5 ? "light" : "dark" }); }
 
     // ---- the two sets of colours, for their cards ----
     component Palette: Process {
@@ -39,9 +39,8 @@ Page {
         stdout: StdioCollector { onStreamFinished: { try { maker.colours = JSON.parse(text); } catch (e) {} } }
         onExited: if (again) { again = false; look(); }
     }
-    Palette { id: wallSet; args: page.wall ? [/\.(asciiwall|garden)$/.test(page.wall) ? page.wall + "/source.png" : page.wall] : [] }
+    Palette { id: wallSet; args: page.wall ? [/\.(asciiwall|garden)$/.test(page.wall) ? page.wall + "/source.png" : page.wall].concat((Appearance.user.colours || {}).mode || []) : [] }
     Palette { id: ownSet; args: page.c.accent ? ["--custom", page.c.accent, page.c.base] : [] }
-    Connections { target: Appearance; function onApplied() { wallSet.look(); } }       // dark or light changed
 
     Rectangle {
         visible: Appearance.error !== ""
@@ -79,7 +78,7 @@ Page {
     }
     Flow {
         width: parent.width; spacing: 14
-        DeskPreview { id: desk; width: page.narrow ? parent.width : Math.round(parent.width * 0.54); height: Math.round(width * 0.54); picture: page.pictureOf(page.wall) }
+        DeskPreview { id: desk; width: page.narrow ? parent.width : Math.round(parent.width * 0.54); height: Math.round(width * 0.54); picture: page.pictureOf(page.wall); colours: page.custom ? ownSet.colours : wallSet.colours }
         Grid {
             readonly property int side: page.narrow ? parent.width : parent.width - desk.width - 14
             columns: page.narrow ? 2 : 1; spacing: 14
@@ -154,7 +153,7 @@ Page {
                 x: 14; y: 14
                 readonly property int across: Math.max(3, Math.floor((parent.width - 28 + 8) / 158))
                 readonly property real w: (parent.width - 28 - 8 * (across - 1)) / across
-                readonly property string current: Wallpapers.of(page.screen)
+                readonly property string current: Appearance.wallOf(page.screen)
                 columns: across; spacing: 8
                 Repeater {
                     // two rows: the ones marked for quick access first; the last place leads to all of them
@@ -168,7 +167,7 @@ Page {
                             opacity: status === Image.Ready ? 1 : 0; Behavior on opacity { NumberAnimation { duration: Theme.med } } }
                         Rectangle { anchors.fill: parent; color: "transparent"; border.width: th.on ? 3 : tm.containsMouse ? 2 : 1; border.color: th.on ? Theme.accent : tm.containsMouse ? Theme.fg : Theme.line }
                         Rectangle { visible: th.on; anchors.right: parent.right; width: 20; height: 20; color: Theme.accent; Icon { anchors.centerIn: parent; name: "check"; size: 12; color: Theme.accentFg } }
-                        MouseArea { id: tm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: if (!th.on) Wallpapers.set(page.screen, th.modelData.path) }
+                        MouseArea { id: tm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: if (!th.on) Appearance.setWall(page.screen, th.modelData.path) }
                     }
                 }
                 Rectangle {
@@ -183,8 +182,8 @@ Page {
     }
 
     // ---------------- windows ----------------
-    readonly property var w: Appearance.windows
-    readonly property var m: Appearance.motion
+    readonly property var w: Appearance.next.windows
+    readonly property var m: Appearance.next.motion
     Group {
         title: "Windows"
         Line { title: "Inactive window transparency"; Amount { value: page.w.inactive; from: 0; to: 0.5; step: 0.01; say: v => Math.round(v * 100) + " %"; onMoved: v => Appearance.set("windows", { inactive: Math.round(v * 100) / 100 }) } }
@@ -216,14 +215,6 @@ Page {
             ]
             property string before: from
             Component.onCompleted: before = page.c[what]
-        }
-    }
-    Component {
-        id: sure
-        Sheet {
-            title: "Restore defaults?"
-            hint: "Colours follow the wallpaper again, and windows and animations go back to their defaults. The wallpaper stays."
-            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Restore"; on: true; onClicked: { Appearance.reset(); Prefs.hide(); } } ]
         }
     }
 }

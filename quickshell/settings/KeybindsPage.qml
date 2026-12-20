@@ -137,7 +137,7 @@ Page {
                             visible: !line.e.outside
                             anchors.right: parent.right; spacing: 2
                             Btn { icon: "arrow-clockwise"; visible: line.e.changed; opacity: line.hovered ? 1 : 0.4; onClicked: Shortcuts.reset(line.e.id) }
-                            Btn { icon: "trash"; visible: line.e.own; opacity: line.hovered ? 1 : 0.4; onClicked: Prefs.show(removal, { entry: line.e }) }
+                            Btn { icon: "trash"; visible: line.e.own; opacity: line.hovered ? 1 : 0.4; onClicked: Shortcuts.remove(line.e.id) }
                             Btn { icon: "pencil-simple"; opacity: line.hovered ? 1 : 0.4; onClicked: { bar.start(line.e); page.contentY = 0; page.refocus(); } }
                             Item { width: 6; height: 1 }
                             Toggle { anchors.verticalCenter: parent.verticalCenter; on: line.e.on; onToggled: Shortcuts.setOn(line.e.id, !line.e.on) }
@@ -147,16 +147,5 @@ Page {
             }
         }
     }
-    Btn { visible: Object.keys(Shortcuts.user.changed).length + Shortcuts.user.added.length > 0; icon: "arrow-clockwise"; text: "Restore defaults"; onClicked: Prefs.show(restore) }
-
-    Component {
-        id: removal
-        Sheet { property var entry; title: "Remove this shortcut?"; hint: Shortcuts.caps(entry.keys).join(" + ") + " will no longer be assigned to “" + entry.name + "”."
-            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Remove"; on: true; onClicked: { Shortcuts.remove(entry.id); Prefs.hide(); } } ] }
-    }
-    Component {
-        id: restore
-        Sheet { title: "Restore default shortcuts?"; hint: "All modified shortcuts are reset and all custom shortcuts are removed."
-            buttons: [ Btn { text: "Cancel"; onClicked: Prefs.hide() }, Btn { text: "Restore"; on: true; onClicked: { Shortcuts.resetAll(); Prefs.hide(); } } ] }
-    }
+    Btn { visible: Object.keys(Shortcuts.user.changed).length + Shortcuts.user.added.length > 0; icon: "arrow-clockwise"; text: "Restore defaults"; onClicked: Shortcuts.resetAll() }
 }
