@@ -134,6 +134,11 @@ goes through. The media keys control Spotify too when no other player is open (`
 
 A machine's own settings (monitors, keyboard) live outside the repo in `~/.config/hyprland-config/`.
 
+## Side projects
+
+- [autoclicker](https://github.com/MrPeanut3/autoclicker): a small Wayland autoclicker, a GTK window and a terminal command.
+  Not installed by the setup.
+
 ## Credits and licence
 
 Built on [Hyprland](https://hypr.land), [Quickshell](https://quickshell.org), [hypr-canvas](https://github.com/racconrad/hypr-canvas) (patched),
