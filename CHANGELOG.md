@@ -7,6 +7,8 @@ Super+scroll got a rework. Get it with `~/dotfiles/update.sh`, then log out and 
 **New**
 - The zoom stays when you let go of Super, so you can work in the windows while zoomed out. Scroll back or press
   Super+Ctrl+0 to return to normal size.
+- The bar shows how far a monitor is zoomed, for example 80%. Click it to reset, or scroll on it to zoom. It's hidden at
+  normal size.
 - Want the old way back? Set `zoom_hold = true` in `~/.config/hypr-canvas/config`, then log out and in.
 
 **Fixed**

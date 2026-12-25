@@ -94,7 +94,7 @@ PanelWindow {
         // a click on the bar's empty part closes whatever menu is open
         MouseArea { anchors { left: gear.right; top: parent.top; bottom: parent.bottom; right: cells.left } z: -1; onClicked: Shell.close() }
 
-        // right: status cells; from the right: clock, system, notifications, volume, brightness, tray
+        // right: status cells; from the right: clock, system, notifications, volume, brightness, tray, zoom
         Row {
             id: cells
             anchors.right: parent.right; anchors.rightMargin: 4
@@ -108,6 +108,20 @@ PanelWindow {
                 value: Record.length
                 opened: true
                 onClicked: Record.stop()
+            }
+            // only while this monitor is zoomed: how far, click for normal size. Leftmost but for the recording,
+            // so the other cells stay put when it comes and goes
+            BarCell {
+                readonly property real zoom: Pan.of(bar.name).zoom
+                opacity: zoom !== 1 ? 1 : 0
+                visible: opacity > 0
+                Behavior on opacity { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }
+                icon: "magnifying-glass"
+                value: Math.round(zoom * 100) + "%"
+                strong: true
+                tip: "Zoom · click to reset"
+                onClicked: Desk.run(["zoom", "reset"])
+                onScrolled: d => Desk.run(["zoom", d > 0 ? "in" : "out"])
             }
             Row {
                 visible: SystemTray.items.values.length > 0
