@@ -1,0 +1,618 @@
+From 0663994377f79a36ce98ea079720ca3078d418a5 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Fri, 25 Dec 2026 11:38:36 +0100
+Subject: [PATCH] plugin: sharp zoom out: windows are shrunk with a real
+ filter, and borders stay whole
+
+Scaled boxes and clip regions go to whole pixels (borders lost their right or bottom side), window contents are
+shrunk to exactly the size they are drawn at (plugin/shrink.hpp; bilinear sampling broke up text and lines),
+corners and shadows shrink with the window, and one frame uses one zoom factor. Test: tests/plugin/sharp.sh.
+tests/plugin/run.sh: executable, and a steady cursor (its blinking counted as stale pixels).
+plugin/Makefile: no unique symbols, so a rebuilt plugin loads into a session where an older one was tried.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugin/Makefile       |   6 +-
+ plugin/main.cpp       | 138 +++++++++++++++++++++++++++-
+ plugin/shrink.hpp     | 208 ++++++++++++++++++++++++++++++++++++++++++
+ tests/plugin/run.sh   |   2 +-
+ tests/plugin/sharp.sh | 136 +++++++++++++++++++++++++++
+ 5 files changed, 484 insertions(+), 6 deletions(-)
+ create mode 100644 plugin/shrink.hpp
+ mode change 100644 => 100755 tests/plugin/run.sh
+ create mode 100755 tests/plugin/sharp.sh
+
+diff --git a/plugin/Makefile b/plugin/Makefile
+index 27598b1..cd0a2dc 100644
+--- a/plugin/Makefile
++++ b/plugin/Makefile
+@@ -1,5 +1,7 @@
+ CXX ?= g++
+-CXXFLAGS := -std=c++26 -fPIC -shared -Wall -Wextra -O2
++# no unique symbols: with them a newly built plugin takes over statics (even the version it was built for) from an
++# older one tried earlier in the same session, and Hyprland refuses it
++CXXFLAGS := -std=c++26 -fPIC -shared -fno-gnu-unique -Wall -Wextra -O2
+ INCLUDES := $(shell pkg-config --cflags hyprland)
+ 
+ TARGET := hypr-canvas.so
+@@ -7,7 +9,7 @@ SRCS := main.cpp
+ 
+ all: $(TARGET)
+ 
+-$(TARGET): $(SRCS)
++$(TARGET): $(SRCS) room.hpp shrink.hpp
+ 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(SRCS) -o $(TARGET)
+ 
+ clean:
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index 8e3cf22..b126e83 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -13,6 +13,9 @@
+ #include <hyprland/src/desktop/state/GlobalWindowController.hpp>
+ #include <hyprland/src/desktop/view/WLSurface.hpp>
+ #include <hyprland/src/render/ElementRenderer.hpp>
++#include <hyprland/src/render/OpenGL.hpp>
++#include <hyprland/src/render/gl/GLTexture.hpp>
++#include <hyprland/src/render/pass/BorderPassElement.hpp>
+ // mouseMove needs the drag origin, which the controller keeps private.
+ #define private public
+ #include <hyprland/src/layout/supplementary/DragController.hpp>
+@@ -30,6 +33,7 @@
+ #include <linux/input-event-codes.h>
+ 
+ #include "room.hpp"
++#include "shrink.hpp"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -62,8 +66,16 @@ static std::vector<SZoom> g_zooms;
+ 
+ static constexpr float ANIM_MS = 260.0f;
+ 
++// While a monitor renders, the time its frame started: everything in one frame must use the same factor, or a
++// window's contents, its border and the area they are clipped to disagree while the zoom eases.
++static std::optional<std::chrono::steady_clock::time_point> g_frameTime;
++
++static std::chrono::steady_clock::time_point now() {
++    return g_frameTime.value_or(std::chrono::steady_clock::now());
++}
++
+ static float progress(const SZoom& z) {
+-    const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - z.start).count();
++    const float ms = std::chrono::duration<float, std::milli>(now() - z.start).count();
+     return std::clamp(ms / ANIM_MS, 0.0f, 1.0f);
+ }
+ 
+@@ -86,7 +98,7 @@ struct SExempt {
+ static std::vector<SExempt> g_exempt;
+ 
+ static float ease(std::chrono::steady_clock::time_point start) {
+-    const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
++    const float ms = std::chrono::duration<float, std::milli>(now() - start).count();
+     return 1.0f - std::pow(1.0f - std::clamp(ms / ANIM_MS, 0.0f, 1.0f), 5.0f);
+ }
+ 
+@@ -394,7 +406,119 @@ using FRenderMonitor = void (*)(void* thisptr, PHLMONITOR monitor, bool commit);
+ static void hkRenderMonitor(void* thisptr, PHLMONITOR monitor, bool commit) {
+     if (monitor && !g_zooms.empty())
+         monitor->m_forceFullFrames = std::max(monitor->m_forceFullFrames, 1);
++    const auto outer = g_frameTime;
++    g_frameTime      = std::chrono::steady_clock::now();
+     ((FRenderMonitor)g_hookRenderMonitor->m_original)(thisptr, monitor, commit);
++    g_frameTime = outer;
++}
++
++// ---- Drawing at a zoom. Hyprland only multiplies the boxes, which leaves them between pixels. Then it clips to
++// whole ones, so a border lost its right or bottom side, and it reads 2x2 pixels of a window however many it has
++// to fit into one, so text and lines broke up. Test: tests/plugin/sharp.sh
++
++using FApplyToBox    = void (*)(Render::SRenderModifData* thisptr, CBox& box);
++using FApplyToRegion = void (*)(Render::SRenderModifData* thisptr, CRegion& region);
++using FRenderTexture = void (*)(void* thisptr, Render::CRenderContext& ctx, SP<Render::ITexture> tex, const CBox& box,
++                                const Render::GL::CHyprOpenGLImpl::STextureRenderData& data);
++using FDrawBorder    = void (*)(void* thisptr, Render::CRenderContext& ctx, WP<CBorderPassElement> element, const CRegion& damage);
++using FRenderShadow  = void (*)(void* thisptr, Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range,
++                               const Config::CGradientValueData& grad1, const Config::CGradientValueData& grad2, float lerp, float a,
++                               const Render::SWindowRenderPresentation& presentation);
++static CFunctionHook* g_hookApplyToBox    = nullptr;
++static CFunctionHook* g_hookApplyToRegion = nullptr;
++static CFunctionHook* g_hookRenderTexture = nullptr;
++static CFunctionHook* g_hookDrawBorder    = nullptr;
++static CFunctionHook* g_hookRenderShadow  = nullptr;
++
++// The factor of this plugin's own modifier (scale, then translate: the render stage listener), else nothing.
++static std::optional<float> zoomIn(const Render::SRenderModifData& m) {
++    using M = Render::SRenderModifData;
++    if (g_zooms.empty() || !m.enabled || m.modifs.size() != 2 || m.modifs[0].first != M::RMOD_TYPE_SCALE || m.modifs[1].first != M::RMOD_TYPE_TRANSLATE)
++        return std::nullopt;
++    const auto f = std::any_cast<float>(&m.modifs[0].second);
++    return f ? std::optional<float>{*f} : std::nullopt;
++}
++
++// Every edge goes to the nearest whole pixel, so things that touch at 1x still touch: border and contents.
++static void hkApplyToBox(Render::SRenderModifData* thisptr, CBox& box) {
++    ((FApplyToBox)g_hookApplyToBox->m_original)(thisptr, box);
++    if (!zoomIn(*thisptr))
++        return;
++    box.round();
++    box.w = std::max(box.w, 1.0);
++    box.h = std::max(box.h, 1.0);
++}
++
++static void hkApplyToRegion(Render::SRenderModifData* thisptr, CRegion& region) {
++    if (!zoomIn(*thisptr))
++        return ((FApplyToRegion)g_hookApplyToRegion->m_original)(thisptr, region);
++    CRegion out;
++    region.forEachRect([&](const auto& r) {
++        CBox b = {(double)r.x1, (double)r.y1, (double)(r.x2 - r.x1), (double)(r.y2 - r.y1)};
++        hkApplyToBox(thisptr, b);
++        out.add(b);
++    });
++    region = out;
++}
++
++// Contents smaller than their buffer: shrink them to exactly the pixels they get, then draw that 1:1.
++static void hkRenderTexture(void* thisptr, Render::CRenderContext& ctx, SP<Render::ITexture> tex, const CBox& box,
++                            const Render::GL::CHyprOpenGLImpl::STextureRenderData& data) {
++    auto       orig = (FRenderTexture)g_hookRenderTexture->m_original;
++    const auto f    = zoomIn(ctx.m_data.renderModif);
++    if (!f || !tex || !tex->ok() || !data.damage || data.damage->empty())
++        return orig(thisptr, ctx, tex, box, data);
++
++    auto mine  = data;
++    mine.round = std::lround(data.round * *f);
++    // external textures (video straight from a decoder) can't be read pixel by pixel: Hyprland's own scaling
++    if ((tex->m_type != Render::TEXTURE_RGBA && tex->m_type != Render::TEXTURE_RGBX) || ctx.m_data.useNearestNeighbor || data.motionBlur.enabled)
++        return orig(thisptr, ctx, tex, box, mine);
++
++    CBox drawn = box;
++    ctx.m_data.renderModif.applyToBox(drawn);
++    int w = std::lround(drawn.w), h = std::lround(drawn.h);
++    if (tex->m_transform % 2 == 1) // the buffer lies on its side
++        std::swap(w, h);
++    const bool part = data.allowCustomUV && data.primarySurfaceUVTopLeft != Vector2D(-1, -1);
++    const auto from = part ? data.primarySurfaceUVTopLeft * tex->m_size : Vector2D{};
++    const auto size = part ? (data.primarySurfaceUVBottomRight - data.primarySurfaceUVTopLeft) * tex->m_size : tex->m_size;
++    if (w >= size.x && h >= size.y)
++        return orig(thisptr, ctx, tex, box, mine);
++
++    const auto small = shrink::shrunk(tex, {from, size}, w, h);
++    if (!small)
++        return orig(thisptr, ctx, tex, box, mine);
++    mine.allowCustomUV               = true;
++    mine.primarySurfaceUVTopLeft     = {0, 0};
++    mine.primarySurfaceUVBottomRight = Vector2D{(double)w, (double)h} / small->m_size;
++    orig(thisptr, ctx, small, box, mine);
++}
++
++// Rounded corners shrink with the window, and a border never gets thinner than one pixel.
++static void hkDrawBorder(void* thisptr, Render::CRenderContext& ctx, WP<CBorderPassElement> element, const CRegion& damage) {
++    auto       orig = (FDrawBorder)g_hookDrawBorder->m_original;
++    const auto f    = element ? zoomIn(ctx.m_data.renderModif) : std::nullopt;
++    if (!f)
++        return orig(thisptr, ctx, element, damage);
++    auto&      d    = element.get()->m_data; // not lock(): see hkDrawSurface
++    const auto keep = std::tuple{d.round, d.outerRound, d.borderSize};
++    d.round         = std::lround(d.round * *f);
++    if (d.outerRound > 0)
++        d.outerRound = std::lround(d.outerRound * *f);
++    if (d.borderSize > 0)
++        d.borderSize = std::max(d.borderSize, (int)std::ceil(0.5f / *f));
++    orig(thisptr, ctx, element, damage);
++    std::tie(d.round, d.outerRound, d.borderSize) = keep;
++}
++
++static void hkRenderShadow(void* thisptr, Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                           const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) {
++    if (const auto f = zoomIn(ctx.m_data.renderModif)) {
++        round = std::lround(round * *f);
++        range = std::max(1L, std::lround(range * *f));
++    }
++    ((FRenderShadow)g_hookRenderShadow->m_original)(thisptr, ctx, box, round, roundingPower, range, grad1, grad2, lerp, a, presentation);
+ }
+ 
+ // ---- Room between windows: no window goes over another, dragged windows snap next to each other with `gap`
+@@ -943,6 +1067,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+ 
+     g_hookRenderMonitor = hookSymbol("_ZN6Render13IHyprRenderer13renderMonitorEN9Hyprutils6Memory14CSharedPointerIN7Monitor8CMonitorEEEb", (void*)&hkRenderMonitor);
+ 
++    g_hookApplyToBox    = hookSymbol("_ZN6Render16SRenderModifData10applyToBoxERN9Hyprutils4Math4CBoxE", (void*)&hkApplyToBox);
++    g_hookApplyToRegion = hookSymbol("_ZN6Render16SRenderModifData13applyToRegionERN9Hyprutils4Math7CRegionE", (void*)&hkApplyToRegion);
++    g_hookRenderTexture = hookSymbol("_ZN6Render2GL15CHyprOpenGLImpl21renderTextureInternalERNS_14CRenderContextEN9Hyprutils6Memory14CSharedPointerINS_8ITextureEEERKNS4_4Math4CBoxERKNS1_18STextureRenderDataE", (void*)&hkRenderTexture);
++    g_hookDrawBorder    = hookSymbol("_ZN6Render2GL18CGLElementRenderer4drawERNS_14CRenderContextEN9Hyprutils6Memory12CWeakPointerI18CBorderPassElementEERKNS4_4Math7CRegionE", (void*)&hkDrawBorder);
++    g_hookRenderShadow  = hookSymbol("_ZN6Render2GL15CHyprOpenGLImpl19renderRoundedShadowERNS_14CRenderContextERKN9Hyprutils4Math4CBoxEifiRKN6Config18CGradientValueDataESC_ffRKNS_25SWindowRenderPresentationE", (void*)&hkRenderShadow);
++
+     g_hookDragMove = hookSymbol("_ZN6Layout13Supplementary20CDragStateController9mouseMoveERKN9Hyprutils4Math8Vector2DE", (void*)&hkDragMove);
+     g_hookDragEnd  = hookSymbol("_ZN6Layout13Supplementary20CDragStateController7dragEndEv", (void*)&hkDragEnd);
+     g_hookMouseMove = hookSymbol("_ZN13CInputManager16mouseMoveUnifiedEjbbSt8optionalIN9Hyprutils4Math8Vector2DEEb", (void*)&hkMouseMove);
+@@ -962,12 +1092,14 @@ APICALL EXPORT void PLUGIN_EXIT() {
+     }
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+                        &g_hookDamageSurface, &g_hookDragMove, &g_hookDragEnd, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
+-                       &g_hookShouldRender, &g_hookShouldRenderInScene}) {
++                       &g_hookShouldRender, &g_hookShouldRenderInScene, &g_hookApplyToBox, &g_hookApplyToRegion, &g_hookRenderTexture,
++                       &g_hookDrawBorder, &g_hookRenderShadow}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+         }
+     }
++    shrink::release();
+     g_renderStageListener.reset();
+     g_keyListener.reset();
+     g_closeListener.reset();
+diff --git a/plugin/shrink.hpp b/plugin/shrink.hpp
+new file mode 100644
+index 0000000..f8aaa65
+--- /dev/null
++++ b/plugin/shrink.hpp
+@@ -0,0 +1,208 @@
++// Shrinks a window's texture to the exact size it is drawn at, with every pixel counted: a Catmull-Rom filter as
++// wide as the shrink needs, across and then down. (It keeps text more even than a box filter and sharper than
++// Mitchell or mipmaps.) One pair of textures is reused for every window, because each result is drawn right away.
++#pragma once
++
++#include <hyprland/src/render/OpenGL.hpp>
++#include <hyprland/src/render/gl/GLTexture.hpp>
++
++#include <GLES3/gl32.h>
++
++#include <algorithm>
++#include <cmath>
++
++namespace shrink {
++
++    inline constexpr const char* VERT = R"(#version 300 es
++void main() { gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }
++)";
++
++    // axis 0 goes across, 1 down. `from` and `step` place output pixels on the input along the axis, first..last is what
++    // may be read there (a cropped window must not pull in what lies outside it), `skip` is the first input row.
++    inline constexpr const char* FRAG = R"(#version 300 es
++precision highp float;
++precision highp int;
++uniform highp sampler2D tex;
++uniform int axis, first, last, skip;
++uniform float from, step_;
++uniform bool opaque;
++out vec4 color;
++float weight(float x) {
++    x = abs(x);
++    return x < 1.0 ? (1.5 * x - 2.5) * x * x + 1.0 : x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 : 0.0;
++}
++void main() {
++    ivec2 p = ivec2(gl_FragCoord.xy);
++    float c = from + (float(axis == 0 ? p.x : p.y) + 0.5) * step_;
++    float r = max(step_, 1.0);
++    vec4 sum = vec4(0.0);
++    float total = 0.0;
++    int end = int(floor(c + 2.0 * r - 0.5));
++    for (int i = int(ceil(c - 2.0 * r - 0.5)); i <= end; i++) {
++        float w = weight((float(i) + 0.5 - c) / r);
++        int at = clamp(i, first, last);
++        sum += w * texelFetch(tex, axis == 0 ? ivec2(at, p.y + skip) : ivec2(p.x, at), 0);
++        total += w;
++    }
++    color = clamp(sum / total, 0.0, 1.0);
++    if (opaque) color.a = 1.0;
++    else color.rgb = min(color.rgb, color.a);
++}
++)";
++
++    struct Pass {
++        SP<Render::GL::CGLTexture> tex;
++        GLuint                     fb = 0;
++    };
++    inline Pass   g_across, g_down;
++    inline GLuint g_program = 0, g_vao = 0;
++    inline bool   g_broken = false;
++
++    inline GLuint compile(GLenum type, const char* source) {
++        const GLuint shader = glCreateShader(type);
++        glShaderSource(shader, 1, &source, nullptr);
++        glCompileShader(shader);
++        return shader;
++    }
++
++    inline bool ready() {
++        if (g_program || g_broken)
++            return !g_broken;
++        const GLuint vert = compile(GL_VERTEX_SHADER, VERT), frag = compile(GL_FRAGMENT_SHADER, FRAG);
++        g_program = glCreateProgram();
++        glAttachShader(g_program, vert);
++        glAttachShader(g_program, frag);
++        glLinkProgram(g_program);
++        glDeleteShader(vert);
++        glDeleteShader(frag);
++        GLint ok = 0;
++        glGetProgramiv(g_program, GL_LINK_STATUS, &ok);
++        glGenVertexArrays(1, &g_vao);
++        g_broken = !ok;
++        return ok;
++    }
++
++    // Grows in steps of 256, so an easing zoom does not make a new texture every frame.
++    inline bool fits(Pass& p, int w, int h) {
++        if (p.tex && p.tex->m_size.x >= w && p.tex->m_size.y >= h)
++            return true;
++        const int W = (std::max(w, p.tex ? (int)p.tex->m_size.x : 0) + 255) / 256 * 256, H = (std::max(h, p.tex ? (int)p.tex->m_size.y : 0) + 255) / 256 * 256;
++        GLint     most = 0;
++        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &most);
++        if (W > most || H > most)
++            return false;
++        p.tex            = makeShared<Render::GL::CGLTexture>(false);
++        p.tex->magFilter = p.tex->minFilter = GL_NEAREST; // always drawn 1:1
++        p.tex->m_size                       = {(double)W, (double)H};
++        glGenTextures(1, &p.tex->m_texID);
++        glBindTexture(GL_TEXTURE_2D, p.tex->m_texID);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        if (!p.fb)
++            glGenFramebuffers(1, &p.fb);
++        glBindFramebuffer(GL_FRAMEBUFFER, p.fb);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p.tex->m_texID, 0);
++        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
++            return true;
++        p.tex.reset();
++        return false;
++    }
++
++    // Hyprland remembers the GL state it set, so whatever changes here goes back to what it was.
++    class Kept {
++      public:
++        Kept() {
++            glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++            glActiveTexture(GL_TEXTURE0);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
++            glGetIntegerv(GL_CURRENT_PROGRAM, &program);
++            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
++            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++            glGetIntegerv(GL_VIEWPORT, view);
++            for (int i = 0; i < 3; i++) {
++                on[i] = glIsEnabled(CAPS[i]);
++                glDisable(CAPS[i]);
++            }
++        }
++        ~Kept() {
++            for (int i = 0; i < 3; i++)
++                if (on[i])
++                    glEnable(CAPS[i]);
++            glViewport(view[0], view[1], view[2], view[3]);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
++            glBindVertexArray(vao);
++            glUseProgram(program);
++            glBindTexture(GL_TEXTURE_2D, tex);
++            glActiveTexture(unit);
++        }
++
++      private:
++        static constexpr GLenum CAPS[3] = {GL_BLEND, GL_SCISSOR_TEST, GL_STENCIL_TEST};
++        GLint                   unit = 0, tex = 0, program = 0, vao = 0, draw = 0, read = 0, view[4] = {};
++        GLboolean               on[3] = {};
++    };
++
++    // `part` of `src` (in its pixels) as w x h pixels in the top left of the returned texture, valid until the next
++    // call. Nothing when it can't be done; the caller then draws `src` itself.
++    inline SP<Render::ITexture> shrunk(const SP<Render::ITexture>& src, const CBox& part, int w, int h) {
++        const int texW = std::lround(src->m_size.x), texH = std::lround(src->m_size.y);
++        if (w < 1 || h < 1 || texW < 1 || texH < 1 || part.w <= 0 || part.h <= 0)
++            return nullptr;
++        const int left = std::clamp((int)std::floor(part.x + 0.01), 0, texW - 1), right = std::clamp((int)std::ceil(part.x + part.w - 0.01) - 1, left, texW - 1);
++        const int top = std::clamp((int)std::floor(part.y + 0.01), 0, texH - 1), bottom = std::clamp((int)std::ceil(part.y + part.h - 0.01) - 1, top, texH - 1);
++        const int rows = bottom - top + 1;
++
++        Kept      kept;
++        if (!ready() || !fits(g_across, w, rows) || !fits(g_down, w, h))
++            return nullptr;
++
++        glUseProgram(g_program);
++        glBindVertexArray(g_vao);
++        const auto at = [](const char* name) { return glGetUniformLocation(g_program, name); };
++        glUniform1i(at("tex"), 0);
++        glUniform1i(at("opaque"), src->m_type == Render::TEXTURE_RGBX);
++        const auto run = [&](const Pass& to, int W, int H, int axis, double from, double step, int first, int last, int skip) {
++            glBindFramebuffer(GL_FRAMEBUFFER, to.fb);
++            glViewport(0, 0, W, H);
++            glUniform1i(at("axis"), axis);
++            glUniform1f(at("from"), from);
++            glUniform1f(at("step_"), step);
++            glUniform1i(at("first"), first);
++            glUniform1i(at("last"), last);
++            glUniform1i(at("skip"), skip);
++            glDrawArrays(GL_TRIANGLES, 0, 3);
++        };
++        src->bind();
++        src->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_LINEAR); // without one, a texture that has no mipmaps reads as black
++        run(g_across, w, rows, 0, part.x, part.w / w, left, right, top);
++        glBindTexture(GL_TEXTURE_2D, g_across.tex->m_texID);
++        run(g_down, w, h, 1, part.y - top, part.h / h, 0, rows - 1, 0);
++
++        auto& out               = g_down.tex;
++        out->m_type             = src->m_type;
++        out->m_transform        = src->m_transform;
++        out->m_opaque           = src->m_opaque;
++        out->m_imageDescription = src->m_imageDescription;
++        return out;
++    }
++
++    inline void release() {
++        if (!Render::GL::g_pHyprOpenGL)
++            return;
++        Render::GL::g_pHyprOpenGL->makeEGLCurrent();
++        for (auto* p : {&g_across, &g_down}) {
++            p->tex.reset();
++            if (p->fb)
++                glDeleteFramebuffers(1, &p->fb);
++            p->fb = 0;
++        }
++        if (g_program)
++            glDeleteProgram(g_program);
++        if (g_vao)
++            glDeleteVertexArrays(1, &g_vao);
++        g_program = g_vao = 0;
++    }
++}
+diff --git a/tests/plugin/run.sh b/tests/plugin/run.sh
+old mode 100644
+new mode 100755
+index 5d5ef4f..3eedc08
+--- a/tests/plugin/run.sh
++++ b/tests/plugin/run.sh
+@@ -90,7 +90,7 @@ CX=$((W / 2)); CY=$((H / 2))
+ BW=300; BH=200
+ 
+ spawn() { # name color
+-    WAYLAND_DISPLAY=$ND kitty --config NONE --class "$1" -o background="$2" -o background_opacity=${OPACITY:-1} -o confirm_os_window_close=0 sleep 600 >/dev/null 2>&1 &
++    WAYLAND_DISPLAY=$ND kitty --config NONE --class "$1" -o background="$2" -o background_opacity=${OPACITY:-1} -o cursor_blink_interval=0 -o confirm_os_window_close=0 sleep 600 >/dev/null 2>&1 &
+     for _ in $(seq 40); do
+         addr=$(hc clients -j | python3 -c "import json,sys;print(next((c['address'] for c in json.load(sys.stdin) if c['class']=='$1'),''))")
+         [ -n "$addr" ] && { echo "$addr"; return; }
+diff --git a/tests/plugin/sharp.sh b/tests/plugin/sharp.sh
+new file mode 100755
+index 0000000..10f3cd7
+--- /dev/null
++++ b/tests/plugin/sharp.sh
+@@ -0,0 +1,136 @@
++#!/usr/bin/env bash
++# What zooming out looks like: borders whole on all four sides, and window contents shrunk smoothly.
++#  - Border: a red window with a 2 px green border, at every zoom step and at several odd positions. Every side must
++#    be there, all four equally thick, with nothing between border and window. (The bug, 2026-12-25: the scaled box
++#    fell between pixels, and Hyprland clipped the border to whole ones, so the right or bottom side went missing.)
++#  - Contents: a window of 1 px black/white lines. Shrunk to half or less it must be an even grey; skipped pixels
++#    show as stripes. (The bug: plain bilinear sampling reads 2x2 pixels however many it has to cover.)
++#   SO=<plugin.so> tests/plugin/sharp.sh      (default: the freshly built plugin)
++#   SHOTS=<dir> keeps the screenshots (and adds a window of text); ROUND=<px> tests rounded corners
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++[ -z "${SO:-}" ] && { make -s -C "$ROOT/plugin" >/dev/null || { echo "build failed"; exit 1; }; }
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++mkdir -p "$TMP/qs"
++python3 - "$TMP/lines.ppm" <<'PY'
++import sys
++w, h = 600, 400
++open(sys.argv[1], "wb").write(b"P6 %d %d 255\n" % (w, h) + bytes(255 * (x % 2) for y in range(h) for x in range(w) for _ in range(3)))
++PY
++cat >"$TMP/qs/shell.qml" <<QML
++import QtQuick
++import Quickshell
++ShellRoot {
++    FloatingWindow {
++        title: "tLines"; color: "black"; implicitWidth: 600; implicitHeight: 400
++        Image { source: "file://$TMP/lines.ppm"; smooth: false; width: 600; height: 400 }
++    }
++    FloatingWindow { title: "tRed"; color: "#ff0000"; implicitWidth: 500; implicitHeight: 300 }
++}
++QML
++cat >"$TMP/h.lua" <<LUA
++hl.monitor({ output = "", mode = "1920x1080@60", position = "0x0", scale = 1, transform = ${TRANSFORM:-0} })
++hl.config({
++    general = { gaps_in = 0, gaps_out = 0, border_size = 2, col = { active_border = "rgb(00ff00)", inactive_border = "rgb(00ff00)" } },
++    decoration = { rounding = ${ROUND:-0}, shadow = { enabled = ${SHADOW:-false}, range = 28, render_power = 3 }, blur = { enabled = false } },
++    animations = { enabled = false },
++    misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = 0xff202020 },
++})
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++PIDS=""
++cleanup() { [ -n "${SHOTS:-}" ] && cp "$TMP/hl.log" "$SHOTS/hl.log"; for p in $PIDS; do kill "$p" 2>/dev/null; done; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++hc plugin load "$SO" | grep -v '^ok'
++hc output create headless >/dev/null 2>&1; sleep 0.5
++read -r MON MX MY MW MH <<<"$(hc monitors -j | jq -r '.[] | select(.name | startswith("HEADLESS")) | "\(.name) \(.x) \(.y) \(if .transform % 2 == 1 then "\(.height) \(.width)" else "\(.width) \(.height)" end)"')"
++WAYLAND_DISPLAY=$ND HYPRLAND_INSTANCE_SIGNATURE=$SIG qs -p "$TMP/qs" >"$TMP/qs.log" 2>&1 & PIDS="$PIDS $!"
++addr() { local a=""; for _ in $(seq 40); do a=$(hc clients -j | jq -r --arg t "$1" '.[] | select(.title==$t) | .address'); [ -n "$a" ] && break; sleep 0.25; done; echo "$a"; }
++R=$(addr tRed); L=$(addr tLines)
++[ -n "$R" ] && [ -n "$L" ] || { echo "test windows did not open"; cat "$TMP/qs.log"; exit 1; }
++WS=$(hc monitors -j | jq -r --arg m "$MON" '.[] | select(.name==$m) | .activeWorkspace.id')
++put() { # addr x y w h (monitor-local)
++    hc dispatch "hl.dsp.window.move({ window = \"address:$1\", workspace = $WS, follow = false })" >/dev/null
++    hc dispatch "hl.dsp.window.resize({ window = \"address:$1\", x = $4, y = $5, relative = false })" >/dev/null
++    hc dispatch "hl.dsp.window.move({ window = \"address:$1\", x = $((MX + $2)), y = $((MY + $3)), relative = false })" >/dev/null
++}
++CX=$((MX + MW / 2)); CY=$((MY + MH / 2))
++zoom() { hc dispatch "function() hl.plugin.canvas.zoom($1, $CX, $CY, $WS) end" >/dev/null; sleep "${2:-0.45}"; }
++shot() { WAYLAND_DISPLAY=$ND grim -o "$MON" -t ppm "$TMP/s.ppm"; [ -n "${SHOTS:-}" ] && cp "$TMP/s.ppm" "$SHOTS/$1.ppm"; }
++if [ -n "${SHOTS:-}" ]; then
++    WAYLAND_DISPLAY=$ND kitty --class tText --title tText -o confirm_os_window_close=0 -o cursor_blink_interval=0 sh -c "cat '$ROOT/src/daemon.rs' | head -150 | tail -40; sleep 600" >/dev/null 2>&1 & PIDS="$PIDS $!"
++    T=$(addr tText); put "$T" $((MW / 2 - 100)) 100 900 700
++fi
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++borders() { python3 - "$TMP/s.ppm" "${ROUND:-0}" <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read().split(b"\n", 3); w, h = map(int, d[1].split()); px = d[3]; skip = 4 + int(sys.argv[2])
++at = lambda x, y: tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) if 0 <= x < w and 0 <= y < h else (0, 0, 0)
++red = lambda p: p[0] > 200 and p[1] < 60 and p[2] < 60
++green = lambda p: p[1] > 200 and p[0] < 60 and p[2] < 60
++pts = [(x, y) for y in range(60, h) for x in range(w) if red(at(x, y))]
++if not pts: print("no window"); sys.exit()
++x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts); y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
++def side(points, dx, dy):  # thickness of green right outside the window, at each point along a side
++    out = set()
++    for x, y in points:
++        n = 0
++        while green(at(x + dx * (n + 1), y + dy * (n + 1))): n += 1
++        out.add(n)
++    return out
++xs, ys = range(x0 + skip, x1 - skip + 1), range(y0 + skip, y1 - skip + 1)
++s = {"left": side([(x0, y) for y in ys], -1, 0), "right": side([(x1, y) for y in ys], 1, 0),
++     "top": side([(x, y0) for x in xs], 0, -1), "bottom": side([(x, y1) for x in xs], 0, 1)}
++if len(set.union(*s.values())) == 1 and 0 not in s["left"]: print("ok")
++else: print(" ".join(f"{k}={sorted(v)}" for k, v in s.items()))
++PY
++}
++stripes() { python3 - "$TMP/s.ppm" "$1" "$2" "$3" "$4" <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read().split(b"\n", 3); w = int(d[1].split()[0]); px = d[3]
++x, y, ww, hh = map(int, sys.argv[2:])
++v = [px[((y + j) * w + x + i) * 3] for j in range(0, hh, 7) for i in range(ww)]
++m = sum(v) / len(v); print(f"{(sum((a - m) ** 2 for a in v) / len(v)) ** 0.5:.1f} {m:.0f}")
++PY
++}
++LX=60; LY=$((MH / 2)); put "$L" $LX $LY 600 400
++for z in 1 0.8 0.64 0.512 0.4096 0.32768 0.262144 0.25; do
++    zoom $z; worst=ok
++    for p in "101 131 500 300" "102 133 501 301" "104 134 503 302" "107 137 497 299"; do
++        read -r x y ww hh <<<"$p"; put "$R" "$x" "$y" "$ww" "$hh"; sleep 0.15; shot "z$z-$x"
++        r=$(borders); [ "$r" = ok ] || worst="window at $x,$y ${ww}x$hh: $r"
++    done
++    assert "zoom $z: border whole and even on all sides" "$worst"
++    # the middle of the lines window, where it is drawn
++    read -r a b c e <<<"$(python3 -c "f=$z; print(round($MW/2+($LX+60-$MW/2)*f), round($MH/2+($LY+60-$MH/2)*f), int(480*f), int(280*f))")"
++    r=$(stripes "$a" "$b" "$c" "$e"); read -r dev mean <<<"$r"
++    echo "     zoom $z: lines deviate by $dev around $mean"
++    python3 -c "exit(not ($z <= 0.5))" && assert "zoom $z: 1 px lines shrink to an even grey" "$(python3 -c "print('ok' if $dev < 12 and 100 < $mean < 155 else 'deviation $dev around $mean')")"
++done
++# while the zoom eases (260 ms): the same border check on frames caught on the way
++put "$R" 107 137 497 299; zoom 1
++worst=ok; caught=0
++for z in 0.5 1 0.3 0.8 0.25 1 0.64 0.4; do
++    zoom $z 0.02
++    for f in 1 2 3; do shot "ease$z-$f"; r=$(borders); caught=$((caught + 1)); [ "$r" = ok ] || worst="on the way to $z, frame $f: $r"; done
++    sleep 0.3
++done
++assert "border whole and even while the zoom eases ($caught frames)" "$worst"
++kill -0 $HPID 2>/dev/null || { echo "FAIL Hyprland crashed"; tail -15 "$TMP/hl.log"; exit 1; }
++exit $fail
+-- 
+2.98.0
+
