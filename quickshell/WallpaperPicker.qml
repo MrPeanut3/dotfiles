@@ -57,7 +57,6 @@ PanelWindow {
     property bool fDive: false          // what Super+Shift+scroll does with the new fractal: false = zooms out (normal), true = a deep zoom
     readonly property var flatKinds: ["kali", "flow", "smoke"]      // no new detail further in: no deep zoom of these
     function kindOk(k) { return fDive ? flatKinds.indexOf(k) < 0 : !fLive || k === "" || liveKinds.indexOf(k) >= 0; }
-    readonly property var allKinds: ["deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
     readonly property var liveKinds: ["formula", "deep", "julia", "juliapow", "mandelbrot", "multibrot", "newton", "sinejulia", "newtonsin", "kali", "flow", "smoke"]
     readonly property bool fcolOk: /^#[0-9a-fA-F]{6}$/.test(fcol)
     property string error: ""

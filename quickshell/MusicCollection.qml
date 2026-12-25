@@ -131,7 +131,6 @@ Item {
                 }
                 // filter
                 Rectangle {
-                    id: findBox
                     anchors.right: sortBtn.left; anchors.rightMargin: 8; anchors.verticalCenter: parent.verticalCenter
                     width: find.activeFocus || page.filter ? 220 : 34; height: 32
                     Behavior on width { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }

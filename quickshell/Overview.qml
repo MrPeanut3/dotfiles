@@ -1,7 +1,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Wayland
-import Quickshell.Hyprland
 
 // This monitor's endless desktop from far away. One grid cell = one screen; the accent box is where you are.
 // The other monitor shows as a box, with the windows on its screen right now (its desktop is its own).

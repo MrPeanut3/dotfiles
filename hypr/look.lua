@@ -15,20 +15,15 @@ hl.config({
         },
     },
     decoration = {
-        rounding = 0,                  -- square (was 12, a squircle)
-        active_opacity = 1.0,
         inactive_opacity = 0.84,       -- unfocused windows let the wallpaper through (blurred); fades on focus
-        fullscreen_opacity = 1.0,
         shadow = {
-            enabled = true,
             range = 28,
             render_power = 3,
             offset = "0 6",
             color = "rgba(" .. (c.shadow or "000000") .. "70)",
             color_inactive = "rgba(" .. (c.shadow or "000000") .. "40)",
         },
-        blur = {
-            enabled = true,            -- behind see-through things: unfocused windows and the shell's panels
+        blur = {                       -- behind see-through things: unfocused windows and the shell's panels
             size = 8,
             passes = 3,
             vibrancy = 0.22,

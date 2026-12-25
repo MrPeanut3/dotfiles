@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import qs
 
 // Monitors: how they stand next to each other (drag them), and each one's mode (Displays). After Save the new settings have to be

@@ -17,6 +17,8 @@ flock -n 9 || { echo "hc-shell: already running" >&2; exit 0; }
 
 stamp() { while IFS= read -r line; do printf '%(%F %T)T %s\n' -1 "$line"; done; }
 deaths=()
+# qs uses jemalloc: no huge pages and few arenas, about a third less memory. The launcher takes it out again for the apps it starts.
+export MALLOC_CONF="thp:never,narenas:2,background_thread:true"
 while true; do
     started=$(date +%s)
     printf '%(%F %T)T === start qs -c hyprland-config\n' -1 >>"$log"

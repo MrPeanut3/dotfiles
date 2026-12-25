@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import Quickshell.Widgets
 
 // One tray icon (drawn by the app). Left click opens its menu (TrayMenu, in the shared Menu window),

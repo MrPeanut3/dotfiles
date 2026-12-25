@@ -4,8 +4,6 @@ hl.monitor({ output = "HEADLESS-1", mode = "1920x1080@60", position = "0x0", sca
 hl.monitor({ output = "HEADLESS-2", mode = "1080x1920@60", position = "-1080x0", scale = 1 })
 hl.config({
     general = { gaps_in = 0, gaps_out = 0, border_size = 2, resize_on_border = false, col = { active_border = "rgb(c8c6c6)", inactive_border = "rgb(8e9192)" } },
-    decoration = { rounding = 0, shadow = { enabled = false }, blur = { enabled = false } },
-    animations = { enabled = true },
     misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = "rgb(202020)" },
 })
 hl.window_rule({ name = "float", match = { class = ".*" }, float = true })

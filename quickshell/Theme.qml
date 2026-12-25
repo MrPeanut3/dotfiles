@@ -43,7 +43,6 @@ Singleton {
     readonly property int pad: 16
     readonly property int radius: 0        // panels (blocky since 2026-11-30; was 14)
     readonly property int radiusSm: 0      // rows, cells, buttons inside a panel (was 9)
-    readonly property int radiusXs: 0      // (was 5)
 
     // motion (ms), at the speed picked in Settings; 0 with animations off. Hover and colour changes are fast, sizes and moves medium, big things slow.
     readonly property int fast: Math.round(140 * Appearance.pace)

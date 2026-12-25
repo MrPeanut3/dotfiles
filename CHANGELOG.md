@@ -1,5 +1,14 @@
 # Update log
 
+## 2026-12-25: Lighter
+
+Same desktop, fewer resources. Get it with `~/dotfiles/update.sh`, then log out and in.
+
+- The shell uses about 40% less memory (380 MB to 225 MB in our test).
+- The system monitor no longer starts `nvidia-smi` every two seconds, only while the GPU or disk numbers are showing.
+- Video decoding loads only when a wallpaper is a video.
+- The equalizer service sleeps until a sound starts instead of checking twice a second.
+
 ## 2026-12-25: Zoom
 
 Super+scroll got a rework. Get it with `~/dotfiles/update.sh`, then log out and in.

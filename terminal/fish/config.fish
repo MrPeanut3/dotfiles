@@ -14,7 +14,6 @@ if status is-interactive
 
     # Env
     set -gx GTK_USE_PORTAL 1
-    set -gx MOZ_ENABLE_WAYLAND 1
     command -v qt6ct &> /dev/null && set -gx QT_QPA_PLATFORMTHEME qt6ct
     set -gx DOTNET_ROOT $HOME/.dotnet
 
@@ -58,11 +57,6 @@ if status is-interactive
     abbr h 'history'
     command -v expac &> /dev/null && abbr pacsize 'expac -H M "%m\t%n" $(\pacman -Qeq) | sort -h -r'
     command -v expac &> /dev/null && abbr pacsizefull 'expac -H M "%m\t%n" | sort -h -r'
-
-    # NixOS
-    command -v nixos-rebuild &> /dev/null && abbr nbs 'sudo nixos-rebuild switch'
-    command -v nixos-rebuild &> /dev/null && abbr ndir 'cd /etc/nixos'
-    command -v nixos-rebuild &> /dev/null && abbr nc 'sudo nix-env --profile /nix/var/nix/profiles/system --delete-generations +3 && sudo nix-store --gc'
 
     test -r ~/.config/hyprland-config/shell.fish; and source ~/.config/hyprland-config/shell.fish
 end

@@ -42,7 +42,7 @@ MusicPage {
                         opacity: thov.hovered || tile.current ? 1 : 0
                         Behavior on opacity { NumberAnimation { duration: Theme.fast } }
                         Icon { anchors.centerIn: parent; name: tile.current && Music.playing ? "pause-fill" : "play-fill"; size: 16; color: Theme.accentFg }
-                        MouseArea { id: tp; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: tile.current ? Music.toggle() : page.app.playItem(tile.modelData) }
                     }
                 }

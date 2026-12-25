@@ -33,7 +33,6 @@ Item {
             wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight; lineHeight: 1.15 }
     }
     MouseArea {
-        id: area
         x: 0; y: 0; width: parent.width; height: body.y + body.height + 12
         z: -1
         hoverEnabled: true

@@ -23,7 +23,6 @@ LIVE packs (`asciiwall.py fractal --live`) do not store a picture: the renderer 
 (shaders/fractal.frag) and the pan moves through the fractal's plane, so it never ends. Only the `LIVE` families can be live: they are the
 ones that stay dense wherever you go. Their maths is in this file (the preview) and in fractal.frag (the screen): keep them the same.
 """
-import colorsys
 import math
 
 import numpy as np

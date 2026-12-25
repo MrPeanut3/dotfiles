@@ -209,7 +209,6 @@ Singleton {
     }
 
     FileView {
-        id: prefsFile
         path: Theme.stateDir + "/music.json"
         printErrors: false
         watchChanges: false

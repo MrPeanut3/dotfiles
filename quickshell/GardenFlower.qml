@@ -3,7 +3,6 @@
 // One cycle: bloom (`bloom` seconds), then open for ever, or for `hold` seconds, after which it scatters and grows again.
 // 30 frames a second; nothing at all is redrawn once it is open with no sway and no particles.
 import QtQuick
-import Quickshell
 
 Item {
     id: root

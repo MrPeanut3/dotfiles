@@ -1,6 +1,5 @@
 """Tests for bin/hc-orbit. Run: python test/test_orbit.py"""
 import json
-import math
 import subprocess
 import sys
 import tempfile

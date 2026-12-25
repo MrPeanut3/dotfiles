@@ -1,7 +1,5 @@
 import QtQuick
-import Quickshell
 import Quickshell.Io
-import Quickshell.Wayland
 import qs
 
 // Shortcuts: a keyboard that shows them, and all of them in a list to search, change and add to. While this page is open the desktop's own

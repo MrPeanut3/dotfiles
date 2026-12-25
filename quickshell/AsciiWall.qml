@@ -155,33 +155,6 @@ Item {
         root.still ? Math.round(middle(canvasW, width, panX)) : middle(canvasW, width, panX),
         root.still ? Math.round(middle(canvasH, height, panY)) : middle(canvasH, height, panY))
 
-    // ---- debugging: HC_ASCII_DEBUG=1 logs a blocked QML thread (a 16 ms timer ran late) and frames that came late while moving ----
-    readonly property bool debug: Quickshell.env("HC_ASCII_DEBUG") === "1"
-    property double lastSwap: 0
-    property double lastBeat: 0
-    property bool wasMoving: false
-    function where() {
-        return "pan=" + Math.round(root.panX) + "," + Math.round(root.panY) + " cell=" + Math.floor(root.middle(root.canvasW, root.width, root.panX) / root.cw) + "," + Math.floor(root.middle(root.canvasH, root.height, root.panY) / root.ch)
-            + " frame=" + root.frame + " streaming=" + Pan.streaming;
-    }
-    Timer {
-        running: root.debug; interval: 16; repeat: true
-        onTriggered: {
-            const t = Date.now();
-            if (root.lastBeat && t - root.lastBeat > 60) console.log("ASCII-STALL thread blocked " + (t - root.lastBeat) + "ms " + root.where());
-            root.lastBeat = t;
-        }
-    }
-    Connections {
-        target: root.debug ? root.Window.window : null
-        function onFrameSwapped() {
-            const t = Date.now(), dt = t - root.lastSwap;
-            if (root.lastSwap && root.wasMoving && !root.still && dt > 40 && dt < 1000) console.log("ASCII-GAP frame " + dt + "ms late " + root.where());
-            root.lastSwap = t;
-            root.wasMoving = !root.still;
-        }
-    }
-
     // the pincushion effect (both ASCII passes): how far a corner pixel's source is pulled in, as a share of its distance from the middle
     readonly property real bend: Effects.bendOn ? Effects.bend : 0
 

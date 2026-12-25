@@ -54,7 +54,6 @@ Singleton {
     }
     // a new wallpaper starts at home (the preview shows home), at once: no glide, the old picture has faded out by then
     function snap(name) { const s = at(name); s.target = 0; s.level = 0; s.vel = 0; publish(); }
-    function describe(name) { const s = at(name || focused()); return s.level.toFixed(4) + " " + s.target.toFixed(4) + " " + s.vel.toFixed(4); }
 
     FrameAnimation {
         running: root.moving

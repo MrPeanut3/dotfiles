@@ -46,6 +46,8 @@ PanelWindow {
         Shell.close();
         r.run();
     }
+    // without the shell's own memory setting (bin/hc-shell), which Blender would follow too
+    function start(command, dir) { Quickshell.execDetached({ command, workingDirectory: dir || "", environment: { MALLOC_CONF: null } }); }
     function appIcon(cls) {
         const e = cls ? DesktopEntries.heuristicLookup(cls) : null;
         return e && e.icon ? e.icon : "";
@@ -68,13 +70,13 @@ PanelWindow {
             out = apps.map(a => ({ a, s: Math.max(score(a.name, q) * 2, score(a.genericName, q), score((a.keywords || []).join(" "), q)) }))
                 .filter(x => x.s > 0)
                 .sort((x, y) => y.s - x.s || x.a.name.localeCompare(y.a.name))
-                .map(x => ({ name: x.a.name, sub: x.a.genericName || "", right: "", icon: x.a.icon || "", run: () => x.a.execute() }));
+                .map(x => ({ name: x.a.name, sub: x.a.genericName || "", right: "", icon: x.a.icon || "", run: () => win.start(x.a.command, x.a.workingDirectory) }));
         } else if (mode === "RUN") {
             const cmd = input.text.trim();
             const hist = RunHistory.items.filter(h => !q || h.toLowerCase().indexOf(q) >= 0);
             win.total = RunHistory.items.length;
-            if (cmd) out.push({ name: cmd, sub: "Enter runs it", right: "", run: () => { RunHistory.add(cmd); Quickshell.execDetached(["sh", "-c", cmd]); } });
-            out = out.concat(hist.filter(h => h !== cmd).map(h => ({ name: h, sub: "", right: "", run: () => { RunHistory.add(h); Quickshell.execDetached(["sh", "-c", h]); } })));
+            if (cmd) out.push({ name: cmd, sub: "Enter runs it", right: "", run: () => { RunHistory.add(cmd); win.start(["sh", "-c", cmd]); } });
+            out = out.concat(hist.filter(h => h !== cmd).map(h => ({ name: h, sub: "", right: "", run: () => { RunHistory.add(h); win.start(["sh", "-c", h]); } })));
         } else if (mode === "WINDOWS") {
             const wins = Windows.items;
             win.total = wins.length;

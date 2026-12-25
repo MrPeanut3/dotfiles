@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import Quickshell.Io
 
 // A video as ASCII, drawn live: the placed video goes into a small texture (2x2 texels per character cell) and ascii_live.frag turns

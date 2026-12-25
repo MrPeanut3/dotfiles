@@ -13,27 +13,17 @@ Item {
     property var play: Looks.defaults.play
     property bool quiet: false              // the Studio's preview never makes a sound
     readonly property bool video: Looks.isVideo(path)
-    readonly property int status: video ? (player.hasVideo ? Image.Ready : Image.Loading) : img.status
+    readonly property int status: video ? (film.item && film.item.playing ? Image.Ready : Image.Loading) : img.status
     width: sw; height: sh
     clip: true
 
     readonly property bool turned: view.rotate % 180 !== 0
     readonly property bool tiled: view.mode === "tile" && !video
-    readonly property real nw: video ? (movie.sourceRect.width > 0 ? movie.sourceRect.width : sw) : img.implicitWidth
-    readonly property real nh: video ? (movie.sourceRect.height > 0 ? movie.sourceRect.height : sh) : img.implicitHeight
+    readonly property real nw: video ? (film.item && film.item.sourceRect.width > 0 ? film.item.sourceRect.width : sw) : img.implicitWidth
+    readonly property real nh: video ? (film.item && film.item.sourceRect.height > 0 ? film.item.sourceRect.height : sh) : img.implicitHeight
     readonly property real iw: Math.max(1, turned ? nh : nw)
     readonly property real ih: Math.max(1, turned ? nw : nh)
 
-    MediaPlayer {
-        id: player
-        source: root.video ? "file://" + root.path : ""
-        loops: MediaPlayer.Infinite
-        playbackRate: root.play.rate
-        videoOutput: movie
-        audioOutput: AudioOutput { muted: root.quiet || root.play.mute }
-        onSourceChanged: if (root.video) player.play()
-        Component.onCompleted: if (root.video) player.play()
-    }
     readonly property real fit: view.mode === "fit" ? Math.min(sw / iw, sh / ih) : view.mode === "center" ? 1 : Math.max(sw / iw, sh / ih)
     readonly property real bw: (view.mode === "stretch" ? sw : iw * fit) * view.zoom
     readonly property real bh: (view.mode === "stretch" ? sh : ih * fit) * view.zoom
@@ -60,13 +50,28 @@ Item {
                 mipmap: true
                 visible: !root.video
             }
-            VideoOutput {
-                id: movie
+            // a player only for a video: one alone loads FFmpeg and the GPU's decoder into the shell
+            Loader {
+                id: film
                 anchors.centerIn: parent
                 width: img.width; height: img.height
                 rotation: root.view.rotate
-                fillMode: VideoOutput.Stretch
-                visible: root.video
+                active: root.video
+                sourceComponent: VideoOutput {
+                    id: movie
+                    readonly property bool playing: player.hasVideo
+                    fillMode: VideoOutput.Stretch
+                    MediaPlayer {
+                        id: player
+                        source: "file://" + root.path
+                        loops: MediaPlayer.Infinite
+                        playbackRate: root.play.rate
+                        videoOutput: movie
+                        audioOutput: AudioOutput { muted: root.quiet || root.play.mute }
+                        onSourceChanged: player.play()
+                        Component.onCompleted: player.play()
+                    }
+                }
             }
         }
         Image {

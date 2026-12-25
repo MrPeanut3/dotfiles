@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import qs
 
 // A keyboard that shows which shortcuts there are. Hold or click keys: with Super down, every key that does something with Super lights
@@ -101,7 +100,6 @@ Item {
     // ---- the case: a front edge, the body, and a raised back with the strip in it ----
     Rectangle { x: 0; y: 8; width: parent.width; height: parent.height - 8; color: board.mix(Theme.bg, Theme.accent, 0.1); border.width: Theme.outlineW; border.color: Theme.outline }
     Rectangle {
-        id: deck
         width: parent.width; height: parent.height - 9
         border.width: Theme.outlineW; border.color: Theme.outline
         gradient: Gradient {

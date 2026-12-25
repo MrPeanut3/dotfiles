@@ -16,25 +16,12 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("wl-paste --type image --watch cliphist store")
 end)
 
----------------- colours (from the wallpaper, via bin/palette.py) ----------------
-local c = { bg = "141313", fg = "e5e2e1", muted = "8e9192", accent = "c8c6c6" }
-local ok, gen = pcall(dofile, home .. "/.local/state/hyprland-config/colours.lua")
-if ok and type(gen) == "table" then c = gen end
-
----------------- general (the look: rounding, shadow, blur, border colours is in look.lua) ----------------
+---------------- general (the look, colours included, is in look.lua; only what differs from Hyprland's defaults is set) ----------------
 hl.config({
-    general = {
-        gaps_in = 0,
-        gaps_out = 0,
-        resize_on_border = false,  -- the hypr-canvas plugin resizes from the four corners only
-        allow_tearing = false,
-        layout = "dwindle",
-    },
-    animations = { enabled = true },
+    general = { gaps_in = 0, gaps_out = 0 },
     misc = {
         force_default_wallpaper = 0,
         disable_hyprland_logo = true,
-        background_color = "rgb(" .. c.bg .. ")",
         -- if the shell ever dies while locked, restarting it (qs -c hyprland-config) can unlock again
         allow_session_lock_restore = true,
     },
@@ -44,13 +31,9 @@ hl.config({
     -- focusing a window (Alt+Tab, Super+arrows, the launcher's Windows mode) leaves the cursor where it is
     cursor = { no_warps = true },
     input = {
-        kb_layout = "us",
-        follow_mouse = 1,
         -- focus follows the mouse only when it crosses into another window, not on every twitch inside one:
         -- after Alt+Tab (which leaves the cursor where it is) a small move doesn't take focus back
         mouse_refocus = false,
-        sensitivity = 0,
-        touchpad = { natural_scroll = false },
     },
 })
 

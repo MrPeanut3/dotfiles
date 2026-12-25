@@ -76,7 +76,7 @@ MusicPage {
                 T { x: 20; y: 136; width: parent.width - 40; height: 40; elide: Text.ElideRight; text: page.best ? page.best.name : ""; font.pixelSize: 28; font.weight: Font.Bold }
                 T { x: 20; y: 180; width: parent.width - 100; elide: Text.ElideRight; font.pixelSize: 13; color: Theme.muted
                     text: page.best ? (page.best.kind === "track" ? "Song · " + page.best.artist : "Artist") : "" }
-                MouseArea { id: topHit; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; acceptedButtons: Qt.LeftButton | Qt.RightButton
+                MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; acceptedButtons: Qt.LeftButton | Qt.RightButton
                     onClicked: e => {
                         const t = page.best;
                         if (e.button === Qt.RightButton) { const p = topCard.mapToItem(null, e.x, e.y); if (t.kind === "track") page.app.trackMenu(t, p.x, p.y, ""); else page.app.cardMenu(t, p.x, p.y); }
@@ -89,7 +89,7 @@ MusicPage {
                     opacity: topHov.hovered ? 1 : 0
                     Behavior on opacity { NumberAnimation { duration: Theme.fast } }
                     Icon { anchors.centerIn: parent; name: "play-fill"; size: 22; color: Theme.accentFg }
-                    MouseArea { id: topPlay; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: page.best.kind === "track" ? Music.play({ uri: page.best.uri, fallback: page.best.albumUri }) : page.app.playItem(page.best) }
                 }
             }

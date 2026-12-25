@@ -65,7 +65,6 @@ MusicPage {
         readonly property real padB: 52
         readonly property real plotW: width - padL - padR
         readonly property real plotH: height - padT - padB
-        function xOf(i) { return padL + plotW * (i + 0.5) / 10; }
         function yOf(db) { return padT + plotH * (12 - db) / 24; }
         function dbAt(y) { return Math.max(-12, Math.min(12, Math.round((12 - (y - padT) / plotH * 24) * 2) / 2)); }
 

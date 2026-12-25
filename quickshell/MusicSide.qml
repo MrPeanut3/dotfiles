@@ -81,7 +81,6 @@ Panel {
         id: tools
         x: 8; y: chips.y + chips.height + 8; width: parent.width - 16; height: 32
         Rectangle {
-            id: filterBox
             width: filterIn.activeFocus || side.filter ? parent.width - sortBtn.width - 8 : 32; height: 32
             Behavior on width { NumberAnimation { duration: Theme.med; easing.type: Easing.OutCubic } }
             color: filterIn.activeFocus || side.filter ? Theme.raised : "transparent"

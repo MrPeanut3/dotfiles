@@ -12,15 +12,10 @@ Settings: ~/.config/hyprland-config/music.json  {"client_id": "...", "port": 889
 (client_id from your own app on developer.spotify.com; redirect URI http://127.0.0.1:<port>/callback).
 Without that file the client ID, port and device name come from Pluck's ~/.config/pluck/config.toml.
 """
-import base64
-import concurrent.futures
 import fcntl
-import hashlib
-import http.server
 import json
 import os
 import re
-import secrets
 import signal
 import subprocess
 import sys
@@ -110,6 +105,7 @@ def post_form(url, fields):
 
 
 def login():
+    import base64, hashlib, http.server, secrets     # only needed here; the equalizer runs all day and stays small without them
     cfg = read_config()
     if not cfg["client_id"]:
         sys.exit(f"No Spotify client ID. Put {{\"client_id\": \"...\"}} in {os.path.join(CONFIG_DIR, 'music.json')}")
@@ -463,34 +459,23 @@ def eq_run():
     with open(EQ_CONF, "w") as f:
         f.write(eq_conf(s))
     child = subprocess.Popen(["pipewire", "-c", EQ_CONF])
-    stop = threading.Event()
+    sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE)
 
-    def bye(*_):
-        stop.set()
-    signal.signal(signal.SIGTERM, bye)
-    signal.signal(signal.SIGINT, bye)
+    def bye(sig, _):                # told to stop, or the filter died: the loop below ends with its pipe
+        if sig != signal.SIGCHLD or child.poll() is not None:
+            sub.terminate()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGCHLD):
+        signal.signal(sig, bye)
     for _ in range(40):
-        if eq_node_id() is not None:
+        if eq_node_id() is not None or sub.poll() is not None:
             break
         time.sleep(0.1)
     eq_route(s["scope"])
-    sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
-    pending = threading.Event()
-
-    def watch():
-        # new streams, streams another program moved (EasyEffects grabs new ones too), a new default sink
-        for line in sub.stdout:
-            if "sink-input" in line and ("'new'" in line or "'change'" in line):
-                pending.set()
-            elif "'change' on server" in line or "'new' on sink" in line:
-                pending.set()
-    threading.Thread(target=watch, daemon=True).start()
-    while not stop.is_set() and child.poll() is None:
-        if pending.wait(0.5):
-            pending.clear()
+    # new streams, streams another program moved (EasyEffects grabs new ones too), a new default sink; everything waiting is read at once
+    while lines := os.read(sub.stdout.fileno(), 65536):
+        if re.search(rb"'(new|change)' on sink-input|'change' on server|'new' on sink", lines):
             time.sleep(0.15)      # a new stream is linked to its first sink a moment after it appears
             eq_route(eq_load()["scope"])
-    sub.terminate()
     child.terminate()
     try:
         child.wait(3)
@@ -581,6 +566,7 @@ def lyrics(title, artist, album, duration_ms):
 
 class Server:
     def __init__(self):
+        import concurrent.futures
         self.sp = Spotify()
         self.cfg = read_config()
         self.out_lock = threading.Lock()

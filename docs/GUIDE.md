@@ -17,7 +17,7 @@ Right to left (POWER sits alone at the far left). Every cell has a [Phosphor](ht
 | Zoom (only while that monitor is zoomed) | back to normal size (also Super+Ctrl+0) | scroll: zoom in / out |
 | POWER (far left) | lock, sleep, log out, reboot, off; the last three ask SURE? first | Up/Down + Enter |
 
-The system numbers come from `quickshell/data/stats.py` (test: `python test/test_stats.py`).
+The system numbers are read in `quickshell/Stats.qml`.
 
 ## Screenshot and screen recording
 
