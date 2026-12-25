@@ -86,7 +86,7 @@ cd ~/dotfiles && ./setup.sh
 |---|---|
 | have no Arch yet | [INSTALL.md](INSTALL.md) starts from an empty disk |
 | have Claude Code | paste the prompt in [PROMPT.md](PROMPT.md) |
-| want the newest version | `~/dotfiles/update.sh` |
+| want the newest version | `~/dotfiles/update.sh` (what's new: [CHANGELOG.md](CHANGELOG.md)) |
 | want your old setup back | `~/dotfiles/install.sh undo` |
 
 ## Keys
