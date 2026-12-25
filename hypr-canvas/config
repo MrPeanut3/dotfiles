@@ -9,5 +9,8 @@ snap = 24
 # Don't glide the view to a window that gets focus off screen (a hover at the edge, an app asking for focus).
 # The overview and the launcher's WINDOWS mode still take you there (Windows.qml runs `hypr-canvas center`).
 follow = false
+# true: the zoom ends when Super is let go. false: it stays until you zoom back or reset it (Super+Ctrl+0).
+# Read by the plugin when it loads (log out and in).
+zoom_hold = false
 # Window sizes are remembered per monitor and app when a window closes: ~/.local/state/hypr-canvas/sizes
 # (delete a line to forget one). A remembered size wins over open_size.

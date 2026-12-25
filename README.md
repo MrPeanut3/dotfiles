@@ -99,7 +99,7 @@ cd ~/dotfiles && ./setup.sh
 | Super+C | close the window |
 | Super+middle drag, Super+arrows | move around the desktop |
 | Super+Tab | overview |
-| Super+scroll | zoom while Super is held |
+| Super+scroll | zoom; it stays until you scroll back or press Super+Ctrl+0 |
 | Super+F | enlarge the window |
 | Super+W | wallpaper picker and effects |
 | Super+U | Music (Spotify, equalizer, sound) |

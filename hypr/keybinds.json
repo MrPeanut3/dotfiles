@@ -163,7 +163,7 @@
       ["shell.overview", "Overview"],
       [["window.focus-left", "window.focus-right", "window.focus-up", "window.focus-down"], "Jump to the next window", ["Super", "Arrows"]],
       ["view.pan-drag", "Pan freely", ["Super", "Middle drag"]],
-      [["view.zoom-in", "view.zoom-out"], "Zoom while held", ["Super", "Scroll"]],
+      [["view.zoom-in", "view.zoom-out"], "Zoom in / out", ["Super", "Scroll"]],
       [["view.fractal-out", "view.fractal-in"], "Zoom the live fractal out / in", ["Super", "Shift", "Scroll"]],
       ["view.home", "Back to the start"]
     ]],

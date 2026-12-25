@@ -1,0 +1,650 @@
+From fbb2e76ed49b735a10cf3098307df5897feb1b56 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Fri, 25 Dec 2026 12:16:14 +0100
+Subject: [PATCH] plugin: the zoom stays when Super is let go; the mouse and
+ blur are right at a zoom
+
+zoom_hold = true in the config brings the old way back. Hyprland takes "mouse minus window position" as the place inside a
+window while a button is held, in menus, for X11 apps and in drag and drop: corrected for zoomed windows (tests/plugin/input.sh).
+Menus stay within what the monitor shows at its zoom. Blur behind see-through windows is drawn at a zoom, cut where the window is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugin/main.cpp           | 199 ++++++++++++++++++++++++++++++++++----
+ plugin/shrink.hpp         |   5 +-
+ tests/plugin/blur.sh      |  39 +++++++-
+ tests/plugin/input.sh     | 117 ++++++++++++++++++++++
+ tests/plugin/input_app.py |  55 +++++++++++
+ tests/plugin/release.sh   |  23 +++--
+ 6 files changed, 412 insertions(+), 26 deletions(-)
+ create mode 100755 tests/plugin/input.sh
+ create mode 100644 tests/plugin/input_app.py
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index b126e83..c1f3b1c 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -30,6 +30,16 @@
+ #include <hyprland/src/desktop/state/ViewState.hpp>
+ #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+ #include <hyprland/src/desktop/view/window/WindowMetadata.hpp>
++#include <hyprland/src/desktop/view/Popup.hpp>
++#include <hyprland/src/desktop/view/window/WindowBackend.hpp>
++#include <hyprland/src/managers/SeatManager.hpp>
++#include <hyprland/src/managers/input/PointerConstraintController.hpp>
++#include <hyprland/src/protocols/core/Compositor.hpp>
++#include <hyprland/src/protocols/core/Subcompositor.hpp>
++// whether a position hint was set is private
++#define private public
++#include <hyprland/src/protocols/PointerConstraints.hpp>
++#undef private
+ #include <linux/input-event-codes.h>
+ 
+ #include "room.hpp"
+@@ -293,6 +303,9 @@ static CRegion hkSurfaceOpaque(CSurfacePassElement* thisptr, Render::CRenderCont
+ using FDrawSurface = void (*)(void* thisptr, Render::CRenderContext& ctx, WP<CSurfacePassElement> element, const CRegion& damage);
+ using FVisible = bool (*)(void* thisptr, PHLMONITOR monitor);
+ 
++// The texture of the zoomed window being drawn. Anything else drawn meanwhile is the blurred picture behind it.
++static SP<Render::ITexture> g_zoomedTexture;
++
+ // drawSurface clips the damage to the unscaled window box, which cuts off whatever the zoom moved onto the screen.
+ static void hkDrawSurface(void* thisptr, Render::CRenderContext& ctx, WP<CSurfacePassElement> element, const CRegion& damage) {
+     auto orig = (FDrawSurface)g_hookDrawSurface->m_original;
+@@ -303,17 +316,9 @@ static void hkDrawSurface(void* thisptr, Render::CRenderContext& ctx, WP<CSurfac
+     const CRegion saved = ctx.m_data.damage;
+     const auto    c     = localCenter(*z, ctx);
+     ctx.m_data.damage.translate(-c).scale(1.0f / z->factor).translate(c);
+-    // Hyprland draws the blurred wallpaper behind a see-through window through the same render scale, so a
+-    // zoomed window showed a shrunk/grown, shifted copy of the wallpaper with black bars and seams (Lukas's
+-    // recording, 2026-11-30; tests/plugin/blur.sh). Zoom only lasts while Super is held: draw zoomed windows
+-    // without blur, so what shows through is the real wallpaper behind them.
+-    auto*      e       = element.get(); // not lock(): pass elements are unique pointers, locking one aborts
+-    const bool hadBlur = e && e->m_data.blur;
+-    if (hadBlur)
+-        e->m_data.blur = false;
++    g_zoomedTexture = element.get()->m_data.texture; // not lock(): pass elements are unique pointers, locking one aborts
+     orig(thisptr, ctx, element, damage);
+-    if (hadBlur)
+-        e->m_data.blur = true;
++    g_zoomedTexture.reset();
+     ctx.m_data.damage = saved;
+ }
+ 
+@@ -461,11 +466,41 @@ static void hkApplyToRegion(Render::SRenderModifData* thisptr, CRegion& region)
+     region = out;
+ }
+ 
++// The blurred picture behind a see-through window covers the monitor, but Hyprland cuts the piece out at the unzoomed
++// box (and, for the wallpaper's own blur, puts it there too): a shifted copy with black bars and seams (Lukas's
++// recording, 2026-11-30; tests/plugin/blur.sh). Cut it where the window is drawn.
++static void drawBehind(void* thisptr, Render::CRenderContext& ctx, const SP<Render::ITexture>& tex, const CBox& box,
++                       const Render::GL::CHyprOpenGLImpl::STextureRenderData& data, float f) {
++    auto&      modif = ctx.m_data.renderModif;
++    const bool was   = modif.enabled;
++    CBox       drawn = box;
++    modif.enabled    = true;
++    modif.applyToBox(drawn);
++    auto       mine                  = data;
++    const auto all                   = ctx.m_data.pMonitor->m_transformedSize;
++    mine.round                       = std::lround(data.round * f);
++    mine.allowCustomUV               = true;
++    mine.primarySurfaceUVTopLeft     = drawn.pos() / all;
++    mine.primarySurfaceUVBottomRight = (drawn.pos() + drawn.size()) / all;
++    modif.enabled                    = false;
++    ((FRenderTexture)g_hookRenderTexture->m_original)(thisptr, ctx, tex, drawn, mine);
++    modif.enabled = was;
++}
++
+ // Contents smaller than their buffer: shrink them to exactly the pixels they get, then draw that 1:1.
+ static void hkRenderTexture(void* thisptr, Render::CRenderContext& ctx, SP<Render::ITexture> tex, const CBox& box,
+                             const Render::GL::CHyprOpenGLImpl::STextureRenderData& data) {
+-    auto       orig = (FRenderTexture)g_hookRenderTexture->m_original;
+-    const auto f    = zoomIn(ctx.m_data.renderModif);
++    auto orig = (FRenderTexture)g_hookRenderTexture->m_original;
++    if (g_zoomedTexture && tex && tex != g_zoomedTexture && ctx.m_data.pMonitor) {
++        auto&      modif = ctx.m_data.renderModif;
++        const bool was   = modif.enabled;
++        modif.enabled    = true;
++        const auto z     = zoomIn(modif);
++        modif.enabled    = was;
++        if (z)
++            return drawBehind(thisptr, ctx, tex, box, data, *z);
++    }
++    const auto f = zoomIn(ctx.m_data.renderModif);
+     if (!f || !tex || !tex->ok() || !data.damage || data.damage->empty())
+         return orig(thisptr, ctx, tex, box, data);
+ 
+@@ -526,6 +561,7 @@ static void hkRenderShadow(void* thisptr, Render::CRenderContext& ctx, const CBo
+ // next one of that app on that monitor at that size).
+ 
+ static double g_gap  = 16; // `gap` in ~/.config/hypr-canvas/config, the same gap new windows get
++static bool   g_hold = false; // `zoom_hold`: the zoom ends when Super is let go, instead of staying
+ static double g_snap = 24; // `snap`: on-screen px within which a dragged window or edge is pulled onto its neighbour
+ 
+ static std::string envDir(const char* var, const char* fallback) {
+@@ -550,7 +586,9 @@ static void loadSettings() {
+         };
+         const auto key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+         try {
+-            if (key == "gap")
++            if (key == "zoom_hold")
++                g_hold = value == "true";
++            else if (key == "gap")
+                 g_gap = std::max(0.0, std::stod(value));
+             else if (key == "snap")
+                 g_snap = std::max(0.0, std::stod(value));
+@@ -847,13 +885,131 @@ static void hkMouseDown(void* thisptr, const IPointer::SButtonEvent& e, SP<IPoin
+     orig(thisptr, e, pointer);
+ }
+ 
++// ---- The mouse at a zoom that stays. Hit tests above find the right window, but in several places Hyprland then takes
++// "mouse minus window position" as the place inside it: while a button is held (selecting text, scrollbars), for every
++// X11 app, in menus and in drag and drop. That is only true at 1x. Test: tests/plugin/input.sh
++
++using FPointerFocus  = void (*)(void* thisptr, SP<CWLSurfaceResource> surface, const Vector2D& local);
++using FPointerMotion = void (*)(void* thisptr, uint32_t time, const Vector2D& local);
++using FDragMotion    = void (*)(void* thisptr, uint32_t time, wl_fixed_t x, wl_fixed_t y);
++using FConstrain     = bool (*)(void* thisptr, uint32_t time, const Vector2D& position);
++using FPositionHint  = Vector2D (*)(void* thisptr);
++using FReposition    = void (*)(void* thisptr);
++using FPlacePopup    = void (*)(void* thisptr, const CBox& room, const Vector2D& parent);
++static CFunctionHook* g_hookPointerFocus  = nullptr;
++static CFunctionHook* g_hookPointerMotion = nullptr;
++static CFunctionHook* g_hookDragWayland   = nullptr;
++static CFunctionHook* g_hookDragX11       = nullptr;
++static CFunctionHook* g_hookConstrain     = nullptr;
++static CFunctionHook* g_hookPositionHint  = nullptr;
++static CFunctionHook* g_hookReposition    = nullptr;
++static CFunctionHook* g_hookPlacePopup    = nullptr;
++
++static std::optional<Vector2D> g_pointerAt; // where the event being handled is, when that isn't the mouse (touch)
++
++// The window a surface belongs to: its own, or through subsurfaces and menus.
++static PHLWINDOW windowOf(SP<CWLSurfaceResource> surface) {
++    while (surface && surface->m_role && surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
++        surface        = sub ? sub->m_parent.lock() : nullptr;
++    }
++    const auto wls  = Desktop::View::CWLSurface::fromResource(surface);
++    const auto view = wls ? wls->view() : nullptr;
++    if (const auto popup = Desktop::View::CPopup::fromView(view))
++        return popup->windowOwner();
++    return Desktop::View::CWindow::fromView(view);
++}
++
++// The mouse inside `surface` when its window is drawn zoomed; nothing when Hyprland's own answer is right.
++// `buffer`: in the pixels an X11 app draws in (Hyprland's drag and drop does that step itself).
++static std::optional<Vector2D> zoomedLocal(const SP<CWLSurfaceResource>& surface, bool buffer = true) {
++    if (!surface || g_zooms.empty() || !g_pInputManager)
++        return std::nullopt;
++    const auto w = windowOf(surface);
++    const auto z = zoomOf(w);
++    const auto b = z ? Desktop::View::CWLSurface::fromResource(surface)->getSurfaceBoxGlobal() : std::nullopt;
++    if (!b)
++        return std::nullopt;
++    const auto mouse = g_pointerAt.value_or(g_pInputManager->getMouseCoordsInternal());
++    const auto local = z->center + (mouse - z->center) / z->factor - b->pos();
++    return buffer && w->backend().isX11() ? w->backend().surfaceLocalToBuffer(local) : local;
++}
++
++static void hkPointerFocus(void* thisptr, SP<CWLSurfaceResource> surface, const Vector2D& local) {
++    ((FPointerFocus)g_hookPointerFocus->m_original)(thisptr, surface, zoomedLocal(surface).value_or(local));
++}
++
++static void hkPointerMotion(void* thisptr, uint32_t time, const Vector2D& local) {
++    ((FPointerMotion)g_hookPointerMotion->m_original)(thisptr, time, zoomedLocal(g_pSeatManager->m_state.pointerFocus.lock()).value_or(local));
++}
++
++// The generated protocol call, not CWLDataDeviceResource::sendMotion: the compiler put that one into its caller.
++static void hkDragWayland(void* thisptr, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
++    if (const auto local = zoomedLocal(g_pSeatManager->m_state.dndPointerFocus.lock())) {
++        x = wl_fixed_from_double(local->x);
++        y = wl_fixed_from_double(local->y);
++    }
++    ((FDragMotion)g_hookDragWayland->m_original)(thisptr, time, x, y);
++}
++
++static void hkDragX11(void* thisptr, uint32_t time, const Vector2D& local) {
++    ((FPointerMotion)g_hookDragX11->m_original)(thisptr, time, zoomedLocal(g_pSeatManager->m_state.dndPointerFocus.lock(), false).value_or(local));
++}
++
++// An app that keeps the mouse inside itself: Hyprland would hold it in the unzoomed box, away from the window. Let the
++// mouse go while zoomed. A locked mouse (games turning the camera) stays locked.
++static bool hkConstrain(void* thisptr, uint32_t time, const Vector2D& position) {
++    if (!((CPointerConstraintController*)thisptr)->locked() && zoomOf(windowOf(g_pSeatManager->m_state.pointerFocus.lock())))
++        return false;
++    return ((FConstrain)g_hookConstrain->m_original)(thisptr, time, position);
++}
++
++// Where a locked mouse is put: the app names a spot inside its window.
++static Vector2D hkPositionHint(void* thisptr) {
++    const auto at    = ((FPositionHint)g_hookPositionHint->m_original)(thisptr);
++    auto*      c     = (CPointerConstraint*)thisptr;
++    const auto owner = c->m_hintSet ? c->owner() : nullptr;
++    const auto z     = owner ? zoomOf(windowOf(owner->resource())) : std::nullopt;
++    return z ? z->center + (at - z->center) * z->factor : at;
++}
++
++// Menus are kept inside the monitor, measured on the unzoomed canvas: a menu of a window that is only on screen
++// because of the zoom was pushed far away from it. Use what the monitor shows at its zoom.
++static std::optional<CBox> g_popupRoom;
++
++static void hkReposition(void* thisptr) {
++    const auto w = ((Desktop::View::CPopup*)thisptr)->windowOwner();
++    const auto m = zoomOf(w) ? monitorOf(w) : nullptr;
++    if (m)
++        g_popupRoom = viewOf(m, true);
++    ((FReposition)g_hookReposition->m_original)(thisptr);
++    g_popupRoom.reset();
++}
++
++static void hkPlacePopup(void* thisptr, const CBox& room, const Vector2D& parent) {
++    const CBox use = g_popupRoom.value_or(room);
++    ((FPlacePopup)g_hookPlacePopup->m_original)(thisptr, use, parent);
++}
++
+ // The resize cursor while the pointer is in a corner zone; leaving it gives the app its own cursor back.
+ using FMouseMove = void (*)(void* thisptr, uint32_t time, bool refocus, bool mouse, std::optional<Vector2D> overridePos, bool pointerOnly);
+ static CFunctionHook* g_hookMouseMove = nullptr;
+ static bool           g_cornerCursor  = false;
+ 
+ static void hkMouseMove(void* thisptr, uint32_t time, bool refocus, bool mouse, std::optional<Vector2D> overridePos, bool pointerOnly) {
++    // Hyprland shows the plain arrow outside a window's unzoomed box, on every move. At a zoom that box is somewhere
++    // else, so keep it from touching the cursor; the app's own (text, hand) stays.
++    const auto pointer = g_pInputManager ? overridePos.value_or(g_pInputManager->getMouseCoordsInternal()) : Vector2D{};
++    const auto mon     = g_pInputManager ? monitorAt(pointer) : nullptr;
++    const bool keep    = mon && !g_pInputManager->m_cursorImageOverridden && zoomOf(mon->m_activeWorkspace);
++    if (keep)
++        g_pInputManager->m_cursorImageOverridden = true;
++    const auto outer = g_pointerAt;
++    g_pointerAt      = overridePos;
+     ((FMouseMove)g_hookMouseMove->m_original)(thisptr, time, refocus, mouse, overridePos, pointerOnly);
++    g_pointerAt = outer;
++    if (keep)
++        g_pInputManager->m_cursorImageOverridden = false;
+     if (!g_pInputManager || g_zoomResize || (g_layoutManager && g_layoutManager->dragController()->mode() != MBIND_INVALID))
+         return; // during a resize or a Super+drag the cursor stays as it is
+     const Vector2D pos   = g_pInputManager->getMouseCoordsInternal();
+@@ -960,8 +1116,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+         return 0;
+     });
+ 
+-    // The zoom only lasts while Super is held: letting go of it while any monitor is zoomed tells the daemon,
+-    // which puts every monitor back to 1x and keeps what is under the cursor under it. (A release bind on a
++    // With `zoom_hold = true` the zoom only lasts while Super is held: letting go of it while any monitor is zoomed
++    // tells the daemon, which puts every monitor back to 1x and keeps what is under the cursor under it. (A release bind on a
+     // modifier did not fire on the real keyboard for Alt, so this watches the keys and the modifier state.)
+     loadSettings();
+     // A closing window's size is remembered for its app on its monitor (rememberSize); the daemon opens the next
+@@ -971,7 +1127,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_keyListener = Event::bus()->m_events.input.keyboard.key.listen([](IKeyboard::SKeyEvent e, Event::SCallbackInfo&) {
+         // Any key going up, then (once Hyprland has updated the modifiers) is Super still held? Checking the
+         // modifier instead of the keycode also covers a key remapped to Super.
+-        if (e.state != WL_KEYBOARD_KEY_STATE_RELEASED || !g_pEventLoopManager)
++        if (!g_hold || e.state != WL_KEYBOARD_KEY_STATE_RELEASED || !g_pEventLoopManager)
+             return;
+         if (std::ranges::none_of(g_zooms, [](const SZoom& z) { return z.ws && z.to != 1.0f; }))
+             return;
+@@ -1076,6 +1232,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_hookDragMove = hookSymbol("_ZN6Layout13Supplementary20CDragStateController9mouseMoveERKN9Hyprutils4Math8Vector2DE", (void*)&hkDragMove);
+     g_hookDragEnd  = hookSymbol("_ZN6Layout13Supplementary20CDragStateController7dragEndEv", (void*)&hkDragEnd);
+     g_hookMouseMove = hookSymbol("_ZN13CInputManager16mouseMoveUnifiedEjbbSt8optionalIN9Hyprutils4Math8Vector2DEEb", (void*)&hkMouseMove);
++    g_hookPointerFocus  = hookSymbol("_ZN12CSeatManager15setPointerFocusEN9Hyprutils6Memory14CSharedPointerI18CWLSurfaceResourceEERKNS0_4Math8Vector2DE", (void*)&hkPointerFocus);
++    g_hookPointerMotion = hookSymbol("_ZN12CSeatManager17sendPointerMotionEjRKN9Hyprutils4Math8Vector2DE", (void*)&hkPointerMotion);
++    g_hookDragWayland   = hookSymbol("_ZN13CWlDataDevice10sendMotionEjii", (void*)&hkDragWayland);
++    g_hookDragX11       = hookSymbol("_ZN14CX11DataDevice10sendMotionEjRKN9Hyprutils4Math8Vector2DE", (void*)&hkDragX11);
++    g_hookConstrain     = hookSymbol("_ZN28CPointerConstraintController5applyEjRKN9Hyprutils4Math8Vector2DE", (void*)&hkConstrain);
++    g_hookPositionHint  = hookSymbol("_ZN18CPointerConstraint17logicPositionHintEv", (void*)&hkPositionHint);
++    g_hookReposition    = hookSymbol("_ZN7Desktop4View6CPopup10repositionEv", (void*)&hkReposition);
++    g_hookPlacePopup    = hookSymbol("_ZN7Desktop4View20CWaylandPopupBackend16applyPositioningERKN9Hyprutils4Math4CBoxERKNS3_8Vector2DE", (void*)&hkPlacePopup);
+     g_hookMouseDown = hookSymbol("_ZN13CInputManager22processMouseDownNormalERKN8IPointer12SButtonEventEN9Hyprutils6Memory14CSharedPointerIS0_EE", (void*)&hkMouseDown);
+ 
+     return {"hypr-canvas-plugin", "Canvas zoom rendering and hit-testing plugin for hypr-canvas", "hypr-canvas", "1.0.0"};
+@@ -1093,7 +1257,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
+     for (auto* hook : {&g_hookSurfaceBox, &g_hookSurfaceOpaque, &g_hookDrawSurface, &g_hookVisible, &g_hookDamageWindow,
+                        &g_hookDamageSurface, &g_hookDragMove, &g_hookDragEnd, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
+                        &g_hookShouldRender, &g_hookShouldRenderInScene, &g_hookApplyToBox, &g_hookApplyToRegion, &g_hookRenderTexture,
+-                       &g_hookDrawBorder, &g_hookRenderShadow}) {
++                       &g_hookDrawBorder, &g_hookRenderShadow, &g_hookPointerFocus, &g_hookPointerMotion, &g_hookDragWayland, &g_hookDragX11,
++                       &g_hookConstrain, &g_hookPositionHint, &g_hookReposition, &g_hookPlacePopup}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+diff --git a/plugin/shrink.hpp b/plugin/shrink.hpp
+index f8aaa65..2cfd010 100644
+--- a/plugin/shrink.hpp
++++ b/plugin/shrink.hpp
+@@ -121,6 +121,8 @@ void main() {
+             glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+             glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+             glGetIntegerv(GL_VIEWPORT, view);
++            glGetBooleanv(GL_COLOR_WRITEMASK, mask); // off while Hyprland marks where to blur
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+             for (int i = 0; i < 3; i++) {
+                 on[i] = glIsEnabled(CAPS[i]);
+                 glDisable(CAPS[i]);
+@@ -130,6 +132,7 @@ void main() {
+             for (int i = 0; i < 3; i++)
+                 if (on[i])
+                     glEnable(CAPS[i]);
++            glColorMask(mask[0], mask[1], mask[2], mask[3]);
+             glViewport(view[0], view[1], view[2], view[3]);
+             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+             glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+@@ -142,7 +145,7 @@ void main() {
+       private:
+         static constexpr GLenum CAPS[3] = {GL_BLEND, GL_SCISSOR_TEST, GL_STENCIL_TEST};
+         GLint                   unit = 0, tex = 0, program = 0, vao = 0, draw = 0, read = 0, view[4] = {};
+-        GLboolean               on[3] = {};
++        GLboolean               on[3] = {}, mask[4] = {};
+     };
+ 
+     // `part` of `src` (in its pixels) as w x h pixels in the top left of the returned texture, valid until the next
+diff --git a/tests/plugin/blur.sh b/tests/plugin/blur.sh
+index a5c946f..dbf8ceb 100755
+--- a/tests/plugin/blur.sh
++++ b/tests/plugin/blur.sh
+@@ -5,6 +5,8 @@
+ # pixel inside it should be mid grey. The bug (2026-11-30, seen in
+ # Lukas's recording): Hyprland draws the blurred wallpaper through the plugin's scale too, so its black edge
+ # lands in the wrong place and a black bar or seam shows inside the window.
++# Then the same window over fine black and white stripes: blurred they are one even grey, at a zoom too.
++#   TRANSFORM=1 tests/plugin/blur.sh         (a rotated monitor)
+ #   SO=<plugin.so> tests/plugin/blur.sh      (default: the freshly built plugin)
+ #   SHOTS=<dir> keeps the screenshots
+ set -u
+@@ -31,8 +33,24 @@ ShellRoot {
+     }
+ }
+ QML
+-cat >"$TMP/h.lua" <<'LUA'
+-hl.monitor({ output = "", mode = "800x600@60", position = "0x0", scale = 1 })
++mkdir -p "$TMP/qs2"; cat >"$TMP/qs2/shell.qml" <<'QML'
++import QtQuick
++import Quickshell
++import Quickshell.Wayland
++ShellRoot {
++    PanelWindow {
++        WlrLayershell.layer: WlrLayer.Bottom
++        WlrLayershell.namespace: "test-stripes"
++        exclusionMode: ExclusionMode.Ignore
++        anchors { top: true; bottom: true; left: true; right: true }
++        color: "white"
++        Row { Repeater { model: 200; Rectangle { width: 4; height: 600; color: index % 2 ? "white" : "black" } } }
++    }
++}
++QML
++[ "${TRANSFORM:-0}" = 1 ] && MODE=600x800 || MODE=800x600
++echo "hl.monitor({ output = \"\", mode = \"$MODE@60\", position = \"0x0\", scale = 1, transform = ${TRANSFORM:-0} })" >"$TMP/h.lua"
++cat >>"$TMP/h.lua" <<'LUA'
+ hl.config({
+     general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
+     decoration = { rounding = 0, shadow = { enabled = false }, active_opacity = 1.0, inactive_opacity = 0.5,
+@@ -111,4 +129,21 @@ assert "zoomed: nothing dark shows through the window (the wallpaper behind it i
+ cv zoom set 1 >/dev/null; sleep 0.5
+ r=$(box back); echo "back at 1x: $r"
+ assert "back at 1x: same as before zooming" "$(good "$r")"
++WAYLAND_DISPLAY=$ND HYPRLAND_INSTANCE_SIGNATURE=$SIG qs -p "$TMP/qs2" >"$TMP/qs2.log" 2>&1 & PIDS="$PIDS $!"
++sleep 2
++# spread of the brightness across the middle of the see-through window (canvas 20..380 x 100..300): 42 blurred, 128 not
++spread() { WAYLAND_DISPLAY=$ND grim -t ppm "$TMP/s.ppm"; [ -n "${SHOTS:-}" ] && cp "$TMP/s.ppm" "$SHOTS/stripes-$1.ppm"
++    python3 - "$TMP/s.ppm" "$1" <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read(); parts = d.split(b"\n", 3); w, h = map(int, parts[1].split()); px = parts[3]; z = float(sys.argv[2])
++v = lambda x, y: sum(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) // 3
++at = lambda a, c: int(c + (a - c) * z)
++y = at(200, 300); inside = [v(x, y) for x in range(max(20, at(60, 400)), at(340, 400))]; bare = [v(x, 560) for x in range(300, 400)]
++print(max(inside) - min(inside), sum(inside) // len(inside), max(bare) - min(bare))
++PY
++}
++for z in 1 0.6 0.85 1.4; do
++    cv zoom set $z >/dev/null; sleep 0.6; r=$(spread $z)
++    assert "zoom $z: stripes behind the window are blurred (spread inside, mean, spread beside it: $r)" "$(echo "$r" | awk '{print ($1<64 && $2>40 && $2<90 && $3>200) ? "ok" : $0}')"
++done
+ exit $fail
+diff --git a/tests/plugin/input.sh b/tests/plugin/input.sh
+new file mode 100755
+index 0000000..6c4c45d
+--- /dev/null
++++ b/tests/plugin/input.sh
+@@ -0,0 +1,117 @@
++#!/usr/bin/env bash
++# The mouse in windows at a zoom that stays: what an app hears must be the spot drawn under the pointer.
++# input_app.py paints markers; the test finds them in a screenshot, puts a virtual mouse on them and compares with
++# what the app reports: hover, with a button held, in a menu, drag and drop, and an X11 app. The windows are also put where
++# only the zoom shows them (unzoomed, that spot is on the second monitor).
++#   SO=<plugin.so> tests/plugin/input.sh      SHOTS=<dir> keeps the screenshots
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++BIN=$ROOT/target/release/hypr-canvas
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
++mkdir -p "$TMP/rt" "$TMP/cfg/hypr-canvas"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++printf 'follow = false\nplace = false\n' >"$TMP/cfg/hypr-canvas/config"
++export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
++cat >"$TMP/h.lua" <<'LUA'
++hl.monitor({ output = "", mode = "1600x900@60", position = "auto", scale = 1 })
++hl.config({ general = { border_size = 2 }, decoration = { blur = { enabled = false }, shadow = { enabled = false } }, animations = { enabled = false },
++            misc = { disable_hyprland_logo = true, disable_splash_rendering = true } })
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++XDG_CONFIG_HOME=$TMP/cfg AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++PIDS=""
++cleanup() {
++    for p in $PIDS $(pgrep -f "$ROOT/tests/plugin/input_app.py"); do kill "$p" 2>/dev/null; done
++    kill $HPID 2>/dev/null; wait $HPID 2>/dev/null
++    [ -n "${SHOTS:-}" ] && cp "$TMP"/*.log "$SHOTS/"
++    rm -rf "$TMP"
++}
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++cv() { XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg HYPRLAND_INSTANCE_SIGNATURE=$SIG "$BIN" "$@"; }
++hc output create headless >/dev/null; sleep 0.5
++MON=$(hc monitors -j | jq -r '.[] | select(.x==0) | .name')
++hc monitors -j | jq -e '.[] | select(.x==1600)' >/dev/null || { echo "no second monitor"; exit 1; }
++hc dispatch "hl.dsp.focus({ monitor = \"$MON\" })" >/dev/null
++hc plugin load "$SO" >/dev/null
++( cd "$ROOT/tests/plugin" && wayland-scanner client-header vptr.xml "$TMP/vptr-client.h" && wayland-scanner private-code vptr.xml "$TMP/vptr-code.c" &&
++    gcc -I"$TMP" -o "$TMP/vptr" vptr.c "$TMP/vptr-code.c" $(pkg-config --cflags --libs wayland-client) ) || { echo "no virtual pointer"; exit 1; }
++mkfifo "$TMP/ptr"; WAYLAND_DISPLAY=$ND "$TMP/vptr" <"$TMP/ptr" & PIDS="$PIDS $!"; exec 9>"$TMP/ptr"
++ptr() { echo "$@" >&9; sleep 0.08; }
++to() { ptr abs "$1" "$2" 3200 900; ptr rel 1 0; ptr rel -1 0; }   # both monitors side by side; the nudge makes sure a move is sent
++app() { hc dispatch "hl.dsp.exec_cmd([[env GDK_BACKEND=wayland GTK_A11Y=none python3 $ROOT/tests/plugin/input_app.py $1 $2 >$TMP/$2.log 2>$TMP/$2.err]])" >/dev/null
++    for _ in $(seq 60); do hc clients -j | jq -e ".[] | select(.title==\"$2\")" >/dev/null && return; sleep 0.25; done; echo "FAIL $2 did not open"; cat "$TMP/$2.err"; exit 1; }
++put() { local a; a=$(hc clients -j | jq -r ".[] | select(.title==\"$1\") | .address")
++    hc dispatch "hl.dsp.window.resize({ window = \"address:$a\", x = 600, y = 400, relative = false })" >/dev/null
++    hc dispatch "hl.dsp.window.move({ window = \"address:$a\", x = $2, y = $3, relative = false })" >/dev/null; }
++app gtk tGtk; app gtk tTwo; app x11 tX
++[ "$(hc clients -j | jq '.[] | select(.title=="tX") | .xwayland')" = true ] || { echo "FAIL tX is not an X11 window"; exit 1; }
++put tGtk 100 60; put tTwo 850 60; put tX 100 480; sleep 0.5
++cv daemon >"$TMP/daemon.log" 2>&1 & PIDS="$PIDS $!"
++for _ in $(seq 20); do cv status >/dev/null 2>&1 && break; sleep 0.2; done
++fail=0; n=0
++# middle of the only patch of a colour on the monitor: "x y"; $2 $3 $4 $5 = only inside this box
++find_() { n=$((n + 1)); WAYLAND_DISPLAY=$ND grim -o "$MON" -t ppm "$TMP/s.ppm"; [ -n "${SHOTS:-}" ] && cp "$TMP/s.ppm" "$SHOTS/$n-$1.ppm"
++    python3 - "$TMP/s.ppm" "$@" <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read(); p = d.split(b"\n", 3); w, h = map(int, p[1].split()); px = p[3]
++i = "rgb".index(sys.argv[2][0]); X0, Y0, X1, Y1 = map(float, sys.argv[3:7]) if len(sys.argv) > 6 else (0, 0, w, h)
++hit = [(x, y) for y in range(max(0, int(Y0)), min(h, int(Y1))) for x in range(max(0, int(X0)), min(w, int(X1)))
++       if px[(y*w+x)*3+i] > 180 and all(px[(y*w+x)*3+j] < 80 for j in range(3) if j != i)]
++if hit: print((min(a for a, _ in hit) + max(a for a, _ in hit) + 1) // 2, (min(b for _, b in hit) + max(b for _, b in hit) + 1) // 2)
++PY
++}
++# the last "<app> <what>" line since the mark is within 3 app px of x y
++mark() { for f in tGtk tTwo tX; do wc -l <"$TMP/$f.log" >"$TMP/$f.n"; done; }
++heard() { # label app what x y
++    sleep 0.25; local l; l=$(tail -n +$(($(cat "$TMP/$2.n") + 1)) "$TMP/$2.log" | grep "^$2 $3 " | tail -1)
++    if echo "$l" | awk -v x="$4" -v y="$5" -v t="${TOL:-4}" '{ ok = NF == 4 && ($3-x)^2 < t*t && ($4-y)^2 < t*t } END { exit !ok }'; then echo "ok   $1"
++    else echo "FAIL $1: wanted $4,$5, app heard '${l:-nothing}'"; fail=1; fi; }
++rect() { # app zoom: its box on screen
++    hc clients -j | jq -r --argjson z "$2" ".[] | select(.title==\"$1\") | [800+(.at[0]-800)*\$z, 450+(.at[1]-450)*\$z, 800+(.at[0]+600-800)*\$z, 450+(.at[1]+400-450)*\$z] | map(floor) | join(\" \")"; }
++window() { # label app zoom
++    local a b r; r=$(rect "$2" "$3"); a=$(find_ red $r); b=$(find_ blue $r)
++    [ -n "$a" ] && [ -n "$b" ] || { echo "FAIL $1: markers not on screen ($r)"; fail=1; return; }
++    mark; to $a; heard "$1 hover" "$2" move 100 60
++    mark; ptr down; heard "$1 press" "$2" press 100 60
++    mark; to $b; heard "$1 moved with the button held" "$2" held 420 260
++    ptr up; }
++menu() { # label app zoom
++    local r x y g; r=$(rect "$2" "$3"); read -r x0 y0 x1 y1 <<<"$r"
++    x=$(awk "BEGIN{print int($x0+200*$3)}"); y=$(awk "BEGIN{print int($y0+350*$3)}")
++    to $x $y; ptr down; ptr up; sleep 0.6; g=$(find_ green)
++    [ -n "$g" ] || { echo "FAIL $1 menu: not on screen"; fail=1; to 1590 10; ptr down; ptr up; return; }
++    echo "$g" | awk -v x=$x -v y=$y -v z=$3 '{ d = sqrt(($1-x)^2 + ($2-y)^2); exit !(d < 200*z + 20) }' && echo "ok   $1 menu opens at the click" || { echo "FAIL $1 menu opens at $g, click was $x $y"; fail=1; }
++    mark; to $g; heard "$1 menu hover" "$2" menu 75 50
++    mark; ptr down; heard "$1 menu press" "$2" menupress 75 50; ptr up
++    to 1590 10; ptr down; ptr up; sleep 0.4; }
++dnd() { # label zoom
++    local r b; read -r x0 y0 x1 y1 <<<"$(rect tGtk $2)"; b=$(find_ blue $(rect tTwo $2))
++    to $(awk "BEGIN{print int($x0+540*$2), int($y0+40*$2)}"); ptr down; for _ in 1 2 3 4; do ptr rel 8 6; done; sleep 0.3
++    mark; to $b; to $b; heard "$1 drag and drop over another app" tTwo dnd 420 260; ptr up; heard "$1 dropped" tTwo drop 420 260; sleep 0.3; }
++for z in 1 0.8 0.512 1.25; do
++    cv zoom set $z >/dev/null; sleep 0.6
++    [ $z = 1.25 ] && { cv home >/dev/null; put tGtk 300 200; sleep 0.4; window "zoom $z app" tGtk $z; menu "zoom $z app" tGtk $z; continue; }
++    window "zoom $z app" tGtk $z; menu "zoom $z app" tGtk $z; dnd "zoom $z" $z; window "zoom $z X11 app" tX $z
++done
++# only on screen thanks to the zoom; unzoomed the window would sit on the second monitor / below the first
++cv zoom set 0.4 >/dev/null; put tGtk 1750 1000; put tX 1650 480; sleep 0.6
++TOL=5
++window "far out app" tGtk 0.4; menu "far out app" tGtk 0.4
++# An X11 app only gets the mouse where X11's own screen is (0,0 to the far corner of the last monitor), so not at any spot
++put tGtk 100 60; sleep 0.4; window "far out X11 app" tX 0.4
++kill -0 $HPID 2>/dev/null || { echo "FAIL Hyprland crashed"; tail -15 "$TMP/hl.log"; exit 1; }
++exit $fail
+diff --git a/tests/plugin/input_app.py b/tests/plugin/input_app.py
+new file mode 100644
+index 0000000..2ab5b39
+--- /dev/null
++++ b/tests/plugin/input_app.py
+@@ -0,0 +1,55 @@
++# Test app for input.sh: paints coloured markers and prints where it thinks the mouse is.
++#   input_app.py gtk <title> | x11 <title>      lines: "<title> <what> <x> <y>"
++# Marker A (red) middle 100,60; B (blue) middle 420,260; both 20 px. Pressing at the bottom (y > 300) opens a
++# menu 150x100 with a green marker in its middle (75,50). Dragging from the green-free top right corner
++# (x > 480, y < 100) starts a drag and drop.
++import sys
++kind, title = sys.argv[1], sys.argv[2]
++W, H = 600, 400
++A, B = (100, 60), (420, 260)
++def say(what, x, y): print(title, what, round(x, 1), round(y, 1), flush=True)
++
++if kind == "x11":
++    import tkinter as tk
++    r = tk.Tk(className=title); r.title(title); r.geometry(f"{W}x{H}")
++    c = tk.Canvas(r, width=W, height=H, bg="#202020", highlightthickness=0); c.pack(fill="both", expand=True)
++    for (x, y), col in ((A, "#ff0000"), (B, "#0000ff")): c.create_rectangle(x - 10, y - 10, x + 10, y + 10, fill=col, width=0)
++    c.bind("<Motion>", lambda e: say("move", e.x, e.y))
++    c.bind("<ButtonPress-1>", lambda e: say("press", e.x, e.y))
++    c.bind("<B1-Motion>", lambda e: say("held", e.x, e.y))
++    r.mainloop(); sys.exit()
++
++import gi
++gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
++from gi.repository import Gtk, Gdk, GObject
++def box(cr, p, col): cr.set_source_rgb(*col); cr.rectangle(p[0] - 10, p[1] - 10, 20, 20); cr.fill()
++def area(w, h, draw):
++    a = Gtk.DrawingArea(); a.set_content_width(w); a.set_content_height(h)
++    a.set_draw_func(lambda _, cr, *s: draw(cr)); return a
++def track(a, what):
++    m = Gtk.EventControllerMotion(); m.connect("motion", lambda _, x, y: say(what, x, y)); m.connect("enter", lambda _, x, y: say(what, x, y)); a.add_controller(m)
++def main(app):
++    w = Gtk.ApplicationWindow(application=app, title=title, default_width=W, default_height=H); w.set_decorated(False)
++    def draw(cr):
++        cr.set_source_rgb(.125, .125, .125); cr.paint(); box(cr, A, (1, 0, 0)); box(cr, B, (0, 0, 1))
++    a = area(W, H, draw); a.set_cursor(Gdk.Cursor.new_from_name("text")); track(a, "move")
++    pop = Gtk.Popover(has_arrow=False); pop.set_parent(a); pop.set_position(Gtk.PositionType.BOTTOM)
++    def dmenu(cr): cr.set_source_rgb(.9, .9, .9); cr.paint(); box(cr, (75, 50), (0, 1, 0))
++    m = area(150, 100, dmenu); track(m, "menu"); pop.set_child(m)
++    mc = Gtk.GestureClick(); mc.connect("pressed", lambda _, n, x, y: say("menupress", x, y)); m.add_controller(mc)
++    def down(_, n, x, y):
++        say("press", x, y)
++        if y > 300:
++            r = Gdk.Rectangle(); r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
++            pop.set_pointing_to(r); pop.popup()
++    g = Gtk.GestureClick(); g.connect("pressed", down); a.add_controller(g)
++    d = Gtk.GestureDrag()
++    def upd(_, x, y): ok, sx, sy = d.get_start_point(); say("held", sx + x, sy + y)
++    d.connect("drag-update", upd); a.add_controller(d)
++    s = Gtk.DragSource()
++    s.connect("prepare", lambda _, x, y: Gdk.ContentProvider.new_for_value("hi") if x > 480 and y < 100 else None); a.add_controller(s)
++    t = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
++    t.connect("motion", lambda _, x, y: (say("dnd", x, y), Gdk.DragAction.COPY)[1])
++    t.connect("drop", lambda _, v, x, y: (say("drop", x, y), True)[1]); a.add_controller(t)
++    w.set_child(a); w.present()
++app = Gtk.Application(application_id="t." + title); app.connect("activate", main); app.run([])
+diff --git a/tests/plugin/release.sh b/tests/plugin/release.sh
+index a252353..ad79af6 100755
+--- a/tests/plugin/release.sh
++++ b/tests/plugin/release.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+-# Super release ends the zoom: in a nested Hyprland, zoom out with the real daemon, let go of Super (wtype),
+-# and check the daemon is back at 1x with the window under the cursor where it was.
++# The zoom stays when Super is let go (wtype: a real key release), and with `zoom_hold = true` it ends: back at 1x
++# with the window under the cursor where it was. In a nested Hyprland with the real daemon.
+ set -u
+ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ SO=${SO:-$ROOT/plugin/hypr-canvas.so}
+@@ -8,7 +8,7 @@ BIN=$ROOT/target/release/hypr-canvas
+ RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+ TMP=$(mktemp -d)
+ make -s -C "$ROOT/plugin" >/dev/null && cargo build --release -q --manifest-path "$ROOT/Cargo.toml" || { echo "build failed"; exit 1; }
+-mkdir -p "$TMP/rt" "$TMP/cfg"; ln -s "$RT/hypr" "$TMP/rt/hypr"
++mkdir -p "$TMP/rt" "$TMP/cfg/hypr-canvas"; ln -s "$RT/hypr" "$TMP/rt/hypr"
+ export HYPR_CANVAS="env XDG_RUNTIME_DIR=$TMP/rt XDG_CONFIG_HOME=$TMP/cfg $BIN"
+ cat >"$TMP/h.lua" <<'LUA'
+ hl.monitor({ output = "", mode = "1600x900@60", position = "0x0", scale = 1 })
+@@ -16,7 +16,7 @@ hl.config({ animations = { enabled = false }, misc = { disable_hyprland_logo = t
+ hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
+ LUA
+ before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
+-AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++XDG_CONFIG_HOME=$TMP/cfg AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
+ HPID=$!
+ cleanup() { [ -n "${DPID:-}" ] && kill $DPID 2>/dev/null; pkill -f "kitty --class tR" 2>/dev/null; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
+ trap cleanup EXIT
+@@ -40,6 +40,17 @@ assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=
+ 
+ WAYLAND_DISPLAY=$ND wtype -P Super_L -p Super_L; sleep 0.5
+ assert "Super release at 1x changes nothing" "$(cv status | grep -q 'offset=0,0.*zoom=1' && echo ok || cv status)"
++# default: it stays, and only zooming back or a reset ends it
++cv zoom set 0.5 >/dev/null; sleep 0.3
++hc dispatch 'hl.dsp.cursor.move({ x = 1000, y = 450 })' >/dev/null
++WAYLAND_DISPLAY=$ND wtype -M logo -P Super_L -m logo -p Super_L; sleep 0.8
++assert "Super release: the zoom and the view stay" "$(cv status | grep -q 'offset=0,0.*zoom=0.5' && echo ok || cv status)"
++cv zoom reset >/dev/null; sleep 0.3
++assert "zoom reset: 1x" "$(cv status | grep -qE 'zoom=1( |$)' && echo ok || cv status)"
++
++# zoom_hold: the plugin reads it when it loads
++echo 'zoom_hold = true' >"$TMP/cfg/hypr-canvas/config"
++hc plugin unload "$SO" >/dev/null; sleep 0.3; hc plugin load "$SO" >/dev/null; sleep 0.3
+ cv zoom set 0.5 >/dev/null; sleep 0.3
+ # another key let go while Super is still held keeps the zoom; letting go of Super then ends it
+ hc dispatch 'hl.dsp.cursor.move({ x = 800, y = 450 })' >/dev/null  # the middle: no shift
+@@ -54,6 +65,6 @@ hc dispatch 'hl.dsp.cursor.move({ x = 1000, y = 450 })' >/dev/null
+ if [ -n "${MANUAL:-}" ]; then hc dispatch "hl.dsp.exec_cmd([[$HYPR_CANVAS release]])"; else WAYLAND_DISPLAY=$ND wtype -M logo -P Super_L -m logo -p Super_L; fi; sleep 0.8
+ st=$(cv status)
+ # middle 800,450 (no bar); cursor 200 px right of it at 0.5 -> camera moves 200 px right
+-assert "Super release: back to 1x" "$(echo "$st" | grep -qE 'zoom=1( |$)' && echo ok || echo "$st")"
+-assert "Super release: point under the cursor kept" "$(echo "$st" | grep -q 'offset=200,0' && echo ok || echo "$st")"
++assert "zoom_hold, Super release: back to 1x" "$(echo "$st" | grep -qE 'zoom=1( |$)' && echo ok || echo "$st")"
++assert "zoom_hold, Super release: point under the cursor kept" "$(echo "$st" | grep -q 'offset=200,0' && echo ok || echo "$st")"
+ exit $fail
+-- 
+2.98.0
+

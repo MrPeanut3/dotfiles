@@ -88,7 +88,7 @@ There are no workspaces: every window floats on one endless desktop per monitor,
 | Super+arrows | jump to the next window that way |
 | Super+Tab | overview of everything |
 | Alt+Tab | next window |
-| Super+scroll | zoom while Super is held |
+| Super+scroll | zoom; it stays until you scroll back or press Super+Ctrl+0 |
 | Super+F / Super+Alt+F | enlarge / fullscreen |
 | Super+H | back to the start |
 | Super+W | wallpaper picker (images in `~/Pictures/Wallpapers`; colours follow the main monitor's) |

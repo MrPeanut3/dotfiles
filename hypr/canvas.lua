@@ -2,8 +2,8 @@
 -- The daemon pans floating windows over Hyprland's IPC; the optional plugin adds real zoom.
 --
 -- The shortcuts (Super+scroll, Super+arrows, Super+middle drag, ...) are in keybinds.json. Good to know about them:
---   zoom lasts only while Super is held: letting go snaps back to sharp 1x (the plugin sends `hypr-canvas release`); without the
---     plugin the zoom keys only print "plugin canvas not loaded"
+--   zoom stays when Super is let go; Super+Ctrl+0 or scrolling back ends it (`zoom_hold = true` in hypr-canvas/config: only while
+--     Super is held). Without the plugin the zoom keys only print "plugin canvas not loaded"
 --   grow and shrink: 1.2x with a pop; growing stops at the visible desktop less a gap, each side on its own. Default: the mouse's side
 --     buttons (Dark Project Nexus: 276 = front, 275 = rear); without Super they stay back/forward in apps
 --   enlarge / fullscreen: the window big with a gap / real fullscreen; either key puts it back, animated both ways
