@@ -12,5 +12,10 @@ follow = false
 # true: the zoom ends when Super is let go. false: it stays until you zoom back or reset it (Super+Ctrl+0).
 # Read by the plugin when it loads (log out and in).
 zoom_hold = false
+# true: once a zoom rests, apps redraw themselves at that size, so text is sharp. false: a resized picture of them.
+zoom_redraw = true
+# apps that never redraw for the zoom (window classes, comma separated). Terminals: another number of columns would fit
+# at every zoom, so their lines would wrap anew each time.
+zoom_keep = kitty, foot, Alacritty, org.wezfurlong.wezterm, com.mitchellh.ghostty, org.gnome.Console, org.gnome.Ptyxis
 # Window sizes are remembered per monitor and app when a window closes: ~/.local/state/hypr-canvas/sizes
 # (delete a line to forget one). A remembered size wins over open_size.

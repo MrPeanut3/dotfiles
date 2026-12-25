@@ -9,6 +9,9 @@ Super+scroll got a rework. Get it with `~/dotfiles/update.sh`, then log out and 
   Super+Ctrl+0 to return to normal size.
 - The bar shows how far a monitor is zoomed, for example 80%. Click it to reset, or scroll on it to zoom. It's hidden at
   normal size.
+- Text is sharp at every zoom level, in and out: apps redraw themselves at the zoomed size instead of being stretched.
+  It snaps into focus a moment after you stop scrolling. Works in Firefox, Chromium, Electron and GTK apps. Turn it off
+  with `zoom_redraw = false` in the same config file.
 - Want the old way back? Set `zoom_hold = true` in `~/.config/hypr-canvas/config`, then log out and in.
 
 **Fixed**
@@ -19,6 +22,7 @@ Super+scroll got a rework. Get it with `~/dotfiles/update.sh`, then log out and 
 - Blur behind see-through windows stays on while zoomed.
 
 **Known issues**
-- Light text on a dark background looks slightly dimmer when zoomed far out.
+- Terminals and X11 apps are still resized pictures, so their text is a little softer when zoomed. (A terminal that
+  redraws would wrap its lines differently at every zoom level.)
 - Some hardware-decoded video still uses the old, rougher scaling.
 - X11 apps (Steam, for example) get no clicks when they sit far left of or above the starting point. Pan them closer.

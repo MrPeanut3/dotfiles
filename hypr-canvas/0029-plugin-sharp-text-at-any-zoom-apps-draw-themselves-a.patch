@@ -1,0 +1,397 @@
+From cff83832d7817fa45bf0fc104631a61590cca786 Mon Sep 17 00:00:00 2001
+From: MrPeanut3 <bebecko88mail@gmail.com>
+Date: Fri, 25 Dec 2026 16:18:21 +0100
+Subject: [PATCH] plugin: sharp text at any zoom: apps draw themselves at the
+ zoomed size
+
+Once a zoom rests, every window's surfaces and menus are told monitor scale x zoom (hook on CWLSurface::sendScale), and
+what they then draw is shown 1:1. Terminals (zoom_keep) stay as they are, or their lines would wrap anew at every zoom;
+what doesn't follow is filtered, enlarging too. zoom_redraw = false turns it off. Zoom levels are whole 120ths, the
+steps Wayland sends scales in. Test: tests/plugin/redraw.sh.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugin/main.cpp        | 104 +++++++++++++++++++++++++++++++++--
+ plugin/shrink.hpp      |   2 +-
+ src/zoom.rs            |  23 ++++++--
+ tests/plugin/redraw.sh | 120 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 241 insertions(+), 8 deletions(-)
+ create mode 100755 tests/plugin/redraw.sh
+
+diff --git a/plugin/main.cpp b/plugin/main.cpp
+index c1f3b1c..be7fe90 100644
+--- a/plugin/main.cpp
++++ b/plugin/main.cpp
+@@ -56,6 +56,7 @@
+ 
+ #include <dlfcn.h>
+ #include <lua.hpp>
++#include <sstream>
+ #include <string>
+ 
+ static HANDLE PHANDLE = nullptr;
+@@ -169,7 +170,10 @@ static std::optional<SView> zoomOf(const PHLWINDOW& w) {
+     return std::abs(z->factor - 1.0f) < 0.0001f ? std::nullopt : z;
+ }
+ 
++static void redrawSoon(); // tells the apps, further down
++
+ static void setExempt(const PHLWINDOW& w, bool on) {
++    redrawSoon();
+     const auto  now = std::chrono::steady_clock::now();
+     const float to  = on ? 1.0f : 0.0f;
+     for (auto& e : g_exempt) {
+@@ -193,6 +197,7 @@ static Vector2D localCenter(const SView& z, Render::CRenderContext& ctx) {
+ static void setZoom(const PHLWORKSPACE& ws, float factor, const Vector2D& center) {
+     if (!ws)
+         return;
++    redrawSoon();
+     const auto now = std::chrono::steady_clock::now();
+     for (auto& z : g_zooms) {
+         if (z.ws.lock() != ws)
+@@ -487,7 +492,8 @@ static void drawBehind(void* thisptr, Render::CRenderContext& ctx, const SP<Rend
+     modif.enabled = was;
+ }
+ 
+-// Contents smaller than their buffer: shrink them to exactly the pixels they get, then draw that 1:1.
++// Contents drawn at another size than their buffer: filter them to exactly the pixels they get, then draw that 1:1.
++// (Enlarging too: the same filter keeps edges crisper than Hyprland's bilinear one.)
+ static void hkRenderTexture(void* thisptr, Render::CRenderContext& ctx, SP<Render::ITexture> tex, const CBox& box,
+                             const Render::GL::CHyprOpenGLImpl::STextureRenderData& data) {
+     auto orig = (FRenderTexture)g_hookRenderTexture->m_original;
+@@ -518,9 +524,14 @@ static void hkRenderTexture(void* thisptr, Render::CRenderContext& ctx, SP<Rende
+     const bool part = data.allowCustomUV && data.primarySurfaceUVTopLeft != Vector2D(-1, -1);
+     const auto from = part ? data.primarySurfaceUVTopLeft * tex->m_size : Vector2D{};
+     const auto size = part ? (data.primarySurfaceUVBottomRight - data.primarySurfaceUVTopLeft) * tex->m_size : tex->m_size;
+-    if (w >= size.x && h >= size.y)
++    // Drawn by the app at this zoom: its pixels go 1:1. The two sizes are rounded separately, so one may be a pixel
++    // off; that pixel is cut or repeated at the edge, because stretching by it would blur the whole window.
++    if (std::abs(w - size.x) < 1.5 && std::abs(h - size.y) < 1.5 && tex->m_transform == 0) {
++        mine.allowCustomUV               = true;
++        mine.primarySurfaceUVTopLeft     = from / tex->m_size;
++        mine.primarySurfaceUVBottomRight = (from + Vector2D{(double)w, (double)h}) / tex->m_size;
+         return orig(thisptr, ctx, tex, box, mine);
+-
++    }
+     const auto small = shrink::shrunk(tex, {from, size}, w, h);
+     if (!small)
+         return orig(thisptr, ctx, tex, box, mine);
+@@ -562,6 +573,10 @@ static void hkRenderShadow(void* thisptr, Render::CRenderContext& ctx, const CBo
+ 
+ static double g_gap  = 16; // `gap` in ~/.config/hypr-canvas/config, the same gap new windows get
+ static bool   g_hold = false; // `zoom_hold`: the zoom ends when Super is let go, instead of staying
++static bool   g_redraw = true; // `zoom_redraw`: apps draw themselves at the size the zoom gives them
++// `zoom_keep`: apps that never redraw for the zoom. A terminal's letters only come in whole pixels, so at another scale
++// a different number of columns fits and every line wraps anew (kitty: 78 columns at 1x, 75 at 1.25x, 71 at 0.64x).
++static std::vector<std::string> g_keep = {"kitty", "foot", "Alacritty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty", "org.gnome.Console", "org.gnome.Ptyxis"};
+ static double g_snap = 24; // `snap`: on-screen px within which a dragged window or edge is pulled onto its neighbour
+ 
+ static std::string envDir(const char* var, const char* fallback) {
+@@ -588,6 +603,15 @@ static void loadSettings() {
+         try {
+             if (key == "zoom_hold")
+                 g_hold = value == "true";
++            else if (key == "zoom_redraw")
++                g_redraw = value != "false";
++            else if (key == "zoom_keep") {
++                g_keep.clear();
++                std::stringstream list(value);
++                for (std::string app; std::getline(list, app, ',');)
++                    if (app = trim(app); !app.empty())
++                        g_keep.push_back(app);
++            }
+             else if (key == "gap")
+                 g_gap = std::max(0.0, std::stod(value));
+             else if (key == "snap")
+@@ -920,6 +944,70 @@ static PHLWINDOW windowOf(SP<CWLSurfaceResource> surface) {
+     return Desktop::View::CWindow::fromView(view);
+ }
+ 
++// ---- Sharp text at a zoom: a resized picture of a window is never as crisp as one drawn at that size. So once the
++// zoom rests, each app is told its scale (monitor's x zoom), as on a HiDPI screen, and draws its own pixels for it;
++// hkRenderTexture then shows them 1:1. Apps that don't follow (X11, or no fractional scale) keep the resized picture.
++
++using FSendScale = void (*)(const void* thisptr, float scale);
++static CFunctionHook*      g_hookSendScale = nullptr;
++static SP<CEventLoopTimer> g_redrawTimer;
++static constexpr int       REDRAW_MS = 300; // after the last zoom step: the ease (ANIM_MS) is over, a spin of the wheel is one redraw
++
++// Where the window's zoom is going, not where the ease is now.
++static float restingZoom(const PHLWINDOW& w) {
++    if (!g_redraw || !w || !w->isFloating() || w->backend().isX11())
++        return 1.0f;
++    if (std::ranges::contains(g_keep, w->metadata().appID()))
++        return 1.0f;
++    for (auto const& e : g_exempt)
++        if (e.window.lock() == w && e.to == 1.0f)
++            return 1.0f;
++    for (auto const& z : g_zooms)
++        if (z.ws && z.ws.lock() == w->m_workspace)
++            return z.to;
++    return 1.0f;
++}
++
++// Every scale Hyprland sends to a window's surfaces and menus passes here, so new ones start right.
++static void hkSendScale(const void* thisptr, float scale) {
++    const auto wls = (const Desktop::View::CWLSurface*)thisptr;
++    ((FSendScale)g_hookSendScale->m_original)(thisptr, wls->exists() ? scale * restingZoom(windowOf(wls->resource())) : scale);
++}
++
++// Sends every window its scale again; Hyprland drops the ones that didn't change.
++static void redrawNow() {
++    for (auto const& w : Desktop::windowState()->windows()) {
++        if (!w || !w->mapped() || w->backend().isX11())
++            continue;
++        const auto mon = monitorOf(w);
++        const auto top = w->wlSurface() ? w->wlSurface()->resource() : nullptr;
++        if (!mon || !top)
++            continue;
++        const auto send = [&mon](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++            if (const auto wls = Desktop::View::CWLSurface::fromResource(s))
++                wls->sendScale(mon->m_scale);
++        };
++        top->breadthfirst(send, nullptr);
++        if (const auto head = w->popupHead())
++            head->breadthfirst(
++                [&send](SP<Desktop::View::CPopup> p, void*) {
++                    if (p && p->wlSurface() && p->wlSurface()->resource())
++                        p->wlSurface()->resource()->breadthfirst(send, nullptr);
++                },
++                nullptr);
++    }
++}
++
++static void redrawSoon() {
++    if (!g_redraw || !g_hookSendScale || !g_pEventLoopManager)
++        return;
++    if (!g_redrawTimer) {
++        g_redrawTimer = makeShared<CEventLoopTimer>(std::nullopt, [](SP<CEventLoopTimer>, void*) { redrawNow(); }, nullptr);
++        g_pEventLoopManager->addTimer(g_redrawTimer);
++    }
++    g_redrawTimer->updateTimeout(std::chrono::milliseconds(REDRAW_MS));
++}
++
+ // The mouse inside `surface` when its window is drawn zoomed; nothing when Hyprland's own answer is right.
+ // `buffer`: in the pixels an X11 app draws in (Hyprland's drag and drop does that step itself).
+ static std::optional<Vector2D> zoomedLocal(const SP<CWLSurfaceResource>& surface, bool buffer = true) {
+@@ -1240,12 +1328,20 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
+     g_hookPositionHint  = hookSymbol("_ZN18CPointerConstraint17logicPositionHintEv", (void*)&hkPositionHint);
+     g_hookReposition    = hookSymbol("_ZN7Desktop4View6CPopup10repositionEv", (void*)&hkReposition);
+     g_hookPlacePopup    = hookSymbol("_ZN7Desktop4View20CWaylandPopupBackend16applyPositioningERKN9Hyprutils4Math4CBoxERKNS3_8Vector2DE", (void*)&hkPlacePopup);
++    g_hookSendScale     = hookSymbol("_ZNK7Desktop4View10CWLSurface9sendScaleEf", (void*)&hkSendScale);
+     g_hookMouseDown = hookSymbol("_ZN13CInputManager22processMouseDownNormalERKN8IPointer12SButtonEventEN9Hyprutils6Memory14CSharedPointerIS0_EE", (void*)&hkMouseDown);
+ 
+     return {"hypr-canvas-plugin", "Canvas zoom rendering and hit-testing plugin for hypr-canvas", "hypr-canvas", "1.0.0"};
+ }
+ 
+ APICALL EXPORT void PLUGIN_EXIT() {
++    if (g_redrawTimer) {
++        g_pEventLoopManager->removeTimer(g_redrawTimer);
++        g_redrawTimer.reset();
++    }
++    g_redraw = false; // every app back to its monitor's scale
++    if (g_hookSendScale)
++        redrawNow();
+     if (g_hookWindowAt) {
+         g_hookWindowAt->unhook();
+         g_hookWindowAt = nullptr;
+@@ -1258,7 +1354,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
+                        &g_hookDamageSurface, &g_hookDragMove, &g_hookDragEnd, &g_hookRenderMonitor, &g_hookMouseDown, &g_hookMouseMove,
+                        &g_hookShouldRender, &g_hookShouldRenderInScene, &g_hookApplyToBox, &g_hookApplyToRegion, &g_hookRenderTexture,
+                        &g_hookDrawBorder, &g_hookRenderShadow, &g_hookPointerFocus, &g_hookPointerMotion, &g_hookDragWayland, &g_hookDragX11,
+-                       &g_hookConstrain, &g_hookPositionHint, &g_hookReposition, &g_hookPlacePopup}) {
++                       &g_hookConstrain, &g_hookPositionHint, &g_hookReposition, &g_hookPlacePopup, &g_hookSendScale}) {
+         if (*hook) {
+             (*hook)->unhook();
+             *hook = nullptr;
+diff --git a/plugin/shrink.hpp b/plugin/shrink.hpp
+index 2cfd010..c1e32a4 100644
+--- a/plugin/shrink.hpp
++++ b/plugin/shrink.hpp
+@@ -1,4 +1,4 @@
+-// Shrinks a window's texture to the exact size it is drawn at, with every pixel counted: a Catmull-Rom filter as
++// Shrinks (or enlarges) a window's texture to the exact size it is drawn at, with every pixel counted: a Catmull-Rom filter as
+ // wide as the shrink needs, across and then down. (It keeps text more even than a box filter and sharper than
+ // Mitchell or mipmaps.) One pair of textures is reused for every window, because each result is drawn right away.
+ #pragma once
+diff --git a/src/zoom.rs b/src/zoom.rs
+index 56b19cf..bbd0f24 100644
+--- a/src/zoom.rs
++++ b/src/zoom.rs
+@@ -12,6 +12,13 @@ pub enum Action {
+ #[derive(Clone, Copy)]
+ pub struct Zoom(pub(crate) f64);
+ 
++/// Apps draw themselves for the zoom, and Wayland tells them their scale in 120ths. At any other factor what they
++/// draw is some pixels off the size it is shown at, and gets resized: soft text again.
++const STEP: f64 = 1.0 / 120.0;
++fn snap(factor: f64) -> f64 {
++    (factor * 120.0).round().max(1.0) / 120.0
++}
++
+ impl Default for Zoom {
+     fn default() -> Self {
+         Self(1.0)
+@@ -25,13 +32,15 @@ impl Zoom {
+         // resamples every window and the whole screen looks soft.
+         const EPS: f64 = 1e-6;
+         let level = self.0.ln() / cfg.zoom_step.ln();
++        let at = |n: i32| snap(cfg.zoom_step.powi(n));
+         let factor = match action {
+-            Action::In => cfg.zoom_step.powi((level + EPS).floor() as i32 + 1),
+-            Action::Out => cfg.zoom_step.powi((level - EPS).ceil() as i32 - 1),
++            // from a level that is surely past this zoom, on to the first one that differs from it
++            Action::In => (level.floor() as i32 - 1..).map(at).find(|&f| f > self.0 + EPS).unwrap_or(self.0),
++            Action::Out => (i32::MIN..=level.ceil() as i32 + 1).rev().map(at).find(|&f| f < self.0 - EPS || f <= STEP).unwrap_or(self.0),
+             Action::Set(s) => s,
+             Action::Reset => 1.0,
+         };
+-        Self(factor.clamp(cfg.zoom_min, cfg.zoom_max))
++        Self(snap(factor.clamp(cfg.zoom_min, cfg.zoom_max)))
+     }
+ 
+     /// How far the camera moves when this zoom (anchored at `center`) goes back to 1x, so the point under
+@@ -144,6 +153,14 @@ mod tests {
+             }
+             assert!(seen_one, "never landed on 1x");
+         }
++        // every level on the way is a whole number of 120ths, and In undoes Out
++        let mut z = Zoom::default();
++        for _ in 0..6 {
++            let out = z.changed(Action::Out, &cfg);
++            assert!(out.0 < z.0 && ((out.0 * 120.0).round() - out.0 * 120.0).abs() < 1e-9, "{}", out.0);
++            assert_eq!(out.changed(Action::In, &cfg).0, z.0);
++            z = out;
++        }
+         // an off-grid zoom (zoom set 0.9) steps to the next grid level, which is 1x
+         assert_eq!(Zoom(0.9).changed(Action::In, &cfg).0, 1.0);
+         assert_eq!(Zoom(1.1).changed(Action::Out, &cfg).0, 1.0);
+diff --git a/tests/plugin/redraw.sh b/tests/plugin/redraw.sh
+new file mode 100755
+index 0000000..78c9903
+--- /dev/null
++++ b/tests/plugin/redraw.sh
+@@ -0,0 +1,120 @@
++#!/usr/bin/env bash
++# Apps draw themselves for the zoom, so their text is sharp instead of a resized picture (Lukas's screenshots, 2026-12-25).
++#  - A GTK window is told monitor's scale x zoom once the zoom rests, and 1 again at 1x, when it is drawn at 1x
++#    (unzoom), and when the plugin goes.
++#  - Its pixels land 1:1: it draws lines one screen pixel wide, which must come out pure black and white.
++#  - A terminal keeps its scale, so its lines don't wrap anew (`zoom_keep`).
++#   SO=<plugin.so> TRANSFORM=1 tests/plugin/redraw.sh      (default: the freshly built plugin, not rotated)
++set -u
++ROOT=$(cd "$(dirname "$0")/../.." && pwd)
++[ -z "${SO:-}" ] && { make -s -C "$ROOT/plugin" >/dev/null || { echo "build failed"; exit 1; }; }
++SO=${SO:-$ROOT/plugin/hypr-canvas.so}
++RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++TMP=$(mktemp -d)
++cat >"$TMP/lines.py" <<'PY'
++import sys, gi
++gi.require_version("Gtk", "4.0")
++from gi.repository import Gio, Gtk, GLib
++def draw(area, cr, w, h):
++    s = area.get_native().get_surface().get_scale()
++    cr.set_source_rgb(0, 0, 0); cr.paint(); cr.set_source_rgb(1, 1, 1); cr.set_antialias(1)
++    for x in range(0, int(w * s) + 1, 2): cr.rectangle(x / s, 0, 1 / s, h)
++    cr.fill()
++def tell(win):
++    s = win.get_surface().get_scale()
++    if s != getattr(win, "was", 0): win.was = s; win.get_child().queue_draw()
++    open(sys.argv[1], "w").write(f"{s:.4f}"); return True
++def start(app):
++    win = Gtk.ApplicationWindow(application=app, title="tLines", default_width=600, default_height=400, decorated=False)
++    area = Gtk.DrawingArea(); area.set_draw_func(draw); win.set_child(area); win.present()
++    GLib.timeout_add(50, tell, win)
++app = Gtk.Application(application_id="t.lines", flags=Gio.ApplicationFlags.NON_UNIQUE); app.connect("activate", start); app.run([])
++PY
++cat >"$TMP/h.lua" <<LUA
++hl.monitor({ output = "", mode = "1920x1080@60", position = "0x0", scale = 1, transform = ${TRANSFORM:-0} })
++hl.config({
++    general = { gaps_in = 0, gaps_out = 0, border_size = 0 },
++    decoration = { rounding = 0, shadow = { enabled = false }, blur = { enabled = false } },
++    animations = { enabled = false },
++    misc = { disable_hyprland_logo = true, disable_splash_rendering = true, background_color = 0xff202020 },
++})
++hl.window_rule({ name = "float", match = { class = ".*" }, float = true })
++hl.window_rule({ name = "nomax", match = { class = ".*" }, suppress_event = "maximize fullscreen" })
++LUA
++before=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++AQ_BACKENDS=headless Hyprland -c "$TMP/h.lua" --i-am-really-stupid >"$TMP/hl.log" 2>&1 &
++HPID=$!
++PIDS=""
++cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; kill $HPID 2>/dev/null; wait $HPID 2>/dev/null; rm -rf "$TMP"; }
++trap cleanup EXIT
++for _ in $(seq 40); do
++    after=$(ls "$RT/hypr" 2>/dev/null; ls "$RT" | grep '^wayland-[0-9]*$')
++    new=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
++    SIG=$(echo "$new" | grep -m1 '_'); ND=$(echo "$new" | grep -m1 '^wayland-[0-9]*$')
++    [ -n "$SIG" ] && [ -n "$ND" ] && HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl monitors >/dev/null 2>&1 && break
++    sleep 0.25
++done
++[ -n "${SIG:-}" ] && [ -n "${ND:-}" ] || { echo "nested Hyprland did not start"; tail -5 "$TMP/hl.log"; exit 1; }
++hc() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
++hc plugin load "$SO" | grep -v '^ok'
++hc output create headless >/dev/null 2>&1; sleep 0.5
++read -r MON MX MY MW MH <<<"$(hc monitors -j | jq -r '.[] | select(.name | startswith("HEADLESS")) | "\(.name) \(.x) \(.y) \(if .transform % 2 == 1 then "\(.height) \(.width)" else "\(.width) \(.height)" end)"')"
++WAYLAND_DISPLAY=$ND GDK_BACKEND=wayland GSK_RENDERER=cairo python3 "$TMP/lines.py" "$TMP/scale" >"$TMP/app.log" 2>&1 & PIDS="$PIDS $!"
++WAYLAND_DISPLAY=$ND kitty --title tTerm sh -c "while :; do stty size >'$TMP/size'; sleep 0.1; done" >/dev/null 2>&1 & PIDS="$PIDS $!"
++addr() { local a=""; for _ in $(seq 40); do a=$(hc clients -j | jq -r --arg t "$1" '.[] | select(.title==$t) | .address'); [ -n "$a" ] && break; sleep 0.25; done; echo "$a"; }
++L=$(addr tLines); K=$(addr tTerm)
++[ -n "$L" ] && [ -n "$K" ] || { echo "test windows did not open"; cat "$TMP/app.log"; exit 1; }
++WS=$(hc monitors -j | jq -r --arg m "$MON" '.[] | select(.name==$m) | .activeWorkspace.id')
++put() { # addr x y w h (monitor-local)
++    hc dispatch "hl.dsp.window.move({ window = \"address:$1\", workspace = $WS, follow = false })" >/dev/null
++    hc dispatch "hl.dsp.window.resize({ window = \"address:$1\", x = $4, y = $5, relative = false })" >/dev/null
++    hc dispatch "hl.dsp.window.move({ window = \"address:$1\", x = $((MX + $2)), y = $((MY + $3)), relative = false })" >/dev/null
++}
++CX=$((MX + MW / 2)); CY=$((MY + MH / 2))
++zoom() { hc dispatch "function() hl.plugin.canvas.zoom($1, $CX, $CY, $WS) end" >/dev/null; sleep "${2:-1.1}"; }
++fail=0
++assert() { if [ "$2" = ok ]; then echo "ok   $1"; else echo "FAIL $1: $2"; fail=1; fi; }
++is() { python3 -c "print('ok' if abs($1 - $2) < 0.006 else 'scale $1, not $2')"; }
++LX=$((MW / 2 - 303)); LY=$((MH / 2 - 197)); put "$L" $LX $LY 600 400; put "$K" 40 40 400 240; sleep 0.8
++size=$(cat "$TMP/size")
++for n in 120 150 96 188 77 61 49 30; do # the daemon's levels, in 120ths
++    z=$(python3 -c "print($n / 120)"); zoom $z
++    assert "zoom $z: the app is told its scale" "$(is "$(cat "$TMP/scale")" $z)"
++    WAYLAND_DISPLAY=$ND grim -o "$MON" -t ppm "$TMP/s.ppm"
++    assert "zoom $z: its pixels are shown 1:1" "$(python3 - "$TMP/s.ppm" $z $MW $MH $LX $LY <<'PY'
++import sys
++d = open(sys.argv[1], "rb").read().split(b"\n", 3); w = int(d[1].split()[0]); px = d[3]
++z, mw, mh, lx, ly = map(float, sys.argv[2:])
++x0, x1 = (round(mw / 2 + (lx + a - mw / 2) * z) for a in (40, 560)); y = round(mh / 2 + (ly + 90 - mh / 2) * z)  # above the mouse
++x0, x1 = max(x0, 0), min(x1, w)
++v = [px[(y * w + x) * 3] for x in range(x0, x1)]
++bad = sum(1 for a, b in zip(v, v[1:]) if {a, b} != {0, 255})
++# one: replaying a recorded drawing, cairo itself doubles a column at 77/120 and 49/120 (the same without a compositor)
++print("ok" if bad <= 1 else f"{bad} of {len(v)} pixels are not pure black next to white")
++PY
++)"
++    assert "zoom $z: the terminal keeps its columns" "$([ "$(cat "$TMP/size")" = "$size" ] && echo ok || echo "$size became $(cat "$TMP/size")")"
++done
++hc dispatch "function() hl.plugin.canvas.unzoom('$L', true) end" >/dev/null; sleep 1
++assert "drawn at 1x on a zoomed desktop: scale 1" "$(is "$(cat "$TMP/scale")" 1)"
++hc dispatch "function() hl.plugin.canvas.unzoom('$L', false) end" >/dev/null; sleep 1
++assert "zoomed again: scale 0.25" "$(is "$(cat "$TMP/scale")" 0.25)"
++for z in 0.8 0.65 0.8 1 1.25; do zoom $z 0.1; done; sleep 1
++assert "a spin of the wheel ends at the last zoom" "$(is "$(cat "$TMP/scale")" 1.25)"
++hc dispatch "hl.dsp.focus({ monitor = \"$MON\" })" >/dev/null
++WAYLAND_DISPLAY=$ND GDK_BACKEND=wayland GSK_RENDERER=cairo python3 "$TMP/lines.py" "$TMP/scale2" >/dev/null 2>&1 & P2=$!; PIDS="$PIDS $P2"; sleep 2
++N=$(hc clients -j | jq -r --arg l "$L" '.[] | select(.title=="tLines" and .address!=$l) | "\(.address) \(.workspace.id)"')
++[ "${N#* }" = "$WS" ] || echo "     (it opened on desktop ${N#* }, the zoomed one is $WS)"
++assert "opened while zoomed: told its scale" "$(is "$(cat "$TMP/scale2")" 1.25)"
++OTHER=$(hc monitors -j | jq -r --arg m "$MON" '[.[] | select(.name!=$m) | .activeWorkspace.id][0] // empty')
++if [ -n "$OTHER" ]; then
++    hc dispatch "hl.dsp.window.move({ window = \"address:${N% *}\", workspace = $OTHER, follow = false })" >/dev/null; sleep 1
++    assert "moved to an unzoomed monitor: scale 1" "$(is "$(cat "$TMP/scale2")" 1)"
++    hc dispatch "hl.dsp.window.move({ window = \"address:${N% *}\", workspace = $WS, follow = false })" >/dev/null; sleep 1
++    assert "and back to the zoomed one: scale 1.25" "$(is "$(cat "$TMP/scale2")" 1.25)"
++fi
++kill $P2
++hc plugin unload "$SO" >/dev/null; sleep 0.8
++assert "plugin gone: scale 1" "$(is "$(cat "$TMP/scale")" 1)"
++kill -0 $HPID 2>/dev/null || { echo "FAIL Hyprland crashed"; tail -15 "$TMP/hl.log"; exit 1; }
++exit $fail
+-- 
+2.98.0
+
